@@ -8,16 +8,16 @@
  */
 
 /* CS2 protocol emulation core (split out of can2lan.c):
- * CAN member ping handling, config data requests/streams and the config
- * clone state machine. The core never touches sockets itself - all
- * CAN/UDP/TCP transmission is delegated to the gateway (can2lan.c)
- * through the struct cs2_core_io callbacks.
+ * CAN member ping handling, MFX locomotive registration, MS2 config data
+ * requests/streams and the config clone state machine. The core never touches
+ * sockets itself; it delegates all frame I/O to the gateway callbacks.
  */
 
 #include "cs2-core.h"
 #include "ascii-frame.h"
 #include "read-cs2-config.h"
 #include <sys/timerfd.h>
+#include <unistd.h>
 #include <zlib.h>
 
 static char *CAN_FORMAT_STRG     = "      CAN->   0x%08X R [%d]";
@@ -86,8 +86,52 @@ extern char **page_name;
 struct cs2_core_loco {
     char *name;
     uint32_t uid;
+    uint32_t mfxuid;
+    uint16_t sid;
     unsigned int velocity;
     unsigned int direction;
+};
+
+enum cs2_mfx_stage {
+    CS2_MFX_IDLE,
+    CS2_MFX_WAIT_BIND,
+    CS2_MFX_WAIT_VERIFY,
+    CS2_MFX_WAIT_WRITE,
+    CS2_MFX_WAIT_READ_DELAY,
+    CS2_MFX_READING
+};
+
+struct cs2_mfx_registration {
+    uint32_t uid;
+    uint16_t sid;
+    uint16_t hash;
+    int is_new;
+    int rebind;
+    struct cs2_mfx_registration *next;
+};
+
+struct cs2_mfx_state {
+    enum cs2_mfx_stage stage;
+    struct cs2_mfx_registration *active;
+    struct cs2_mfx_registration *pending;
+    struct cs2_mfx_registration **pending_tail;
+    uint64_t read_after_ms;
+    uint32_t loc_id;
+    uint16_t read_cv;
+    uint8_t read_index;
+    uint8_t ca_type;
+    uint8_t block_type;
+    uint8_t group_count;
+    uint8_t ca_count;
+    uint16_t block_start;
+    uint8_t blocks[63];
+    size_t block_count;
+    size_t next_block;
+    char name[17];
+    size_t name_length;
+    size_t function_count;
+    uint8_t current_function;
+    uint8_t function_modes[MAX_LOCO_FUNCTIONS];
 };
 
 struct cs2_loknamen_request {
@@ -95,15 +139,20 @@ struct cs2_loknamen_request {
     struct cs2_loknamen_request *next;
 };
 
-struct cs2_loknamen_stream {
+struct cs2_config_stream {
     unsigned char *data;
     size_t length;
     size_t offset;
     uint32_t canid;
     uint16_t crc;
+    uint8_t header_dlc;
     int header_sent;
-    struct cs2_loknamen_stream *next;
+    struct cs2_config_stream *next;
 };
+
+static void cs2_core_mfx_initialize(struct cs2_core_t *core);
+static void cs2_core_mfx_service(struct cs2_core_t *core);
+static int cs2_core_mfx_next_block(struct cs2_core_t *core);
 
 static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     struct cs2_core_t *core = arg;
@@ -129,6 +178,10 @@ static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     loco = &core->locos[core->loco_count++];
     loco->name = name;
     loco->uid = config->uid;
+    loco->mfxuid = config->mfxuid;
+    loco->sid = config->sid;
+    if (!loco->sid && config->type && strncmp(config->type, "mfx", 3) == 0)
+	loco->sid = config->uid & 0x3FFF;
     loco->velocity = 0;
     loco->direction = 1;
     return 0;
@@ -804,6 +857,11 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     }
     if (core->slave)
 	return 0;
+    cs2_core_mfx_initialize(core);
+    if (!core->mfx) {
+	cs2_core_close(core);
+	return -1;
+    }
     if (!page_name) {
 	page_name = calloc(MAX_TRACK_PAGE, sizeof(char *));
 	if (!page_name) {
@@ -865,14 +923,25 @@ int cs2_core_handle_event(struct cs2_core_t *core) {
 
 void cs2_core_close(struct cs2_core_t *core) {
     size_t i;
+    if (core->mfx) {
+	if (core->mfx->active)
+	    free(core->mfx->active);
+	while (core->mfx->pending) {
+	    struct cs2_mfx_registration *registration = core->mfx->pending;
+	    core->mfx->pending = registration->next;
+	    free(registration);
+	}
+	free(core->mfx);
+	core->mfx = NULL;
+    }
     while (core->loknamen_requests) {
 	struct cs2_loknamen_request *request = core->loknamen_requests;
 	core->loknamen_requests = request->next;
 	free(request);
     }
-    while (core->loknamen_streams) {
-	struct cs2_loknamen_stream *stream = core->loknamen_streams;
-	core->loknamen_streams = stream->next;
+    while (core->config_streams) {
+	struct cs2_config_stream *stream = core->config_streams;
+	core->config_streams = stream->next;
 	free(stream->data);
 	free(stream);
     }
@@ -1099,6 +1168,584 @@ static int cs2_core_send_can_response(struct cs2_core_t *core, unsigned char *fr
     return can_result;
 }
 
+static int cs2_core_mfx_send(struct cs2_core_t *core, unsigned int command,
+			     uint16_t hash, unsigned char dlc, const unsigned char *data) {
+    unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
+    uint32_t canid = htonl(((uint32_t)command << 17) | hash);
+    int result;
+
+    memcpy(frame, &canid, sizeof(canid));
+    frame[4] = dlc;
+    if (data)
+	memcpy(&frame[5], data, 8);
+    result = core->io.can_enqueue(core->io.arg, frame);
+    if (result < 0)
+	syslog(LOG_ERR, "%s: can't queue MFX command 0x%02x\n", __func__, command);
+    if (core->io.udp_send(core->io.arg, frame, CAN_ENCAP_SIZE) < 0)
+	syslog(LOG_ERR, "%s: can't send MFX command to UDP\n", __func__);
+    if (core->io.tcp_send_all(core->io.arg, frame, CAN_ENCAP_SIZE) < 0)
+	syslog(LOG_ERR, "%s: can't send MFX command to TCP\n", __func__);
+    return result;
+}
+
+static struct cs2_core_loco *cs2_core_find_mfx_loco(struct cs2_core_t *core, uint32_t uid) {
+    size_t i;
+    for (i = 0; i < core->loco_count; i++)
+	if (core->locos[i].mfxuid == uid)
+	    return &core->locos[i];
+    return NULL;
+}
+
+static int cs2_core_mfx_sid_in_use(struct cs2_core_t *core, uint16_t sid) {
+    struct cs2_mfx_registration *registration;
+    size_t i;
+    for (i = 0; i < core->loco_count; i++)
+	if (core->locos[i].sid == sid)
+	    return 1;
+    if (core->mfx->active && core->mfx->active->sid == sid)
+	return 1;
+    for (registration = core->mfx->pending; registration; registration = registration->next)
+	if (registration->sid == sid)
+	    return 1;
+    return 0;
+}
+
+static uint16_t cs2_core_mfx_allocate_sid(struct cs2_core_t *core) {
+    uint32_t sid;
+    for (sid = 1; sid <= 0x3FFF; sid++)
+	if (!cs2_core_mfx_sid_in_use(core, (uint16_t)sid))
+	    return (uint16_t)sid;
+    return 0;
+}
+
+static int cs2_core_mfx_send_verify(struct cs2_core_t *core) {
+    unsigned char data[8] = { 0 };
+    uint32_t uid = htonl(core->mfx->active->uid);
+
+    memcpy(data, &uid, sizeof(uid));
+    data[4] = (unsigned char)(core->mfx->active->sid >> 8);
+    data[5] = (unsigned char)core->mfx->active->sid;
+    if (cs2_core_mfx_send(core, 0x03, core->mfx->active->hash, 6, data) < 0)
+	return -1;
+    core->mfx->stage = CS2_MFX_WAIT_VERIFY;
+    return 0;
+}
+
+static int cs2_core_mfx_send_bind(struct cs2_core_t *core) {
+    unsigned char data[8] = { 0 };
+    uint32_t uid = htonl(core->mfx->active->uid);
+
+    memcpy(data, &uid, sizeof(uid));
+    data[4] = (unsigned char)(core->mfx->active->sid >> 8);
+    data[5] = (unsigned char)core->mfx->active->sid;
+    if (cs2_core_mfx_send(core, 0x02, core->mfx->active->hash, 6, data) < 0)
+	return -1;
+    core->mfx->stage = CS2_MFX_WAIT_BIND;
+    return 0;
+}
+
+static int cs2_core_mfx_send_write_config(struct cs2_core_t *core) {
+    unsigned char data[8] = { 0 };
+    uint32_t loc_id = htonl(core->mfx->loc_id);
+
+    memcpy(data, &loc_id, sizeof(loc_id));
+    data[5] = 0;
+    data[6] = 0x03;
+    data[7] = 0x80;
+    if (cs2_core_mfx_send(core, 0x08, core->mfx->active->hash, 8, data) < 0)
+	return -1;
+    core->mfx->stage = CS2_MFX_WAIT_WRITE;
+    return 0;
+}
+
+static int cs2_core_mfx_send_read_config(struct cs2_core_t *core, uint16_t cv, uint8_t index) {
+    unsigned char data[8] = { 0 };
+    uint32_t loc_id = htonl(core->mfx->loc_id);
+    uint16_t cv_index = (uint16_t)(((uint16_t)index << 10) | (cv & 0x03FF));
+
+    if (cv > 0x03FF || index > 63) {
+	syslog(LOG_ERR, "%s: MFX CV/index out of range\n", __func__);
+	return -1;
+    }
+    memcpy(data, &loc_id, sizeof(loc_id));
+    data[4] = (unsigned char)(cv_index >> 8);
+    data[5] = (unsigned char)cv_index;
+    data[6] = 4;
+    if (cs2_core_mfx_send(core, 0x07, core->mfx->active->hash, 7, data) < 0)
+	return -1;
+    core->mfx->read_cv = cv;
+    core->mfx->read_index = index;
+    core->mfx->stage = CS2_MFX_READING;
+    return 0;
+}
+
+static int cs2_core_mfx_write_loco_file(struct cs2_core_t *core, struct loco_data_t *loco) {
+    char filename[MAXLINE];
+    FILE *file;
+    off_t original_size;
+    int path_length, failed = 0;
+
+    path_length = snprintf(filename, sizeof(filename), "%slokomotive.cs2", core->config_dir);
+    if (path_length < 0 || (size_t)path_length >= sizeof(filename)) {
+	syslog(LOG_ERR, "%s: locomotive config path is too long\n", __func__);
+	return -1;
+    }
+    file = fopen(filename, "a");
+    if (!file) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't append locomotive config:", strerror(errno));
+	return -1;
+    }
+    if (setvbuf(file, NULL, _IONBF, 0) != 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't configure locomotive config stream:", strerror(errno));
+	fclose(file);
+	return -1;
+    }
+    original_size = ftello(file);
+    if (original_size < 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't locate end of locomotive config:", strerror(errno));
+	fclose(file);
+	return -1;
+    }
+    if (fputc('\n', file) == EOF)
+	failed = 1;
+    if (!failed)
+	print_loco(file, loco, 0);
+    if (ferror(file) || fflush(file) != 0 || fsync(fileno(file)) < 0)
+	failed = 1;
+    if (failed) {
+	int saved_errno = errno;
+	if (ftruncate(fileno(file), original_size) < 0)
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't roll back locomotive config:", strerror(errno));
+	fclose(file);
+	errno = saved_errno;
+	fprint_syslog_wc(stderr, LOG_ERR, "can't persist MFX locomotive:", strerror(errno));
+	return -1;
+    }
+    if (fclose(file) != 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't close locomotive config:", strerror(errno));
+	return -1;
+    }
+    return 0;
+}
+
+static int cs2_core_mfx_name_in_use(struct cs2_core_t *core, const char *name) {
+    size_t i;
+    for (i = 0; i < core->loco_count; i++)
+	if (strcmp(core->locos[i].name, name) == 0)
+	    return 1;
+    return 0;
+}
+
+static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
+    struct loco_data_t loco;
+    struct mfxAdr_t mfx_adr;
+    char name[64];
+    const char *decoder_name = core->mfx->name;
+    size_t i;
+    unsigned int suffix = 0;
+
+    if (!decoder_name[0]) {
+	snprintf(name, sizeof(name), "MFX %04X", core->mfx->active->sid);
+    } else {
+	snprintf(name, sizeof(name), "%s", decoder_name);
+    }
+    while (cs2_core_mfx_name_in_use(core, name)) {
+	if (++suffix > 9999) {
+	    syslog(LOG_ERR, "%s: can't generate a unique MFX locomotive name\n", __func__);
+	    return -1;
+	}
+	snprintf(name, sizeof(name), "%.*s (MFX %u)",
+		 16, decoder_name[0] ? decoder_name : "MFX", suffix);
+    }
+
+    memset(&loco, 0, sizeof(loco));
+    memset(&mfx_adr, 0, sizeof(mfx_adr));
+    loco.name = name;
+    loco.type = "mfx";
+    loco.mfxAdr = &mfx_adr;
+    loco.uid = 0x4000U + core->mfx->active->sid;
+    loco.address = core->mfx->active->sid;
+    loco.sid = core->mfx->active->sid;
+    loco.mfxuid = core->mfx->active->uid;
+    for (i = 0; i < core->mfx->function_count && i < MAX_LOCO_FUNCTIONS; i++) {
+	loco.function[i].number = (uint8_t)i;
+	/* The core has no MFX-symbol-to-CS2-icon table; use the generic icon. */
+	loco.function[i].type = (uint8_t)(32 | core->mfx->function_modes[i]);
+    }
+    if (cs2_core_mfx_write_loco_file(core, &loco) < 0)
+	return -1;
+    if (add_loco(&loco) != 0) {
+	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to config model\n", __func__);
+	return -1;
+    }
+    if (cs2_core_add_loco(&loco, core) < 0) {
+	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to core state\n", __func__);
+	return -1;
+    }
+    syslog(LOG_NOTICE, "%s: imported MFX locomotive %s (SID %u)\n",
+	   __func__, name, core->mfx->active->sid);
+    return 0;
+}
+
+static void cs2_core_mfx_start_next(struct cs2_core_t *core);
+
+static void cs2_core_mfx_finish(struct cs2_core_t *core, int imported) {
+    if (!core->mfx)
+	return;
+    if (core->mfx->active) {
+	if (!imported && core->mfx->active->is_new)
+	    syslog(LOG_WARNING, "%s: MFX import for UID 0x%08x was not completed\n",
+		   __func__, core->mfx->active->uid);
+	free(core->mfx->active);
+	core->mfx->active = NULL;
+    }
+    core->mfx->stage = CS2_MFX_IDLE;
+    core->mfx->block_count = 0;
+    core->mfx->next_block = 0;
+    core->mfx->name[0] = '\0';
+    core->mfx->name_length = 0;
+    core->mfx->function_count = 0;
+    core->mfx->current_function = UINT8_MAX;
+    memset(core->mfx->function_modes, 0, sizeof(core->mfx->function_modes));
+    cs2_core_mfx_start_next(core);
+}
+
+static void cs2_core_mfx_start_next(struct cs2_core_t *core) {
+    struct cs2_mfx_registration *registration;
+
+    while (core->mfx && !core->mfx->active && core->mfx->pending) {
+	registration = core->mfx->pending;
+	core->mfx->pending = registration->next;
+	if (!core->mfx->pending)
+	    core->mfx->pending_tail = &core->mfx->pending;
+	registration->next = NULL;
+	core->mfx->active = registration;
+	if ((registration->is_new ? cs2_core_mfx_send_bind(core) :
+	     cs2_core_mfx_send_verify(core)) == 0)
+	    return;
+	free(core->mfx->active);
+	core->mfx->active = NULL;
+    }
+}
+
+static void cs2_core_mfx_enqueue(struct cs2_core_t *core, uint32_t uid, uint16_t hash) {
+    struct cs2_mfx_registration *registration, **tail;
+    struct cs2_core_loco *loco;
+    uint16_t sid;
+
+    if (core->mfx->active && core->mfx->active->uid == uid)
+	return;
+    for (registration = core->mfx->pending; registration; registration = registration->next)
+	if (registration->uid == uid)
+	    return;
+
+    loco = cs2_core_find_mfx_loco(core, uid);
+    sid = loco && loco->sid ? loco->sid : cs2_core_mfx_allocate_sid(core);
+    if (!sid) {
+	syslog(LOG_ERR, "%s: no free MFX SID for UID 0x%08x\n", __func__, uid);
+	return;
+    }
+    registration = calloc(1, sizeof(*registration));
+    if (!registration) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MFX registration:", strerror(errno));
+	return;
+    }
+    registration->uid = uid;
+    registration->sid = sid;
+    registration->hash = hash;
+    registration->is_new = loco == NULL;
+    tail = core->mfx->pending_tail;
+    *tail = registration;
+    core->mfx->pending_tail = &registration->next;
+    cs2_core_mfx_start_next(core);
+}
+
+static int cs2_core_mfx_next_index(struct cs2_core_t *core) {
+    if (core->mfx->read_index >= 63) {
+	syslog(LOG_ERR, "%s: MFX CV index overflow\n", __func__);
+	return -1;
+    }
+    core->mfx->read_index++;
+    if ((core->mfx->read_index & 0x03) == 0)
+	return cs2_core_mfx_send_read_config(core, core->mfx->read_cv,
+					     core->mfx->read_index);
+    return 0;
+}
+
+static int cs2_core_mfx_next_ca(struct cs2_core_t *core) {
+    uint32_t block_end = (uint32_t)core->mfx->block_start + 1U +
+	(uint32_t)core->mfx->group_count * core->mfx->ca_count;
+
+    if ((core->mfx->read_index & 0x03) != 0x03)
+	return cs2_core_mfx_next_index(core);
+    if ((uint32_t)core->mfx->read_cv + 1U < block_end)
+	return cs2_core_mfx_send_read_config(core, core->mfx->read_cv + 1, 0);
+    return cs2_core_mfx_next_block(core);
+}
+
+static int cs2_core_mfx_next_block(struct cs2_core_t *core) {
+    if ((core->mfx->read_index & 0x03) != 0x03)
+	return cs2_core_mfx_next_index(core);
+    if (core->mfx->next_block < core->mfx->block_count) {
+	core->mfx->block_start = (uint16_t)core->mfx->blocks[core->mfx->next_block++] * 4U;
+	core->mfx->block_type = 0;
+	core->mfx->group_count = 0;
+	core->mfx->ca_count = 0;
+	return cs2_core_mfx_send_read_config(core, core->mfx->block_start, 0);
+    }
+    return 1;
+}
+
+static int cs2_core_mfx_parse_byte(struct cs2_core_t *core, uint8_t value) {
+    struct cs2_mfx_state *mfx = core->mfx;
+    size_t i;
+
+    if (mfx->read_index == 0)
+	mfx->ca_type = value;
+    if (mfx->ca_type == 0x01) {
+	switch (mfx->read_index) {
+	case 0:
+	    if (mfx->read_cv != mfx->block_start || (mfx->read_cv & 0x03))
+		return -1;
+	    return cs2_core_mfx_next_index(core);
+	case 1:
+	    mfx->block_type = value;
+	    return cs2_core_mfx_next_index(core);
+	case 2:
+	case 3:
+	    return cs2_core_mfx_next_index(core);
+	case 4:
+	    mfx->group_count = value;
+	    return cs2_core_mfx_next_index(core);
+	case 5:
+	    mfx->ca_count = value;
+	    if ((uint32_t)mfx->block_start + 1U +
+		(uint32_t)mfx->group_count * mfx->ca_count > 0x400U)
+		return -1;
+	    if (mfx->block_type != 1 && mfx->block_type != 4)
+		return cs2_core_mfx_next_block(core);
+	    return cs2_core_mfx_next_ca(core);
+	case 6:
+	case 7:
+	    if (mfx->block_type != 1 && mfx->block_type != 4)
+		return cs2_core_mfx_next_block(core);
+	    return cs2_core_mfx_next_ca(core);
+	default:
+	    return -1;
+	}
+    }
+    if (mfx->read_cv == mfx->block_start)
+	return -1;
+
+    if (mfx->block_type == 1 && mfx->ca_type == 0x17) {
+	if (mfx->read_index == 0)
+	    return cs2_core_mfx_next_index(core);
+	if (value == 0)
+	    return cs2_core_mfx_next_ca(core);
+	for (i = 0; i < mfx->block_count; i++)
+	    if (mfx->blocks[i] == value)
+		return cs2_core_mfx_next_index(core);
+	if (mfx->block_count >= sizeof(mfx->blocks))
+	    return -1;
+	mfx->blocks[mfx->block_count++] = value;
+	return cs2_core_mfx_next_index(core);
+    }
+    if (mfx->block_type == 1 && mfx->ca_type == 0x18) {
+	if (mfx->read_index > 19)
+	    return -1;
+	if (mfx->read_index == 0)
+	    mfx->name_length = 0;
+	else {
+	    if (mfx->read_index <= 16 && value >= 0x20 && value != 0x7F) {
+		mfx->name[mfx->name_length++] = (char)value;
+		mfx->name[mfx->name_length] = '\0';
+	    }
+	    if (value == 0 || mfx->read_index >= 16)
+		return cs2_core_mfx_next_ca(core);
+	}
+	return cs2_core_mfx_next_index(core);
+    }
+    if (mfx->block_type == 4 && mfx->ca_type == 0x10) {
+	if (mfx->read_index == 0) {
+	    if (mfx->function_count < MAX_LOCO_FUNCTIONS) {
+		mfx->current_function = (uint8_t)mfx->function_count;
+		mfx->function_count++;
+	    } else {
+		mfx->current_function = UINT8_MAX;
+	    }
+	    return cs2_core_mfx_next_index(core);
+	}
+	if (mfx->read_index == 1 && mfx->current_function < MAX_LOCO_FUNCTIONS)
+	    mfx->function_modes[mfx->current_function] = (value & 0x80) ? 0x80 : 0;
+	if (mfx->read_index == 3)
+	    return cs2_core_mfx_next_ca(core);
+	if (mfx->read_index < 3)
+	    return cs2_core_mfx_next_index(core);
+	return -1;
+    }
+    return cs2_core_mfx_next_ca(core);
+}
+
+static void cs2_core_mfx_handle_read(struct cs2_core_t *core, uint32_t canid,
+				     unsigned char *frame) {
+    uint32_t loc_id;
+    uint16_t cv_index;
+    int result;
+
+    if (core->mfx->stage != CS2_MFX_READING || !core->mfx->active ||
+	frame[4] < 6 || (canid & 0xFFFF) != core->mfx->active->hash)
+	return;
+    memcpy(&loc_id, &frame[5], sizeof(loc_id));
+    loc_id = ntohl(loc_id);
+    cv_index = ((uint16_t)frame[9] << 8) | frame[10];
+    if (loc_id != core->mfx->loc_id ||
+	(cv_index & 0x03FF) != core->mfx->read_cv ||
+	(cv_index >> 10) != core->mfx->read_index)
+	return;
+    if (frame[4] != 7) {
+	syslog(LOG_WARNING, "%s: MFX CV read failed at CV %u index %u\n",
+	       __func__, core->mfx->read_cv, core->mfx->read_index);
+	cs2_core_mfx_finish(core, 0);
+	return;
+    }
+    result = cs2_core_mfx_parse_byte(core, frame[11]);
+    if (result < 0) {
+	syslog(LOG_WARNING, "%s: invalid MFX decoder CV data at CV %u index %u\n",
+	       __func__, core->mfx->read_cv, core->mfx->read_index);
+	cs2_core_mfx_finish(core, 0);
+    } else if (result > 0) {
+	if (cs2_core_mfx_save_loco(core) < 0)
+	    cs2_core_mfx_finish(core, 0);
+	else
+	    cs2_core_mfx_finish(core, 1);
+    }
+}
+
+static void cs2_core_handle_mfx_frame(struct cs2_core_t *core, uint32_t canid,
+				      unsigned char *frame) {
+    struct cs2_mfx_registration *active;
+    unsigned int command = (canid >> 17) & 0xFF;
+    uint32_t uid;
+    uint16_t sid;
+
+    if (!core->mfx || core->slave)
+	return;
+    if (command == 0x01 && (canid & 0x10000) && frame[4] == 5 &&
+	(frame[9] == 32 || frame[9] == 96)) {
+	memcpy(&uid, &frame[5], sizeof(uid));
+	cs2_core_mfx_enqueue(core, ntohl(uid), (uint16_t)canid);
+	return;
+    }
+    active = core->mfx->active;
+    if (!active || !(canid & 0x10000) ||
+	(canid & 0xFFFF) != active->hash)
+	return;
+    if (command == 0x02 && core->mfx->stage == CS2_MFX_WAIT_BIND &&
+	frame[4] == 6) {
+	memcpy(&uid, &frame[5], sizeof(uid));
+	sid = ((uint16_t)frame[9] << 8) | frame[10];
+	if (ntohl(uid) == active->uid && sid == active->sid) {
+	    if (cs2_core_mfx_send_verify(core) < 0)
+		cs2_core_mfx_finish(core, 0);
+	}
+	return;
+    }
+    if (command == 0x03 && core->mfx->stage == CS2_MFX_WAIT_VERIFY &&
+	(frame[4] == 6 || frame[4] == 7)) {
+	memcpy(&uid, &frame[5], sizeof(uid));
+	sid = ((uint16_t)frame[9] << 8) | frame[10];
+	if (ntohl(uid) != active->uid)
+	    return;
+	if (sid != active->sid) {
+	    if (!active->is_new && !active->rebind && sid == 0) {
+		active->rebind = 1;
+		if (cs2_core_mfx_send_bind(core) < 0)
+		    cs2_core_mfx_finish(core, 0);
+	    } else {
+		cs2_core_mfx_finish(core, 0);
+	    }
+	    return;
+	}
+	if (frame[4] != 7) {
+	    cs2_core_mfx_finish(core, 0);
+	    return;
+	}
+	if (!active->is_new) {
+	    cs2_core_mfx_finish(core, 1);
+	    return;
+	}
+	core->mfx->loc_id = 0x4000U + active->sid;
+	if (cs2_core_mfx_send_write_config(core) < 0)
+	    cs2_core_mfx_finish(core, 0);
+	return;
+    }
+    if (command == 0x08 && core->mfx->stage == CS2_MFX_WAIT_WRITE &&
+	frame[4] == 8) {
+	uint32_t loc_id;
+	memcpy(&loc_id, &frame[5], sizeof(loc_id));
+	loc_id = ntohl(loc_id);
+	if (loc_id != core->mfx->loc_id || frame[9] != 0 || frame[10] != 0 ||
+	    !(frame[12] & 0x80)) {
+	    cs2_core_mfx_finish(core, 0);
+	    return;
+	}
+	core->mfx->stage = CS2_MFX_WAIT_READ_DELAY;
+	core->mfx->read_after_ms = 0;
+	return;
+    }
+    if (command == 0x07 && (core->mfx->stage == CS2_MFX_READING))
+	cs2_core_mfx_handle_read(core, canid, frame);
+}
+
+static void cs2_core_mfx_service(struct cs2_core_t *core) {
+    struct timespec now;
+    uint64_t now_ms;
+
+    if (!core->mfx || core->mfx->stage != CS2_MFX_WAIT_READ_DELAY)
+	return;
+    if (!core->mfx->read_after_ms) {
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't get MFX read time:", strerror(errno));
+	cs2_core_mfx_finish(core, 0);
+	return;
+    }
+	core->mfx->read_after_ms = (uint64_t)now.tv_sec * 1000U +
+	    (uint64_t)now.tv_nsec / 1000000U + 1000U;
+	return;
+    }
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't get MFX read time:", strerror(errno));
+	    cs2_core_mfx_finish(core, 0);
+	    return;
+	}
+    now_ms = (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+    if (now_ms < core->mfx->read_after_ms)
+	return;
+    core->mfx->read_after_ms = 0;
+    core->mfx->block_start = 0;
+    core->mfx->block_type = 0;
+    core->mfx->group_count = 0;
+    core->mfx->ca_count = 0;
+    core->mfx->block_count = 0;
+    core->mfx->next_block = 0;
+    core->mfx->name[0] = '\0';
+    core->mfx->name_length = 0;
+    core->mfx->function_count = 0;
+    core->mfx->current_function = UINT8_MAX;
+    memset(core->mfx->function_modes, 0, sizeof(core->mfx->function_modes));
+    if (cs2_core_mfx_send_read_config(core, 0, 0) < 0)
+	cs2_core_mfx_finish(core, 0);
+}
+
+static void cs2_core_mfx_initialize(struct cs2_core_t *core) {
+    core->mfx = calloc(1, sizeof(*core->mfx));
+    if (!core->mfx) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MFX state:", strerror(errno));
+	return;
+    }
+    core->mfx->pending_tail = &core->mfx->pending;
+}
+
 static int cs2_core_parse_loknamen_range(const unsigned char *data, size_t *first, size_t *count) {
     char text[9], *end;
     unsigned long value;
@@ -1132,12 +1779,43 @@ static int cs2_core_parse_loknamen_range(const unsigned char *data, size_t *firs
     return *end == '\0' ? 0 : -1;
 }
 
-static struct cs2_loknamen_stream *cs2_core_make_loknamen_stream(
-	struct cs2_core_t *core, uint32_t canid, size_t first, size_t count) {
-    struct cs2_loknamen_stream *stream;
+static struct cs2_config_stream *cs2_core_make_config_stream(
+	uint32_t canid, char *data, size_t length, uint8_t header_dlc) {
+    struct cs2_config_stream *stream;
     unsigned char *padded;
+    size_t padded_length;
+
+    if (length > UINT32_MAX - 7 || length > SIZE_MAX - 7) {
+	syslog(LOG_ERR, "%s: config stream is too large\n", __func__);
+	free(data);
+	return NULL;
+    }
+    padded_length = (length + 7) & ~(size_t)7;
+    padded = realloc(data, padded_length ? padded_length : 1);
+    if (!padded) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate config stream:", strerror(errno));
+	free(data);
+	return NULL;
+    }
+    memset(padded + length, 0, padded_length - length);
+    stream = calloc(1, sizeof(*stream));
+    if (!stream) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate config stream state:", strerror(errno));
+	free(padded);
+	return NULL;
+    }
+    stream->data = padded;
+    stream->length = length;
+    stream->canid = (canid & 0xFFFEFFFFUL) | 0x00020000UL;
+    stream->crc = CRCCCITT(padded, padded_length, 0xFFFF);
+    stream->header_dlc = header_dlc;
+    return stream;
+}
+
+static struct cs2_config_stream *cs2_core_make_loknamen_stream(
+	struct cs2_core_t *core, uint32_t canid, size_t first, size_t count) {
     char *data = NULL;
-    size_t length = 0, padded_length, i;
+    size_t length = 0, i;
     int failed = 0;
     FILE *output = open_memstream(&data, &length);
 
@@ -1156,36 +1834,64 @@ static struct cs2_loknamen_stream *cs2_core_make_loknamen_stream(
 	failed = 1;
     if (fclose(output) != 0)
 	failed = 1;
-    if (failed || length > UINT32_MAX - 7 || length > SIZE_MAX - 7) {
+    if (failed) {
 	syslog(LOG_ERR, "%s: can't build locomotive name stream\n", __func__);
 	free(data);
 	return NULL;
     }
-    padded_length = (length + 7) & ~(size_t)7;
-    padded = realloc(data, padded_length);
-    if (!padded) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive name stream:", strerror(errno));
+    return cs2_core_make_config_stream(canid, data, length, 6);
+}
+
+static struct cs2_config_stream *cs2_core_make_lokliste_stream(
+	struct cs2_core_t *core, uint32_t canid) {
+    char *data = NULL;
+    size_t length = 0, i, count = core->loco_count < 40 ? core->loco_count : 40;
+    int failed = 0;
+    FILE *output = open_memstream(&data, &length);
+
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't create locomotive list stream:", strerror(errno));
+	return NULL;
+    }
+    if (fprintf(output, "[lokliste]\n .dv=0\n") < 0)
+	failed = 1;
+    for (i = 0; i < count; i++) {
+	if (fprintf(output, " .idx=%zu\n .llindex=%zu\n .name=%s\n",
+		    i, i, core->locos[i].name) < 0)
+	    failed = 1;
+    }
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	syslog(LOG_ERR, "%s: can't build locomotive list stream\n", __func__);
 	free(data);
 	return NULL;
     }
-    memset(padded + length, 0, padded_length - length);
-    stream = calloc(1, sizeof(*stream));
-    if (!stream) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive stream state:", strerror(errno));
-	free(padded);
-	return NULL;
+    return cs2_core_make_config_stream(canid, data, length, 7);
+}
+
+static int cs2_core_queue_config_stream(struct cs2_core_t *core,
+					struct cs2_config_stream *stream,
+					unsigned char *frame) {
+    struct cs2_config_stream **tail;
+
+    frame[1] |= 1;
+    if (cs2_core_send_can_response(core, frame) < 0) {
+	free(stream->data);
+	free(stream);
+	return -1;
     }
-    stream->data = padded;
-    stream->length = length;
-    stream->canid = (canid & 0xFFFEFFFFUL) | 0x00020000UL;
-    stream->crc = CRCCCITT(padded, padded_length, 0xFFFF);
-    return stream;
+    tail = &core->config_streams;
+    while (*tail)
+	tail = &(*tail)->next;
+    *tail = stream;
+    return 0;
 }
 
 static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
     struct cs2_loknamen_request **slot = &core->loknamen_requests;
     struct cs2_loknamen_request *request;
-    struct cs2_loknamen_stream *stream, **tail;
+    struct cs2_config_stream *stream;
     unsigned char reply[CAN_ENCAP_SIZE];
     size_t first, count;
     uint16_t hash = canid & 0xFFFF;
@@ -1224,21 +1930,24 @@ static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, un
     if (!stream)
 	return;
     memcpy(reply, frame, CAN_ENCAP_SIZE);
-    reply[1] |= 1;
-    if (cs2_core_send_can_response(core, reply) < 0) {
-	free(stream->data);
-	free(stream);
+    (void)cs2_core_queue_config_stream(core, stream, reply);
+}
+
+static void cs2_core_handle_lokliste(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
+    struct cs2_config_stream *stream;
+    unsigned char reply[CAN_ENCAP_SIZE];
+
+    stream = cs2_core_make_lokliste_stream(core, canid);
+    if (!stream)
 	return;
-    }
-    tail = &core->loknamen_streams;
-    while (*tail)
-	tail = &(*tail)->next;
-    *tail = stream;
+    memcpy(reply, frame, CAN_ENCAP_SIZE);
+    (void)cs2_core_queue_config_stream(core, stream, reply);
 }
 
 void cs2_core_service(struct cs2_core_t *core) {
-    while (core->loknamen_streams && core->io.can_free(core->io.arg) > 0) {
-	struct cs2_loknamen_stream *stream = core->loknamen_streams;
+    cs2_core_mfx_service(core);
+    while (core->config_streams && core->io.can_free(core->io.arg) > 0) {
+	struct cs2_config_stream *stream = core->config_streams;
 	unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
 	uint32_t value = htonl(stream->canid);
 	size_t padded_length = (stream->length + 7) & ~(size_t)7;
@@ -1247,7 +1956,7 @@ void cs2_core_service(struct cs2_core_t *core) {
 	if (!stream->header_sent) {
 	    uint16_t crc = htons(stream->crc);
 	    value = htonl((uint32_t)stream->length);
-	    frame[4] = 6;
+	    frame[4] = stream->header_dlc;
 	    memcpy(&frame[5], &value, 4);
 	    memcpy(&frame[9], &crc, 2);
 	    stream->header_sent = 1;
@@ -1257,7 +1966,7 @@ void cs2_core_service(struct cs2_core_t *core) {
 	    stream->offset += 8;
 	}
 	if (cs2_core_send_can_response(core, frame) < 0 || stream->offset >= padded_length) {
-	    core->loknamen_streams = stream->next;
+	    core->config_streams = stream->next;
 	    free(stream->data);
 	    free(stream);
 	}
@@ -1267,11 +1976,12 @@ void cs2_core_service(struct cs2_core_t *core) {
 /*
  * Logical processing of a received 13-byte frame, regardless of whether it
  * arrived via UDP, TCP or the CAN bus: answer CAN member pings (in slave
- * mode, faked as CS2), serve config file requests (loks/mags/gbs/fs and the
- * *stat files) from the local config directory, feed config data streams to
- * the core's stream receiver, distribute config change broadcasts and apply
- * the MS1 workaround. Config answers go to UDP and, for TCP requests, also
- * to the sending TCP client. The frame may be modified in place (e.g. MS1 workaround).
+ * mode, faked as CS2), handle master-mode MFX/MS2 requests, serve config file
+ * requests (loks/mags/gbs/fs and the *stat files) from the local config
+ * directory, feed config data streams to the core's stream receiver,
+ * distribute config change broadcasts and apply the MS1 workaround. Config
+ * answers go to UDP and, for TCP requests, also to the sending TCP client.
+ * The frame may be modified in place (e.g. MS1 workaround).
  * Forwarding the frame is the gateway's job - every frame is
  * forwarded, regardless of what is answered here.
  */
@@ -1291,8 +2001,12 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
        triggers a config data stream to all TCP clients */
     if (src == CS2_SRC_CAN) {
 	cs2_core_update_loco(core, canid, netframe);
-	if ((canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
-	    cs2_core_handle_loknamen(core, canid, netframe);
+	cs2_core_handle_mfx_frame(core, canid, netframe);
+	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
+	    if (memcmp(&netframe[5], "lokliste", 8) == 0)
+		cs2_core_handle_lokliste(core, canid, netframe);
+	    else
+		cs2_core_handle_loknamen(core, canid, netframe);
 	}
 	if (((canid & 0x1FFFF00UL) == 0x0434700UL) && (netframe[4] == 8)) {
 	    uint8_t fill = canid & 0xFF;

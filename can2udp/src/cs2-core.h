@@ -7,8 +7,9 @@
  * ----------------------------------------------------------------------------
  */
 
-/* CS2 protocol emulation core: CAN member ping handling, config data
- * requests/streams and the config clone state machine.
+/* CS2 protocol emulation core: CAN member ping handling, master-mode MFX
+ * locomotive registration, MS2 config data requests/streams and the config
+ * clone state machine.
  *
  * The core contains the CS2 protocol logic: it answers requests (config
  * data streams, CAN member pings). The gateway (can2lan.c) owns the
@@ -53,7 +54,8 @@ enum cs2_core_source {
 
 struct cs2_core_loco;
 struct cs2_loknamen_request;
-struct cs2_loknamen_stream;
+struct cs2_config_stream;
+struct cs2_mfx_state;
 
 struct cs2_core_t {
     struct cs2_config_data_t cfg;	/* config clone/stream state */
@@ -62,7 +64,8 @@ struct cs2_core_t {
     struct cs2_core_loco *locos;
     size_t loco_count;
     struct cs2_loknamen_request *loknamen_requests;
-    struct cs2_loknamen_stream *loknamen_streams;
+    struct cs2_config_stream *config_streams;
+    struct cs2_mfx_state *mfx;
     int slave;				/* -S: slave mode - answer CAN member pings, don't send them */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */
     int event_fd;			/* core event descriptor, -1 if none */
@@ -75,7 +78,7 @@ struct cs2_core_t {
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir);
 /* dispatch a ready core event descriptor */
 int cs2_core_handle_event(struct cs2_core_t *core);
-/* enqueue pending CAN stream frames when queue space is available */
+/* enqueue pending config stream frames when CAN queue space is available */
 void cs2_core_service(struct cs2_core_t *core);
 /* release core state and event resources */
 void cs2_core_close(struct cs2_core_t *core);

@@ -1683,6 +1683,23 @@ class TestNativeLocoNames(unittest.TestCase):
         for client in self.clients:
             self.assertEqual(split_frames(recv_exact(client, len(frames) * 13, timeout=10)), frames)
 
+    def check_lokliste(self, names):
+        canid = 0x00404711
+        self.send_can_request(canid, b"lokliste")
+        content = b"[lokliste]\n .dv=0\n"
+        for index, name in enumerate(names[:40]):
+            content += (" .idx=%d\n .llindex=%d\n .name=%s\n" %
+                        (index, index, name)).encode()
+        padded = content.ljust((len(content) + 7) // 8 * 8, b"\0")
+        header = (bytes.fromhex("0042471107") + len(content).to_bytes(4, "big")
+                  + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
+        frames = [header] + [bytes.fromhex("0042471108") + padded[i:i + 8]
+                             for i in range(0, len(padded), 8)]
+        self.assertEqual([self.gw.bus_recv(5) for _ in frames], [frame_to_can(f) for f in frames])
+        self.assertEqual([self.gw.udp_recv() for _ in frames], frames)
+        for client in self.clients:
+            self.assertEqual(split_frames(recv_exact(client, len(frames) * 13, timeout=10)), frames)
+
     def test_requested_ranges_keep_file_order_and_total(self):
         names = ["Zug B", "Zug A", "Zug B"]
         self.start_gateway(names)
@@ -1695,10 +1712,31 @@ class TestNativeLocoNames(unittest.TestCase):
         self.start_gateway(names)
         self.check_range(names, 0, 100)
 
-    def test_slave_answers_can_name_requests(self):
+    def test_lokliste_is_uncompressed_dlc_seven_and_omits_crc(self):
+        names = ["Zug B", "Zug A", "Zug B"]
+        self.start_gateway(names)
+        self.check_lokliste(names)
+
+    def test_slave_does_not_answer_can_name_requests(self):
         names = ["Zug A", "Zug B"]
         self.start_gateway(names, slave=True)
-        self.check_range(names, 0, 2)
+        request = bytes.fromhex("0040471108") + b"loknamen"
+        self.gw.bus_send(0x00404711, b"loknamen")
+        self.assertEqual(self.gw.udp_recv(), request)
+        for client in self.clients:
+            self.assertEqual(recv_exact(client, 13), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+
+    def test_slave_does_not_answer_can_loco_list_requests(self):
+        self.start_gateway(["Zug A", "Zug B"], slave=True)
+        request = bytes.fromhex("0040471108") + b"lokliste"
+        self.gw.bus_send(0x00404711, b"lokliste")
+        self.assertEqual(self.gw.udp_recv(), request)
+        for client in self.clients:
+            self.assertEqual(recv_exact(client, 13), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_followup_from_another_hash_is_not_used(self):
         self.start_gateway(["Zug A", "Zug B"])
@@ -1721,6 +1759,99 @@ class TestNativeLocoNames(unittest.TestCase):
             self.assertEqual(recv_exact(client, 13), invalid)
         self.assertIsNone(self.gw.bus_recv(0.2))
         self.assertIsNone(self.gw.udp_recv(0.2))
+
+
+class TestNativeMfxRegistration(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-mfx-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4001\n"
+                     " .typ=mfx\n .adresse=1\n .sid=1\n .mfxuid=0xabcdef01\n")
+
+    @staticmethod
+    def net_frame(canid, dlc, data):
+        return canid.to_bytes(4, "big") + bytes([dlc]) + data.ljust(8, b"\0")
+
+    def start_gateway(self, slave=False):
+        self.gw = Gateway(self, args=("-S",) if slave else (), config_dir=self.dir)
+        if not slave:
+            self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+
+    def inject_can_frame(self, frame, expected_command=None):
+        canid = int.from_bytes(frame[:4], "big")
+        self.gw.bus_send(canid, frame[5:], frame[4])
+        if expected_command is not None:
+            self.assertEqual(self.gw.bus_recv(5), frame_to_can(expected_command))
+            self.assertEqual(self.gw.udp_recv(5), expected_command)
+        self.assertEqual(self.gw.udp_recv(5), frame)
+
+    def read_request(self, cv, index):
+        loc_id = 0x4002
+        cv_index = (index << 10) | cv
+        data = loc_id.to_bytes(4, "big") + cv_index.to_bytes(2, "big") + b"\x04"
+        return self.net_frame(0x000E4711, 7, data)
+
+    def send_cv_batch(self, cv, index, values, next_request=None):
+        for offset, value in enumerate(values):
+            current_index = index + offset
+            cv_index = (current_index << 10) | cv
+            data = (0x4002).to_bytes(4, "big") + cv_index.to_bytes(2, "big") + bytes([value])
+            response = self.net_frame(0x000F4711, 7, data)
+            expected = next_request if offset == len(values) - 1 else None
+            self.inject_can_frame(response, expected)
+
+    def test_new_decoder_is_bound_read_and_persisted(self):
+        self.start_gateway()
+        uid = 0x12345678
+        sid = 2
+        uid_bytes = uid.to_bytes(4, "big")
+        sid_bytes = sid.to_bytes(2, "big")
+        loc_id = (0x4000 + sid).to_bytes(4, "big")
+
+        discovery = self.net_frame(0x00034711, 5, uid_bytes + b"\x20")
+        bind = self.net_frame(0x00044711, 6, uid_bytes + sid_bytes)
+        self.inject_can_frame(discovery, bind)
+
+        bind_response = self.net_frame(0x00054711, 6, uid_bytes + sid_bytes)
+        verify = self.net_frame(0x00064711, 6, uid_bytes + sid_bytes)
+        self.inject_can_frame(bind_response, verify)
+
+        verify_response = self.net_frame(0x00074711, 7, uid_bytes + sid_bytes + b"\xd1")
+        write = self.net_frame(0x00104711, 8, loc_id + b"\0\0\x03\x80")
+        self.inject_can_frame(verify_response, write)
+
+        write_response = self.net_frame(0x00114711, 8, loc_id + b"\0\0\x03\x80")
+        self.inject_can_frame(write_response)
+        initial_read = self.read_request(0, 0)
+        self.assertEqual(self.gw.bus_recv(3), frame_to_can(initial_read))
+        self.assertEqual(self.gw.udp_recv(3), initial_read)
+
+        self.send_cv_batch(0, 0, [1, 1, 1, 0], self.read_request(0, 4))
+        self.send_cv_batch(0, 4, [1, 2, 0, 0], self.read_request(1, 0))
+        self.send_cv_batch(1, 0, [0x17, 1, 0, 0], self.read_request(2, 0))
+        self.send_cv_batch(2, 0, [0x18, ord("E"), ord("n"), ord("g")],
+                           self.read_request(2, 4))
+        self.send_cv_batch(2, 4, [ord("i"), ord("n"), ord("e"), 0],
+                           self.read_request(4, 0))
+        self.send_cv_batch(4, 0, [1, 4, 2, 0], self.read_request(4, 4))
+        self.send_cv_batch(4, 4, [1, 1, 0, 0], self.read_request(5, 0))
+        self.send_cv_batch(5, 0, [0x10, 0x80, 0x03, 0x40])
+
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            saved = fp.read()
+        self.assertIn(".name=Engine", saved)
+        self.assertIn(".uid=0x4002", saved)
+        self.assertIn(".sid=0x2", saved)
+        self.assertIn(".mfxuid=0x12345678", saved)
+        self.assertIn("..typ=160", saved)
+
+    def test_slave_does_not_start_mfx_registration(self):
+        self.start_gateway(slave=True)
+        discovery = self.net_frame(0x00034711, 5, bytes.fromhex("12345678") + b"\x20")
+        self.inject_can_frame(discovery)
+        self.assertIsNone(self.gw.bus_recv(0.2))
 
 
 class TestNativeGatewaySlave(unittest.TestCase):
