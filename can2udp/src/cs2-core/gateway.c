@@ -183,7 +183,7 @@ void print_usage(char *prg) {
     fprintf(stderr, "         -v                  verbose output (in foreground)\n\n");
 }
 
-int main(int argc, char **argv) {
+int gateway_run(int argc, char **argv) {
 	int n, i, j, max_fds, opt, max_tcp_i, nready, conn_fd, timeout, ret, tcp_client[MAX_TCP_CONN], tcp_client2[MAX_TCP_CONN];
     struct sigaction sigact;
     sigset_t blockset, emptyset;

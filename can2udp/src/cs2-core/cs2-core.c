@@ -25,6 +25,12 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#ifndef CS2_CORE_NO_MAIN
+int main(int argc, char **argv) {
+    return gateway_run(argc, argv);
+}
+#endif
+
 static char *CAN_FORMAT_STRG     = "      CAN->   0x%08X R [%d]";
 static char *NET_UDP_FORMAT_STRG = "      UDP->   0x%08X   [%d]";
 static char *NET_TCP_FORMAT_STRG = "      TCP->   0x%08X   [%d]";

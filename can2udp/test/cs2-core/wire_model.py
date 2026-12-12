@@ -61,7 +61,7 @@ def frame_to_net(can_id, data, dlc=None, filters=()):
 
 
 def can_receive_path(can_id, dlc, data, filters=()):
-    """Model of the CAN receive path: main() of src/cs2-core/gateway.c forwards every
+    """Model of the CAN receive path: gateway_run() forwards every
     EFF frame to UDP and all TCP clients and additionally passes it to
     cs2_core_handle_can_frame() / cs2_core_handle_frame() in src/cs2-core/cs2-core.c.
 
@@ -120,7 +120,7 @@ def frame_to_can(packet):
 
 
 def udp_receive_path(packet, filters=()):
-    """Model of the UDP receive path in main() of src/cs2-core/gateway.c.
+    """Model of the UDP receive path in gateway_run() of src/cs2-core/gateway.c.
 
     Returns ("can", frame) for every valid packet or None for packets that
     are not exactly 13 bytes long.

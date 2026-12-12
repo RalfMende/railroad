@@ -53,6 +53,9 @@ the `omega-sdk` Docker container, stops the installed gateway services, and
 starts a debug build through `gdbserver` on `gleisbox`. It requires the
 existing SDK, SSH access, and `gdbserver` on the device. Source paths map
 back to `src/`, including `src/cs2-core/`.
+The `cs2-core` entry point is `main()` in `src/cs2-core/cs2-core.c`; the
+gateway's socket and event loop runs in `gateway_run()` in
+`src/cs2-core/gateway.c`.
 
 The native integration tests in `test/test_can2lan_native.py` exercise the
 new cs2-core gateway, not the restored master-branch can2lan.

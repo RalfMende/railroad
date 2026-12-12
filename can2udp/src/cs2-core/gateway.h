@@ -146,6 +146,7 @@ struct MS1_Node_Buffer {
 };
 
 /* prototypes */
+int gateway_run(int argc, char **argv);
 int time_stamp(char *timestamp);
 uint16_t generateHash(uint32_t uid);
 void print_can_frame(char *format_string, unsigned char *netframe, int verbose);

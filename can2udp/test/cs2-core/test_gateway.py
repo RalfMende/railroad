@@ -8,7 +8,7 @@ setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
 
 class TestCanReceivePath(unittest.TestCase):
-    """CAN receive path in main() of can2lan.c (EFF check, diversion)."""
+    """CAN receive path in gateway_run() (EFF check, diversion)."""
 
     def test_non_eff_frame_not_forwarded(self):
         self.assertIsNone(can_receive_path(0x00000123, 0, b""))
@@ -19,7 +19,7 @@ class TestCanReceivePath(unittest.TestCase):
         self.assertEqual(result[1][0:4], bytes([0x00, 0x47, 0x32, 0x11]))
 
     def test_udp_and_tcp_clients_receive_identical_bytes(self):
-        # main() sends the same frame_to_net() packet to UDP and every TCP client
+        # The gateway sends the same frame_to_net() packet to UDP and every TCP client.
         can_id = 0x00000100 | CAN_EFF_FLAG
         data = bytes([0x11, 0x22, 0x33])
         udp_packet = frame_to_net(can_id, data)
@@ -49,7 +49,7 @@ class TestCanReceivePath(unittest.TestCase):
 
 
 class TestUdpReceivePath(unittest.TestCase):
-    """UDP receive path in main() of can2lan.c (length check, S88)."""
+    """UDP receive path in gateway_run() (length check, S88)."""
 
     def test_regular_frame_forwarded_to_can(self):
         packet = frame_to_net(0x00000100 | CAN_EFF_FLAG, b"\x11\x22", 2)
@@ -225,6 +225,25 @@ class TestTcpRx(unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestServiceBuilds(unittest.TestCase):
+    def test_core_entrypoint_passes_arguments_and_exit_status_to_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stub = os.path.join(directory, "gateway_stub.c")
+            binary = os.path.join(directory, "entrypoint")
+            with open(stub, "w") as fp:
+                fp.write('#include <string.h>\n'
+                         'int gateway_run(int argc, char **argv) {\n'
+                         '    return argc == 3 && !strcmp(argv[1], "-S") && '
+                         '!strcmp(argv[2], "-v") ? 42 : 43;\n'
+                         '}\n')
+            subprocess.run(
+                ["gcc", "-g", "-O0", "-ffunction-sections", "-fdata-sections",
+                 "-I", os.path.join(SRC, "cs2-core"), "-I", SRC,
+                 os.path.join(SRC, "cs2-core", "cs2-core.c"), stub,
+                 "-Wl,--gc-sections", "-o", binary],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            result = subprocess.run([binary, "-S", "-v"], check=False)
+            self.assertEqual(result.returncode, 42)
+
     def test_can2lan_and_cs2_core_build_separately(self):
         if not shutil.which("make"):
             self.skipTest("make is required to test the service builds")

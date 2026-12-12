@@ -1,3 +1,4 @@
+#define CS2_CORE_NO_MAIN
 #include "cs2-core.c"
 
 static int test_tcp_send(void *arg, int socket, unsigned char *data, int length) {
