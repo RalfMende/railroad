@@ -16,6 +16,7 @@
 #include "cs2-core.h"
 #include "ascii-frame.h"
 #include "read-cs2-config.h"
+#include "mfx-symbols.h"
 #include <fcntl.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -148,7 +149,7 @@ struct cs2_mfx_state {
     size_t name_length;
     size_t function_count;
     uint8_t current_function;
-    uint8_t function_modes[MAX_LOCO_FUNCTIONS];
+    uint8_t function_symbols[MAX_LOCO_FUNCTIONS][3];
 };
 
 struct cs2_loknamen_request {
@@ -1620,6 +1621,19 @@ static int cs2_core_mfx_name_in_use(struct cs2_core_t *core, const char *name) {
     return 0;
 }
 
+static uint8_t cs2_core_mfx_function_icon(const uint8_t symbol[3]) {
+	size_t i;
+	int pass;
+
+	/* The group is optional in the symbol description: retry on S1/S2 only. */
+	for (pass = 0; pass < 2; pass++)
+		for (i = 0; i < sizeof(cs2_mfx_symbols) / sizeof(cs2_mfx_symbols[0]); i++)
+			if ((pass || cs2_mfx_symbols[i].g == (symbol[0] & 0x7F)) &&
+			    cs2_mfx_symbols[i].s1 == symbol[1] && cs2_mfx_symbols[i].s2 == symbol[2])
+				return (uint8_t)(cs2_mfx_symbols[i].icon | (symbol[0] & 0x80));
+	return 0;
+}
+
 static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     struct loco_data_t loco;
     struct mfxAdr_t mfx_adr;
@@ -1665,8 +1679,11 @@ static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     loco.basic_function_count = 16;
     for (i = 0; i < core->mfx->function_count && i < MAX_LOCO_FUNCTIONS; i++) {
 	loco.function[i].number = (uint8_t)i;
-	/* The core has no MFX-symbol-to-CS2-icon table; use the generic icon. */
-	loco.function[i].type = (uint8_t)(32 | core->mfx->function_modes[i]);
+	loco.function[i].type = cs2_core_mfx_function_icon(core->mfx->function_symbols[i]);
+	if (!loco.function[i].type && (core->mfx->function_symbols[i][1] || core->mfx->function_symbols[i][2]))
+	    syslog(LOG_WARNING, "%s: no known CS2 icon for MFX function symbol %02x %02x %02x\n", __func__,
+		   core->mfx->function_symbols[i][0], core->mfx->function_symbols[i][1],
+		   core->mfx->function_symbols[i][2]);
     }
     output = open_memstream(&data, &length);
     if (!output) {
@@ -1747,7 +1764,7 @@ static void cs2_core_mfx_finish(struct cs2_core_t *core, int imported) {
     core->mfx->name_length = 0;
     core->mfx->function_count = 0;
     core->mfx->current_function = UINT8_MAX;
-    memset(core->mfx->function_modes, 0, sizeof(core->mfx->function_modes));
+    memset(core->mfx->function_symbols, 0, sizeof(core->mfx->function_symbols));
     cs2_core_mfx_start_next(core);
 }
 
@@ -1925,8 +1942,8 @@ static int cs2_core_mfx_parse_byte(struct cs2_core_t *core, uint8_t value) {
 	    }
 	    return cs2_core_mfx_next_index(core);
 	}
-	if (mfx->read_index == 1 && mfx->current_function < MAX_LOCO_FUNCTIONS)
-	    mfx->function_modes[mfx->current_function] = (value & 0x80) ? 0x80 : 0;
+	if (mfx->current_function < MAX_LOCO_FUNCTIONS)
+	    mfx->function_symbols[mfx->current_function][mfx->read_index - 1] = value;
 	if (mfx->read_index == 3)
 	    return cs2_core_mfx_next_ca(core);
 	if (mfx->read_index < 3)
@@ -2087,7 +2104,7 @@ static void cs2_core_mfx_service(struct cs2_core_t *core) {
     core->mfx->name_length = 0;
     core->mfx->function_count = 0;
     core->mfx->current_function = UINT8_MAX;
-    memset(core->mfx->function_modes, 0, sizeof(core->mfx->function_modes));
+    memset(core->mfx->function_symbols, 0, sizeof(core->mfx->function_symbols));
     if (cs2_core_mfx_send_read_config(core, 0, 0) < 0)
 	cs2_core_mfx_finish(core, 0);
 }

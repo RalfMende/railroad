@@ -2123,7 +2123,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
                            self.read_request(function_block + 1, 0))
         if before_finish:
             before_finish()
-        self.send_cv_batch(function_block + 1, 0, [0x10, 0x80, 0x03, 0x40],
+        self.send_cv_batch(function_block + 1, 0, [0x10, 0x87, 0x25, 0x00],
                            self.read_request(176, 0) if full_blocks else None)
         if full_blocks:
             for cv, block_type, next_cv in ((176, 5, 312), (312, 7, 300),
@@ -2151,7 +2151,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIn(".uid=0x4002", saved)
         self.assertIn(".sid=0x2", saved)
         self.assertIn(".mfxuid=0x12345678", saved)
-        self.assertIn("..typ=160", saved)
+        self.assertIn("..typ=187", saved)
         self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
 
         self.inject_can_frame(discovery, verify)
