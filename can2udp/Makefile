@@ -183,11 +183,21 @@ endif
 
 define Package/can2udp/postinst
         ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update
-        ln -sf /www/config $${IPKG_INSTROOT}/www/betatest/cs2
-        ln -sf /www/config $${IPKG_INSTROOT}/betatest/cs2
 	config_dir="$${IPKG_INSTROOT}/www/config"; \
 	if [ ! -d "$$config_dir" ]; then \
 		echo "Missing configuration directory: $$config_dir" >&2; exit 1; \
+	fi; \
+	for link in "$${IPKG_INSTROOT}/www/betatest/cs2" "$${IPKG_INSTROOT}/betatest/cs2"; do \
+		if [ -d "$$link" ] && [ ! -L "$$link" ]; then \
+			echo "Cannot replace directory with configuration link: $$link" >&2; exit 1; \
+		fi; \
+		ln -sfn /www/config "$$link" || exit 1; \
+	done; \
+	if [ -L "$$config_dir/config" ]; then \
+		target=$$(readlink "$$config_dir/config") || exit 1; \
+		if [ "$$target" = /www/config ]; then \
+			rm -f "$$config_dir/config" || exit 1; \
+		fi; \
 	fi; \
 	failed=$$(find "$$config_dir" \( -type d ! -exec chmod a+x {} \; -o \
 		-type f -name '*.cs2' ! -exec chmod a+r {} \; \) -print) || exit 1; \

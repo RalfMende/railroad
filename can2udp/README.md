@@ -53,6 +53,8 @@ network ports and must not run simultaneously.
 
 Installation makes existing `.cs2` files under `/www/config` readable by
 everyone and makes their directories traversable, including in subdirectories.
+It preserves the `/betatest/cs2` links on repeated installation and removes
+the accidental `/www/config/config` self-link created by older packages.
 
 OpenWrt preserves modified init scripts listed as conffiles during upgrades,
 placing a replacement beside them with an `-opkg` suffix. After upgrading,

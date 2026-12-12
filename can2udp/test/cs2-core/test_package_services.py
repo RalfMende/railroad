@@ -37,7 +37,8 @@ class TestPackageServices(unittest.TestCase):
             self.assertIn("/package/usr/share/can2udp/ms2-loco-list.init", result.stdout)
 
     def run_postinst(self, old_can2lan=False, live=False, running=(), pidof_error=None,
-                     stop_error=None, chmod_error=False):
+                     stop_error=None, chmod_error=False, existing_links=False, nested=None,
+                     conflict=False, repeat=1, verify=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
@@ -51,6 +52,14 @@ class TestPackageServices(unittest.TestCase):
                 config.write_text("existing configuration\n")
                 config.chmod(0o600)
             (root / "www/config/gleisbilder").chmod(0o700)
+            if existing_links:
+                for name in ("www/betatest/cs2", "betatest/cs2"):
+                    (root / name).symlink_to(root / "www/config")
+            if nested is not None:
+                (root / "www/config/config").symlink_to(nested)
+            if conflict:
+                (root / "www/betatest/cs2").mkdir()
+                (root / "www/betatest/cs2/custom").write_text("keep\n")
             old_script = root / "etc/init.d/can2lan"
             if old_can2lan:
                 old_script.write_text("existing custom service\n")
@@ -92,7 +101,12 @@ class TestPackageServices(unittest.TestCase):
                        PATH=str(commands) + os.pathsep + os.environ["PATH"],
                        STOP_ERROR=stop_error or "", PIDOF_ERROR=pidof_error or "",
                        RUNNING=" ".join(running))
-            result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+            for attempt in range(repeat):
+                result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+                if attempt < repeat - 1:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            if verify:
+                verify(root)
             if old_can2lan:
                 self.assertEqual(old_script.read_text(), "existing custom service\n")
             links = list((root / "etc/rc.d").iterdir())
@@ -150,4 +164,32 @@ class TestPackageServices(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not update configuration permissions:", result.stderr)
         self.assertIn("lokomotive.cs2", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_repeated_install_repairs_self_link_without_recreating_it(self):
+        def verify(root):
+            for name in ("www/betatest/cs2", "betatest/cs2"):
+                self.assertTrue((root / name).is_symlink())
+                self.assertEqual(os.readlink(root / name), "/www/config")
+            self.assertFalse(os.path.lexists(root / "www/config/config"))
+
+        result, _, _, _ = self.run_postinst(existing_links=True, nested="/www/config",
+                                             repeat=2, verify=verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_install_preserves_unrelated_config_link(self):
+        def verify(root):
+            self.assertEqual(os.readlink(root / "www/config/config"), "../custom")
+
+        result, _, _, _ = self.run_postinst(nested="../custom", verify=verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_install_does_not_replace_existing_betatest_directory(self):
+        def verify(root):
+            self.assertEqual((root / "www/betatest/cs2/custom").read_text(), "keep\n")
+            self.assertFalse(os.path.lexists(root / "www/betatest/cs2/config"))
+
+        result, calls, _, _ = self.run_postinst(conflict=True, verify=verify)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot replace directory with configuration link", result.stderr)
         self.assertEqual(calls, [])
