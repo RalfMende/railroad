@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=can2udp
-PKG_RELEASE:=2.62
+PKG_RELEASE:=2.62.1
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -40,7 +40,7 @@ define Build/Compile
 endef
 
 define Package/can2udp/conffiles
-/etc/init.d/can2lan
+$(if $(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),,/etc/init.d/can2lan)
 /etc/init.d/cs2-core
 /www/config/lokomotive.cs2
 /www/config/magnetartikel.cs2
@@ -72,7 +72,9 @@ define Package/can2udp/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/xntcpd $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/spitest $(1)/usr/bin/
 	$(INSTALL_DIR) $(1)/etc/init.d
+ifeq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_BIN) ./files/can2lan.init $(1)/etc/init.d/can2lan
+endif
 
 ifneq (,$(findstring a5-v11,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
@@ -113,8 +115,9 @@ endif
 
 ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_srse2 $(1)/etc/init.d/can2lan
-	$(INSTALL_BIN) ./files/cs2-core.init_srse2 $(1)/etc/init.d/cs2-core
+	$(INSTALL_DIR) $(1)/usr/share/can2udp
+	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/usr/share/can2udp/can2lan.init
+	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
 	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/etc/init.d/ms2-loco-list
@@ -124,9 +127,11 @@ ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 endif
 
 ifneq (,$(findstring onion_omega2p,$(CONFIG_TARGET_PROFILE)))
+ifeq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/etc/init.d/can2lan
 	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
+endif
 endif
 
 ifneq (,$(findstring tplink_tl-wr902ac-v3,$(CONFIG_TARGET_PROFILE)))
@@ -158,10 +163,20 @@ endif
 	$(INSTALL_DIR) $(1)/betatest
 endef
 
+ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
+define Package/can2udp/enable-cs2-core
+	if [ -f "$${IPKG_INSTROOT}/etc/init.d/can2lan" ]; then \
+		/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/can2lan" disable || exit 1; \
+	fi
+	/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/cs2-core" enable || exit 1
+endef
+endif
+
 define Package/can2udp/postinst
         ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update
         ln -sf /www/config $${IPKG_INSTROOT}/www/betatest/cs2
         ln -sf /www/config $${IPKG_INSTROOT}/betatest/cs2
+	$(Package/can2udp/enable-cs2-core)
 endef
 
 $(eval $(call BuildPackage,can2udp))

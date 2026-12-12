@@ -44,9 +44,17 @@ The other files are for testing or pre-alpha state.
 ### SRSEII builds and debugging
 
 `make -C src can2lan cs2-core` builds both programs. The OpenWrt package
-installs them as `/usr/bin/can2lan` and `/usr/bin/cs2-core`, with separate
-SRSEII init services. Choose one service to enable and run: they use the
-same CAN interface and network ports and must not run simultaneously.
+installs them as `/usr/bin/can2lan` and `/usr/bin/cs2-core`. On SRSEII
+(mt76x8), installation disables any existing can2lan service and enables
+and starts cs2-core using `wlan0,br-lan`. The legacy can2lan init script is
+provided at `/usr/share/can2udp/can2lan.init`, not automatically installed
+as a service. The programs use the same CAN interface and network ports and
+must not run simultaneously.
+
+OpenWrt preserves modified init scripts listed as conffiles during upgrades,
+placing a replacement beside them with an `-opkg` suffix. After upgrading,
+check that `/etc/init.d/cs2-core` uses `wlan0,br-lan`; merge any local changes
+before adopting a replacement.
 
 The VS Code launch configuration **cs2-core – SRSEII** cross-compiles with
 the `omega-sdk` Docker container, stops the installed gateway services, and

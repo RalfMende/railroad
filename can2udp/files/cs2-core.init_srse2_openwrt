@@ -4,14 +4,18 @@
 START=99
 
 start() {
-	omega2-ctrl gpiomux set uart1 uart
-	slcand -S 500000 /dev/ttyS1 can0
-	sleep 1
-	ifconfig can0 up
+	if ! ifconfig can0 >/dev/null 2>&1; then
+		omega2-ctrl gpiomux set uart1 uart || return 1
+		slcand -S 500000 /dev/ttyS1 can0 || return 1
+		sleep 1
+	fi
+	ifconfig can0 up || return 1
 
-	[ -e /www/config/ ] && {
-		cs2-core -T30 -mc /www/config -b wlan0,br-lan
-	}
+	if [ ! -d /www/config/ ]; then
+		echo "Missing configuration directory /www/config" >&2
+		return 1
+	fi
+	cs2-core -T30 -mc /www/config -b wlan0,br-lan
 }
 
 stop() {
