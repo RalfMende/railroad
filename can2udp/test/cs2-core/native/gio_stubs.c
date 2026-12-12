@@ -5,5 +5,4 @@
 #include "gateway.h"
 
 char **page_name;
-struct filter_t filter[2];
 unsigned char netframe[MAXDG];

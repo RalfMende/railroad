@@ -56,10 +56,6 @@ class CanFrame(ctypes.Structure):
                 ("pad", ctypes.c_uint8 * 3), ("data", ctypes.c_uint8 * 8)]
 
 
-class Filter(ctypes.Structure):
-    _fields_ = [("mask", ctypes.c_uint32), ("id", ctypes.c_uint32), ("use", ctypes.c_int)]
-
-
 class ConfigData(ctypes.Structure):
     _fields_ = [
         ("deflated_stream_size", ctypes.c_int), ("deflated_size", ctypes.c_int),

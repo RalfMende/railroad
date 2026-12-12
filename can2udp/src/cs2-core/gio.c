@@ -15,8 +15,6 @@
 /* a shorter break for updates */
 #define TIME_WAIT_US_SH	2 * 1000
 
-extern struct filter_t filter[2];
-
 /*
  * return string with CRLF removed from end
  */
@@ -317,15 +315,6 @@ int net_to_net(int net_socket, struct sockaddr *net_addr, unsigned char *netfram
 int frame_to_net(int net_socket, struct sockaddr *net_addr, struct can_frame *frame) {
     uint32_t canid;
     extern unsigned char netframe[MAXDG];
-
-    if (filter[0].use) {
-	if ((frame->can_id & filter[0].mask) == filter[0].id)
-	    return 0;
-    }
-    if (filter[1].use) {
-	if ((frame->can_id & filter[1].mask) == filter[1].id)
-	    return 0;
-    }
 
     memset(netframe, 0, CAN_ENCAP_SIZE);
     frame->can_id &= CAN_EFF_MASK;

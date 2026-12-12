@@ -41,16 +41,6 @@ class TestFrameToNet(unittest.TestCase):
         self.assertEqual(packet[5:13], bytes(range(8)))
         self.assertEqual(len(packet), CAN_ENCAP_SIZE)
 
-    def test_filter_excludes_matching_frame(self):
-        # like can2lan -x "0x00FF0000 0x00170000"
-        filters = [(0x00FF0000, 0x00170000)]
-        self.assertIsNone(frame_to_net(0x00171234 | CAN_EFF_FLAG, b"", 0, filters))
-
-    def test_filter_passes_non_matching_frame(self):
-        filters = [(0x00FF0000, 0x00170000)]
-        self.assertIsNotNone(frame_to_net(0x00181234 | CAN_EFF_FLAG, b"", 0, filters))
-
-
 class TestFrameToCan(unittest.TestCase):
     """Single frame conversion UDP/TCP -> CAN (frame_to_can in gio.c)."""
 
@@ -223,19 +213,6 @@ class TestNativeFrameToNet(LibTestCase):
         for can_id, data, dlc in cases:
             self.assertEqual(self._send(can_id, data, dlc), 0)
             self.assertEqual(self.b.recv(100), frame_to_net(can_id | CAN_EFF_FLAG, data, dlc))
-
-    def test_filter(self):
-        flt = (Filter * 2).in_dll(native_support.LIB, "filter")
-        flt[0].mask, flt[0].id, flt[0].use = 0x00FF0000, 0x00170000, 1
-        try:
-            self.assertEqual(self._send(0x00171234, b"", 0), 0)
-            self.b.setblocking(False)
-            with self.assertRaises(BlockingIOError):
-                self.b.recv(100)
-            self.assertEqual(self._send(0x00181234, b"", 0), 0)
-            self.assertEqual(self.b.recv(100)[0:4], bytes([0x00, 0x18, 0x12, 0x34]))
-        finally:
-            flt[0].use = 0
 
     def test_tcp_client_gets_frame_through_its_queue(self):
         c = Client(self)

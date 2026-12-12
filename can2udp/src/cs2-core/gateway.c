@@ -35,8 +35,6 @@ int pidfd, do_loop = 1;
 static const int MAXPENDING = 16;       /* max outstanding tcp connections */
 unsigned char netframe[MAXDG];
 
-struct filter_t filter[2];
-
 /* pending (incomplete) frame bytes of one TCP connection */
 struct tcp_rx_buf {
     uint8_t data[CAN_ENCAP_SIZE];
@@ -197,15 +195,11 @@ int gateway_run(int argc, char **argv) {
     struct cs2_core_t core = { 0 };	/* cs2_core_init() preserves the options parsed before it runs */
     struct cs2_core_io core_io;
     struct gw_io_ctx gw_io;
-    uint32_t id, mask;
-
     pidfd = 0;
     int background = 1;
     /* const int off = 0; */
     const int on = 1;
     char buffer[64];
-
-    memset(&filter, 0, sizeof(filter));
 
     /* the CS2 core delegates all CAN/UDP/TCP transmission to the gateway */
     gw_io.udp_socket = -1;
@@ -243,7 +237,7 @@ int gateway_run(int argc, char **argv) {
     strcpy(udp_dst_address, "255.255.255.255");
     strcpy(bcast_interface, "br-lan");
 
-    while ((opt = getopt(argc, argv, "c:b:i:kT:x:F:gSmvhf?")) != -1) {
+    while ((opt = getopt(argc, argv, "c:b:i:kT:F:Smvhf?")) != -1) {
 	switch (opt) {
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -276,12 +270,6 @@ int gateway_run(int argc, char **argv) {
 	case 'T':
 	    timeout = strtoul(optarg, (char **)NULL, 10);
 	    break;
-	case 'g':
-	    /* kept for backward compatibility, no effect: the periodic ping is
-	       now sent by default (master mode); use -S for the old behaviour */
-	    fprintf(stderr, "warning: option -g is obsolete and ignored (use -S for slave mode)\n");
-	    syslog(LOG_WARNING, "option -g is obsolete and ignored (use -S for slave mode)");
-	    break;
 	case 'S':
 	    core.slave = 1;
 	    break;
@@ -303,21 +291,6 @@ int gateway_run(int argc, char **argv) {
 	    break;
 	case 'f':
 	    background = 0;
-	    break;
-	case 'x':
-	    if (sscanf(optarg, "%x %x", &mask, &id) != 2) {
-		fprintf(stderr, "error scanning filter mask/id%s\n", optarg);
-		exit(EXIT_FAILURE);
-	    }
-	    if (filter[0].use) {
-		filter[1].mask = mask;
-		filter[1].id = id;
-		filter[1].use = 1;
-	    } else {
-		filter[0].mask = mask;
-		filter[0].id = id;
-		filter[0].use = 1;
-	    }
 	    break;
 	case 'h':
 	    print_usage(basename(argv[0]));

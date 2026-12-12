@@ -40,18 +40,10 @@ def crc_ccitt(data, seed=0xFFFF):
     return crc
 
 
-def frame_to_net(can_id, data, dlc=None, filters=()):
-    """Model of frame_to_net() in src/cs2-core/gio.c.
-
-    Returns the 13-byte UDP/TCP packet, or None if a filter matches.
-    filters: iterable of (mask, id) pairs (only active filters).
-    """
+def frame_to_net(can_id, data, dlc=None):
+    """Model of frame_to_net() in src/cs2-core/gio.c."""
     if dlc is None:
         dlc = len(data)
-    # filter check happens on the raw can_id (including flags), as in C
-    for mask, fid in filters:
-        if (can_id & mask) == fid:
-            return None
     can_id &= CAN_EFF_MASK
     frame = bytearray(CAN_ENCAP_SIZE)
     frame[0:4] = can_id.to_bytes(4, "big")
@@ -60,7 +52,7 @@ def frame_to_net(can_id, data, dlc=None, filters=()):
     return bytes(frame)
 
 
-def can_receive_path(can_id, dlc, data, filters=()):
+def can_receive_path(can_id, dlc, data):
     """Model of the CAN receive path: gateway_run() forwards every
     EFF frame to UDP and all TCP clients and additionally passes it to
     cs2_core_handle_can_frame() / cs2_core_handle_frame() in src/cs2-core/cs2-core.c.
@@ -73,8 +65,8 @@ def can_receive_path(can_id, dlc, data, filters=()):
     if not (can_id & CAN_EFF_FLAG):
         return None  # only EFF frames are valid
     if (can_id & BC_CHANGE_MASK) == BC_CHANGE_ID and dlc == 8:
-        return ("broadcast", frame_to_net(can_id, data, dlc, filters))
-    return ("forward", frame_to_net(can_id, data, dlc, filters))
+        return ("broadcast", frame_to_net(can_id, data, dlc))
+    return ("forward", frame_to_net(can_id, data, dlc))
 
 
 def send_tcp_config_data(content, canid, broadcast=False, fill=0):
@@ -119,7 +111,7 @@ def frame_to_can(packet):
     return (can_id, dlc, bytes(packet[5:13]))
 
 
-def udp_receive_path(packet, filters=()):
+def udp_receive_path(packet):
     """Model of the UDP receive path in gateway_run() of src/cs2-core/gateway.c.
 
     Returns ("can", frame) for every valid packet or None for packets that
