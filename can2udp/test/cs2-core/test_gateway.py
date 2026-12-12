@@ -765,12 +765,17 @@ class TestNativeGateway(unittest.TestCase):
         self.gw.stop()
         restarted = Gateway(self, ports=ports)
         restarted.connect()
-        restarted.connect_ascii()
 
     def test_restart_with_connected_tcp_client(self):
         self.check_restart_with_connected_tcp_client(self.gw.connect())
 
-    def test_restart_with_connected_secondary_tcp_client(self):
-        self.check_restart_with_connected_tcp_client(self.gw.connect_ascii())
+    def test_secondary_tcp_port_is_not_opened(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", self.gw.ports["tcp2"]))
+            listener.listen()
+            ports = self.gw.ports
+            self.gw.stop()
+            restarted = Gateway(self, ports=ports)
+            restarted.connect()
 
 

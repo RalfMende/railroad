@@ -16,7 +16,6 @@
 #include "cs2-core.h"
 #include "cs2-core-internal.h"
 #include "mfx.h"
-#include "ascii-frame.h"
 #include "read-cs2-config.h"
 #include <ctype.h>
 #include <errno.h>
@@ -2855,9 +2854,4 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     default:
 	break;
     }
-}
-
-int cs2_core_handle_ascii_frame(struct cs2_core_t *core, int tcp_socket, unsigned char *netframe, int length) {
-    (void)core;
-    return decode_ascii_frame(tcp_socket, netframe, length);
 }

@@ -15,9 +15,8 @@
  * data streams, CAN member pings). The gateway (gateway.c) owns the
  * transport: it forwards every received frame between CAN, UDP and TCP and
  * additionally passes it to the core for logical processing. All frame I/O
- * is delegated to the gateway through struct cs2_core_io. The legacy
- * secondary TCP ASCII protocol remains implemented unchanged in
- * ascii-frame.c. In master mode cs2_core_init() sends the 60113 start
+ * is delegated to the gateway through struct cs2_core_io.
+ * In master mode cs2_core_init() sends the 60113 start
  * sequence and arms the periodic CAN member ping timer.
  */
 
@@ -117,7 +116,4 @@ int cs2_core_copy_config(struct cs2_core_t *core);
 void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, int tcp_socket, unsigned char *netframe);
 /* logically process a frame received from the CAN bus (converted to the 13-byte network format) */
 void cs2_core_handle_can_frame(struct cs2_core_t *core, struct can_frame *frame);
-/* delegate a secondary-port ASCII command to the existing ASCII protocol handler */
-int cs2_core_handle_ascii_frame(struct cs2_core_t *core, int tcp_socket, unsigned char *netframe, int length);
-
 #endif /* _CS2_CORE_H_ */

@@ -26,7 +26,6 @@ static char *PIDFILE = "/var/run/cs2-core.pid";
 static const uint16_t UDP_LISTEN_PORT = 15731;
 static const uint16_t UDP_DESTINATION_PORT = 15730;
 static const uint16_t TCP_LISTEN_PORT = 15731;
-static const uint16_t TCP_ASCII_LISTEN_PORT = 15732;
 
 char config_dir[MAXLINE];
 char **page_name;
@@ -166,7 +165,7 @@ void signal_handler(int sig) {
 }
 
 int gateway_run(int argc, char **argv) {
-	int n, i, j, max_fds, opt, max_tcp_i, nready, conn_fd, timeout, ret, tcp_client[MAX_TCP_CONN], tcp_client2[MAX_TCP_CONN];
+	int n, i, j, max_fds, opt, max_tcp_i, nready, conn_fd, timeout, ret, tcp_client[MAX_TCP_CONN];
     struct sigaction sigact;
     sigset_t blockset, emptyset;
     struct can_frame frame;
@@ -175,8 +174,8 @@ int gateway_run(int argc, char **argv) {
     struct tcp_rx_buf tcp_rx[MAX_TCP_CONN];
     unsigned char tcp_frames[MAXDG + CAN_ENCAP_SIZE];
     /* UDP incoming socket, CAN socket, UDP broadcast socket, TCP socket */
-    int sa, sc, sb, st, st2, tcp_socket;
-    struct sockaddr_in saddr, baddr, tcp_addr, tcp_addr2;
+    int sa, sc, sb, st, tcp_socket;
+    struct sockaddr_in saddr, baddr, tcp_addr;
     /* vars for determing broadcast address */
     struct sockaddr_can caddr;
     struct ifreq ifr;
@@ -404,30 +403,7 @@ int gateway_run(int argc, char **argv) {
     /* prepare TCP clients array */
     max_tcp_i = -1;		/* index into tcp_client[] array */
     memset(tcp_client, -1, sizeof(tcp_client));
-    memset(tcp_client2, -1, sizeof(tcp_client2));
     memset(tcp_rx, 0, sizeof(tcp_rx));
-
-    /* prepare second TCP socket */
-    st2 = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (st2 < 0) {
-	fprintf(stderr, "creating second TCP socket error: %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    if (setsockopt(st2, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
-	fprintf(stderr, "error setting second TCP socket reuse option: %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    tcp_addr2.sin_family = AF_INET;
-    tcp_addr2.sin_addr.s_addr = htonl(INADDR_ANY);
-    tcp_addr2.sin_port = htons(TCP_ASCII_LISTEN_PORT);
-    if (bind(st2, (struct sockaddr *)&tcp_addr2, sizeof(tcp_addr2)) < 0) {
-	fprintf(stderr, "binding second TCP socket error: %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    if (listen(st2, MAXPENDING) < 0) {
-	fprintf(stderr, "starting TCP listener error: %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
 
     /* prepare CAN socket */
     memset(&caddr, 0, sizeof(caddr));
@@ -508,8 +484,7 @@ int gateway_run(int argc, char **argv) {
     FD_SET(sc, &all_fds);
     FD_SET(sa, &all_fds);
     FD_SET(st, &all_fds);
-    FD_SET(st2, &all_fds);
-    max_fds = MAX(MAX(MAX(sc, sa), st), st2);
+    max_fds = MAX(MAX(sc, sa), st);
     if (core.event_fd >= 0) {
 	FD_SET(core.event_fd, &all_fds);
 	max_fds = MAX(max_fds, core.event_fd);
@@ -655,43 +630,6 @@ int gateway_run(int argc, char **argv) {
 	    if (--nready <= 0)
 		continue;	/* no more readable descriptors */
 	}
-	/* received a packet on second TCP port */
-	if (FD_ISSET(st2, &read_fds)) {
-	    conn_fd = accept(st2, (struct sockaddr *)&tcp_addr2, &tcp_client_length);
-	    if (conn_fd < 0) {
-		syslog(LOG_ERR, "%s: accept on second TCP port failed: %s\n", __func__, strerror(errno));
-		if (--nready <= 0)
-		    continue;
-	    } else {
-	    if (core.cfg.verbose && !background) {
-		printf("new client request: %s, port %d conn fd: %d max fds: %d active tcp_cons:%d\n", inet_ntop(AF_INET, &(tcp_addr2.sin_addr),
-			buffer, sizeof(buffer)), ntohs(tcp_addr2.sin_port), conn_fd, max_fds, tcp_connections);
-	    }
-	    syslog(LOG_NOTICE, "%s: new client request: %s port %d conn fd: %d max fds: %d active tcp_cons:%d\n", __func__,
-			 inet_ntop(AF_INET, &(tcp_addr2.sin_addr), buffer, sizeof(buffer)), ntohs(tcp_addr2.sin_port), conn_fd, max_fds, tcp_connections);
-	    if (tcp_connections == MAX_TCP_CONN) {
-		shutdown(conn_fd, SHUT_RDWR);
-		close(conn_fd);
-		fprintf(stderr, "too many TCP clients\n");
-		syslog(LOG_ERR, "%s: too many TCP clients\n", __func__);
-	    } else {
-		tcp_connections++;
-		for (i = 0; i < MAX_TCP_CONN; i++) {
-		    if (tcp_client2[i] < 0) {
-			tcp_client2[i] = conn_fd;	/* save new TCP client descriptor */
-			break;
-		    }
-		}
-		FD_SET(conn_fd, &all_fds);		/* add new descriptor to set */
-		max_fds = MAX(conn_fd, max_fds);	/* for select */
-		max_tcp_i = MAX(i, max_tcp_i);	/* max index in tcp_client[] array */
-	    }
-	    }
-
-	    if (--nready <= 0)
-		continue;	/* no more readable descriptors */
-	}
-
 	/* check for already connected TCP clients */
 	for (i = 0; i <= max_tcp_i; i++) {	/* check all clients for data */
 	    tcp_socket = tcp_client[i];
@@ -738,36 +676,6 @@ int gateway_run(int argc, char **argv) {
 		    break;	/* no more readable descriptors */
 	    }
 	}
-	/* packet on the second TCP port */
-	for (i = 0; i <= max_tcp_i; i++) {	/* check all clients for data */
-	    tcp_socket = tcp_client2[i];
-	    if (tcp_socket < 0)
-		continue;
-	    if (FD_ISSET(tcp_socket, &read_fds)) {
-		if (core.cfg.verbose && !background) {
-		    time_stamp(timestamp);
-		    printf("%s TCP2 socket packet from: %s\n", timestamp, inet_ntop(AF_INET, &tcp_addr2.sin_addr, buffer, sizeof(buffer)));
-		}
-		n = read(tcp_socket, netframe, MAXDG);
-		if ((n < 0) && ((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK))) {
-		    /* nothing to read after all - try again with the next select() */
-		} else if (n <= 0) {
-		    /* connection closed by client or read error (e.g. ECONNRESET) */
-		    if (n < 0)
-			syslog(LOG_ERR, "%s: reading TCP2 data error: %s\n", __func__, strerror(errno));
-		    if (core.cfg.verbose && !background) {
-			time_stamp(timestamp);
-			printf("%s client %s closed connection\n", timestamp, inet_ntop(AF_INET, &tcp_addr2.sin_addr, buffer, sizeof(buffer)));
-		    }
-		    syslog(LOG_NOTICE, "%s: client %s closed connection\n", __func__, inet_ntop(AF_INET, &tcp_addr2.sin_addr, buffer, sizeof(buffer)));
-		    close_tcp_client(&tcp_client2[i], NULL, &all_fds, &tcp_connections);
-		} else {
-		    cs2_core_handle_ascii_frame(&core, tcp_socket, netframe, n);
-		}
-		if (--nready <= 0)
-		    break;	/* no more readable descriptors */
-	    }
-	}
     }
     cs2_core_close(&core);
     if (page_name)
@@ -783,7 +691,6 @@ int gateway_run(int argc, char **argv) {
     close(sa);
     close(sb);
     close(st);
-    close(st2);
     if (pidfd) {
 	if (unlink(PIDFILE) == -1) {
 	    syslog(LOG_ERR, "Cannot remove pidfile '%s'\n", PIDFILE);
