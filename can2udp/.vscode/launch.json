@@ -33,6 +33,38 @@
           "text": "-target-select remote 192.168.65.254:2346"
         }
       ]
+    },
+    {
+      "name": "can2lan – SRSEII",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "/work/can2udp-debug-src/can2lan-debug",
+      "cwd": "/work/can2udp-debug-src",
+      "preLaunchTask": "deploy can2lan-debug",
+      "MIMode": "gdb",
+      "targetArchitecture": "mips",
+      "pipeTransport": {
+          "pipeProgram": "${workspaceFolder}/.vscode/gdb-in-docker.sh",
+          "pipeArgs": [],
+          "pipeCwd": "${workspaceFolder}",
+          "debuggerPath": "gdb"
+      },
+      "sourceFileMap": {
+        "/work/can2udp-debug-src": "${workspaceFolder}/src"
+      },
+      "stopAtConnect": false,
+      "launchCompleteCommand": "exec-continue",
+      "setupCommands": [
+        {
+          "text": "-file-exec-and-symbols /work/can2udp-debug-src/can2lan-debug"
+        },
+        {
+          "text": "set substitute-path /work/can2udp-debug-src ${workspaceFolder}/src"
+        },
+        {
+          "text": "-target-select remote 192.168.65.254:2346"
+        }
+      ]
     }
   ]
 }

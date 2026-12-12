@@ -4,7 +4,14 @@
     {
       "label": "deploy cs2-core-debug",
       "type": "shell",
-      "command": "${workspaceFolder}/.vscode/deploy-debug.sh"
+      "command": "${workspaceFolder}/.vscode/deploy-debug.sh",
+      "args": ["cs2-core"]
+    },
+    {
+      "label": "deploy can2lan-debug",
+      "type": "shell",
+      "command": "${workspaceFolder}/.vscode/deploy-debug.sh",
+      "args": ["can2lan"]
     }
   ]
 }
