@@ -2,10 +2,16 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "deploy cs2-core-debug",
+      "label": "deploy cs2-core-master-debug",
       "type": "shell",
       "command": "${workspaceFolder}/.vscode/deploy-debug.sh",
-      "args": ["cs2-core"]
+      "args": ["cs2-core", "master"]
+    },
+    {
+      "label": "deploy cs2-core-slave-debug",
+      "type": "shell",
+      "command": "${workspaceFolder}/.vscode/deploy-debug.sh",
+      "args": ["cs2-core", "slave"]
     },
     {
       "label": "deploy can2lan-debug",

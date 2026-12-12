@@ -2,10 +2,15 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROGRAM="${1:-cs2-core}"
+MODE="${2:-master}"
 case "$PROGRAM" in
   cs2-core) BINARY=cs2-core/cs2-core ;;
   can2lan) BINARY=can2lan ;;
   *) echo "Unknown debug program: $PROGRAM" >&2; exit 1 ;;
+esac
+case "$PROGRAM:$MODE" in
+  cs2-core:master|cs2-core:slave|can2lan:master) ;;
+  *) echo "Unsupported debug mode $MODE for $PROGRAM" >&2; exit 1 ;;
 esac
 DEBUG_BINARY="$PROGRAM-debug"
 S=/work/openwrt-sdk-21.02.7-ramips-mt76x8_gcc-8.4.0_musl.Linux-x86_64/staging_dir
@@ -54,11 +59,16 @@ ssh $SSH_OPTS root@gleisbox '
     rm -f "$pidfile"
   done'
 scp $SSH_OPTS "/tmp/$DEBUG_BINARY" "root@gleisbox:/tmp/$DEBUG_BINARY"
-ssh $SSH_OPTS root@gleisbox "sh -s -- '$PROGRAM'" <<'REMOTE'
+ssh $SSH_OPTS root@gleisbox "sh -s -- '$PROGRAM' '$MODE'" <<'REMOTE'
   set -e
   program=$1
+  mode=$2
+  set --
+  if [ "$mode" = slave ]; then
+    set -- -S
+  fi
   chmod +x "/tmp/$program-debug"
-  nohup /usr/bin/gdbserver 127.0.0.1:2345 "/tmp/$program-debug" -T30 -m -c /www/config -b wlan0,br-lan -f -v >"/tmp/$program-gdbserver.log" 2>&1 </dev/null &
+  nohup /usr/bin/gdbserver 127.0.0.1:2345 "/tmp/$program-debug" -T30 -m -c /www/config -b wlan0,br-lan -f -v "$@" >"/tmp/$program-gdbserver.log" 2>&1 </dev/null &
   pid=$!
   echo "$pid" >"/tmp/$program-gdbserver.pid"
   sleep 1
