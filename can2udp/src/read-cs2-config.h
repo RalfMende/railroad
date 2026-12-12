@@ -59,6 +59,8 @@ void read_track_pages(char *dir);
 int read_loco_data(char *config_file, int config_type);
 int read_loco_data_with_callback(char *config_file, int config_type,
 				 int (*callback)(const struct loco_data_t *, void *), void *arg);
+int read_loco_memory_with_callback(const char *data, size_t length,
+				   int (*callback)(const struct loco_data_t *, void *), void *arg);
 int read_loco_names(char *config_file);
 int show_loco_list(FILE *file, int maxnmbr);
 void show_loco_names(FILE *file, int low, int nmbr);

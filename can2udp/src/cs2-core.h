@@ -56,6 +56,7 @@ struct cs2_core_loco;
 struct cs2_loknamen_request;
 struct cs2_config_stream;
 struct cs2_mfx_state;
+struct cs2_config_document;
 
 struct cs2_core_t {
     struct cs2_config_data_t cfg;	/* config clone/stream state */
@@ -63,6 +64,8 @@ struct cs2_core_t {
     char *config_dir;
     struct cs2_core_loco *locos;
     size_t loco_count;
+    struct cs2_config_document *loco_document;
+    struct cs2_config_document *magnet_document;
     struct cs2_loknamen_request *loknamen_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;

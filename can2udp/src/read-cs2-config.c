@@ -876,11 +876,11 @@ void read_track_pages(char *dir) {
     }
 }
 
-int read_loco_data_with_callback(char *config_file, int config_type,
-				 int (*callback)(const struct loco_data_t *, void *), void *arg) {
+static int read_loco_data_internal(char *config_file, int config_type, FILE *input,
+				   int (*callback)(const struct loco_data_t *, void *), void *arg) {
     int l0_token_n, l1_token_n, l2_token_n, loco_complete;
     int result = EXIT_SUCCESS;
-    FILE *fp = NULL;
+    FILE *fp = input;
     char line[MAXSIZE];
     char *name = NULL, *type = NULL, *icon = NULL, *sret = NULL;
     int16_t function, temp, mfx_data;
@@ -894,7 +894,7 @@ int read_loco_data_with_callback(char *config_file, int config_type,
     loco_complete = 0;
 
     if (config_type && CONFIG_FILE) {
-	if ((fp = fopen(config_file, "r")) == NULL) {
+	if (!fp && (fp = fopen(config_file, "r")) == NULL) {
 	    fprintf(stderr, "can't open config file %s: %s\n", config_file, strerror(errno));
 	    return (EXIT_FAILURE);
 	}
@@ -1297,6 +1297,21 @@ cleanup:
 
     /* printf("loco data count: %u\n", HASH_COUNT(loco_data)); */
     return result;
+}
+
+int read_loco_data_with_callback(char *config_file, int config_type,
+				 int (*callback)(const struct loco_data_t *, void *), void *arg) {
+    return read_loco_data_internal(config_file, config_type, NULL, callback, arg);
+}
+
+int read_loco_memory_with_callback(const char *data, size_t length,
+				   int (*callback)(const struct loco_data_t *, void *), void *arg) {
+    FILE *input = fmemopen((void *)data, length, "r");
+    if (!input) {
+	fprintf(stderr, "%s: can't open locomotive snapshot: %s\n", __func__, strerror(errno));
+	return EXIT_FAILURE;
+    }
+    return read_loco_data_internal(NULL, CONFIG_FILE, input, callback, arg);
 }
 
 int read_loco_data(char *config_file, int config_type) {

@@ -17,6 +17,15 @@ in master mode the core does not answer their version requests. CAN requests are
 forwarded to UDP and TCP clients. Whether an MS2 completes registration
 without those answers has not yet been verified on real hardware.
 
+In master mode, locomotive and magnet configuration files are loaded at
+startup and retained in memory. MS2 `loknamen`, `lokliste`, `lokinfo` and
+`maginfo`, and complete `loks` and `mags` responses use this snapshot.
+Changes made directly to the files become visible after a restart; newly
+registered mfx locomotives are added to the snapshot and persisted.
+`lokinfo` for an mfx locomotive is not sent unless its configuration includes
+the complete `.mfxAdr` data. The current mfx import does not obtain those
+addresses. MS2 compatibility of these responses still requires hardware tests.
+
 The master GUI UID, hash and software version are temporary trace values; do
 not connect this master to the same digital system, including via a gateway,
 as the CS2 from which the trace was recorded.

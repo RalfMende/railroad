@@ -196,6 +196,8 @@ class TestNativeLocoState(LibTestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         with open(os.path.join(self.dir, "gleisbild.cs2"), "w") as fp:
             fp.write("[gleisbild]\n")
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
+            fp.write("[magnetartikel]\n")
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n .name=Zug B\n .uid=0x4001\n"
                      " .velocity=999\n .richtung=2\n"
@@ -1452,7 +1454,7 @@ class TestNativeGateway(unittest.TestCase):
 
     def test_tcp_unknown_config_request_is_forwarded_unchanged(self):
         client = self.gw.connect()
-        request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"lokinfo\0"
+        request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"unknown\0"
         client.sendall(request)
         self.assertEqual(recv_exact(client, 13), bytes([0x00, 0x41]) + request[2:])
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
@@ -1813,6 +1815,136 @@ class TestNativeLocoNames(unittest.TestCase):
         self.assertIsNone(self.gw.bus_recv(0.2))
         self.assertIsNone(self.gw.udp_recv(0.2))
 
+    def test_info_streams_use_startup_snapshot(self):
+        loco = ("[lokomotive]\nlokomotive\n .name=lokliste Express\n .uid=0x4005\n"
+                " .adresse=0x5\n .typ=mfx\n .mfxuid=0x1234\n .av=25\n"
+                " .funktionen\n ..nr=0\n ..typ=43\n"
+                " .funktionen\n ..nr=1\n"
+                " .funktionen_2\n ..nr=16\n ..typ=12\n .mfxAdr\n"
+                " ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
+                " ..speedtable=179\n ..volume=301\n ..numfunc=16\n ..func=65\n")
+        magnets = ("[magnetartikel]\nartikel\n .id=1\n .name=Weiche 1\n"
+                   " .typ=rechtsweiche\n .stellung=0\n .schaltzeit=200\n .dectyp=mm2\n"
+                   "artikel\n .id=3\n .name=Weiche 3\n .typ=linksweiche\n"
+                   " .schaltzeit=150\n .dectyp=dcc\n")
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write(loco)
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
+            fp.write(magnets)
+        self.gw = Gateway(self, config_dir=self.dir)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        self.clients = [self.gw.connect(), self.gw.connect()]
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\n")
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
+            fp.write("[magnetartikel]\n")
+
+        def request(data, ack=False):
+            wire = bytes.fromhex("0040bf0b08") + data
+            self.gw.bus_send(0x0040bf0b, data)
+            if ack:
+                reply = bytes.fromhex("00414b0f08") + data
+                self.assertEqual(self.gw.bus_recv(), frame_to_can(reply))
+                self.assertEqual(self.gw.udp_recv(), reply)
+                for client in self.clients:
+                    self.assertEqual(recv_exact(client, 13), reply)
+            self.assertEqual(self.gw.udp_recv(), wire)
+            for client in self.clients:
+                self.assertEqual(recv_exact(client, 13), wire)
+
+        def stream():
+            header = self.gw.udp_recv()
+            self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+            length = int.from_bytes(header[5:9], "big")
+            frames = [header] + [self.gw.udp_recv() for _ in range((length + 7) // 8)]
+            self.assertEqual([self.gw.bus_recv(5) for _ in frames],
+                             [frame_to_can(frame) for frame in frames])
+            for client in self.clients:
+                self.assertEqual(split_frames(recv_exact(client, len(frames) * 13, timeout=10)), frames)
+            payload = b"".join(frame[5:] for frame in frames[1:])
+            self.assertEqual(int.from_bytes(header[9:11], "big"), crc_ccitt(payload))
+            return payload[:length]
+
+        request(b"lokinfo\0")
+        request(b"lokliste")
+        request(b" Express", ack=True)
+        info = stream()
+        self.assertIn(b" .name=lokliste Express\n", info)
+        self.assertIn(b" .fkt\n ..nr=0\n ..typ=43\n", info)
+        self.assertIn(b" .fkt\n ..nr=1\n ..typ=0\n", info)
+        self.assertIn(b" .fkt2\n ..nr2=16\n ..typ2=12\n", info)
+        self.assertIn(b" ..addr=324\n", info)
+
+        request(b"maginfo\0")
+        request(b"1 2\0\0\0\0\0", ack=True)
+        info = stream()
+        self.assertIn(b" .name=Weiche 1\n", info)
+        self.assertNotIn(b" .name=Weiche 3\n", info)
+
+        client = self.clients[0]
+        for name, content in ((b"loks", loco.encode()), (b"mags", magnets.encode())):
+            wire = bytes.fromhex("0040123408") + name.ljust(8, b"\0")
+            client.sendall(wire)
+            self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + wire[5:])
+            expected = model_config_stream(content, 0x00401234)
+            self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+            self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0041123408") + wire[5:])
+            self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+            self.assertEqual(self.gw.bus_recv(), frame_to_can(wire))
+
+    def test_mfx_info_without_address_data_is_not_sent(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Testlok\n .uid=0x4001\n"
+                     " .adresse=1\n .typ=mfx\n")
+        self.gw = Gateway(self, config_dir=self.dir)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        client = self.gw.connect()
+        for data in (b"lokinfo\0", b"Testlok\0", bytes(8)):
+            self.gw.bus_send(0x0040bf0b, data)
+            wire = bytes.fromhex("0040bf0b08") + data
+            self.assertEqual(self.gw.udp_recv(), wire)
+            self.assertEqual(recv_exact(client, 13), wire)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+        client.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
+
+    def test_maginfo_network_routing_and_requester_isolation(self):
+        self.start_gateway(["Zug A"])
+        client, other = self.clients
+        prefix = bytes.fromhex("0040bf0b08")
+        for data in (b"maginfo\0", b"1 1\0\0\0\0\0"):
+            client.sendall(prefix + data)
+            self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + data))
+        ack = bytes.fromhex("00414b0f08") + b"1 1\0\0\0\0\0"
+        self.assertEqual(recv_exact(client, 13), ack)
+        self.assertEqual(self.gw.udp_recv(), ack)
+        header = recv_exact(client, 13)
+        self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+        count = (int.from_bytes(header[5:9], "big") + 7) // 8
+        frames = [header] + split_frames(recv_exact(client, count * 13, timeout=10))
+        self.assertEqual([self.gw.udp_recv() for _ in frames], frames)
+        self.assertIn(b" .id=1\n", b"".join(frame[5:] for frame in frames[1:]))
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        other.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            other.recv(1)
+
+        for data in (b"maginfo\0", b"1 1\0\0\0\0\0"):
+            self.gw.udp_send(prefix + data)
+            self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + data))
+        self.assertEqual(self.gw.udp_recv(), ack)
+        header = self.gw.udp_recv()
+        self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+        count = (int.from_bytes(header[5:9], "big") + 7) // 8
+        for _ in range(count):
+            self.gw.udp_recv()
+        for sock in (client, other):
+            sock.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                sock.recv(1)
+
 
 class TestNativeMfxRegistration(unittest.TestCase):
     def setUp(self):
@@ -1899,6 +2031,12 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIn(".sid=0x2", saved)
         self.assertIn(".mfxuid=0x12345678", saved)
         self.assertIn("..typ=160", saved)
+        client = self.gw.connect()
+        request = bytes.fromhex("0040123408") + b"loks\0\0\0\0"
+        client.sendall(request)
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
+        expected = model_config_stream(saved.encode(), 0x00401234)
+        self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
 
     def test_slave_does_not_start_mfx_registration(self):
         self.start_gateway(slave=True)

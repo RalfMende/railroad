@@ -89,11 +89,24 @@ extern char **page_name;
 
 struct cs2_core_loco {
     char *name;
+    char *type;
     uint32_t uid;
     uint32_t mfxuid;
     uint16_t sid;
     unsigned int velocity;
     unsigned int direction;
+};
+
+struct cs2_config_record {
+    size_t start;
+    size_t end;
+};
+
+struct cs2_config_document {
+    char *data;
+    size_t length;
+    struct cs2_config_record *records;
+    size_t count;
 };
 
 enum cs2_mfx_stage {
@@ -140,6 +153,10 @@ struct cs2_mfx_state {
 
 struct cs2_loknamen_request {
     uint16_t hash;
+    enum cs2_core_source source;
+    int tcp_socket;
+    enum { CS2_NAMES, CS2_INFO_NAME1, CS2_INFO_NAME2, CS2_MAGINFO } kind;
+    char name[17];
     struct cs2_loknamen_request *next;
 };
 
@@ -151,6 +168,8 @@ struct cs2_config_stream {
     uint16_t crc;
     uint8_t header_dlc;
     int header_sent;
+    enum cs2_core_source source;
+    int tcp_socket;
     struct cs2_config_stream *next;
 };
 
@@ -162,25 +181,31 @@ static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     struct cs2_core_t *core = arg;
     struct cs2_core_loco *locos, *loco;
     char *name = strdup(config->name);
+    char *type = config->type ? strdup(config->type) : NULL;
 
-    if (!name) {
+    if (!name || (config->type && !type)) {
+	free(name);
+	free(type);
 	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive name:", strerror(errno));
 	return -1;
     }
     if (core->loco_count == SIZE_MAX / sizeof(*core->locos)) {
 	free(name);
+	free(type);
 	fprint_syslog(stderr, LOG_ERR, "too many locomotives");
 	return -1;
     }
     locos = realloc(core->locos, (core->loco_count + 1) * sizeof(*core->locos));
     if (!locos) {
 	free(name);
+	free(type);
 	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive state:", strerror(errno));
 	return -1;
     }
     core->locos = locos;
     loco = &core->locos[core->loco_count++];
     loco->name = name;
+    loco->type = type;
     loco->uid = config->uid;
     loco->mfxuid = config->mfxuid;
     loco->sid = config->sid;
@@ -191,9 +216,106 @@ static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     return 0;
 }
 
+static void cs2_config_document_free(struct cs2_config_document *document) {
+    if (!document)
+	return;
+    free(document->records);
+    free(document->data);
+    free(document);
+}
+
+static struct cs2_config_document *cs2_config_document_create(char *data, size_t length,
+							       const char *entry) {
+    struct cs2_config_document *doc = calloc(1, sizeof(*doc));
+    size_t pos = 0, entry_len = strlen(entry);
+
+    if (!doc) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate configuration:", strerror(errno));
+	free(data);
+	return NULL;
+    }
+    doc->data = data;
+    doc->length = length;
+    while (pos < length) {
+	size_t start = pos, line_len;
+	struct cs2_config_record *records;
+	while (pos < length && data[pos] != '\n')
+	    pos++;
+	line_len = pos - start;
+	if (line_len >= MAXSIZE) {
+	    syslog(LOG_ERR, "%s: configuration line exceeds parser limit\n", __func__);
+	    cs2_config_document_free(doc);
+	    return NULL;
+	}
+	if (line_len && data[start + line_len - 1] == '\r')
+	    line_len--;
+	if (pos < length)
+	    pos++;
+	if (line_len != entry_len || memcmp(data + start, entry, entry_len))
+	    continue;
+	if (doc->count == SIZE_MAX / sizeof(*records))
+	    goto failed;
+	records = realloc(doc->records, (doc->count + 1) * sizeof(*records));
+	if (!records)
+	    goto failed;
+	doc->records = records;
+	if (doc->count)
+	    doc->records[doc->count - 1].end = start;
+	doc->records[doc->count].start = start;
+	doc->records[doc->count++].end = length;
+    }
+    return doc;
+failed:
+    fprint_syslog_wc(stderr, LOG_ERR, "can't index configuration:", strerror(errno));
+    cs2_config_document_free(doc);
+    return NULL;
+}
+
+static struct cs2_config_document *cs2_config_document_load(const char *filename,
+							     const char *entry) {
+    FILE *input = fopen(filename, "rb"), *output;
+    char buffer[8192], *data = NULL;
+    size_t length = 0, n;
+    int failed = 0;
+
+    if (!input) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't open configuration:", strerror(errno));
+	return NULL;
+    }
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fclose(input);
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate configuration:", strerror(errno));
+	return NULL;
+    }
+    while ((n = fread(buffer, 1, sizeof(buffer), input)) != 0)
+	if (fwrite(buffer, 1, n, output) != n) {
+	    failed = 1;
+	    break;
+	}
+    if (ferror(input))
+	failed = 1;
+    if (fclose(input) != 0)
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed || memchr(data, '\0', length)) {
+	syslog(LOG_ERR, "%s: invalid or unreadable configuration %s\n", __func__, filename);
+	free(data);
+	return NULL;
+    }
+    return cs2_config_document_create(data, length, entry);
+}
+
 static int cs2_core_load_locos(struct cs2_core_t *core, char *filename) {
+    int result;
     delete_all_loco_data();
-    if (read_loco_data_with_callback(filename, CONFIG_FILE, cs2_core_add_loco, core) != 0) {
+    if (core->loco_document)
+	result = read_loco_memory_with_callback(core->loco_document->data,
+						core->loco_document->length, cs2_core_add_loco, core);
+    else
+	result = read_loco_data_with_callback(filename, CONFIG_FILE, cs2_core_add_loco, core);
+    if (result != 0) {
 	syslog(LOG_ERR, "%s: can't read locomotive data from %s\n", __func__, filename);
 	delete_all_loco_data();
 	return -1;
@@ -678,9 +800,10 @@ static void strm_init(z_stream * strm) {
     CALL_ZLIB(deflateInit2(strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY));
 }
 
-static int cs2_config_send_stream(char *filename, char *config_dir, uint32_t canid,
+static int cs2_config_send_stream_data(char *filename, char *config_dir, uint32_t canid,
 			   int *socket_list, int socket_nmbr, int flags, uint8_t fill,
-			   int packets_per_write, cs2_config_send_fn send, void *arg) {
+			   int packets_per_write, cs2_config_send_fn send, void *arg,
+			   const struct cs2_config_document *document) {
     uint32_t temp32, canid_be, nbytes = 0;
     uint8_t *config;
     uint8_t *out;
@@ -690,7 +813,18 @@ static int cs2_config_send_stream(char *filename, char *config_dir, uint32_t can
     uint8_t netframe[MAXMTU];
     int rc = 0;
 
-    config = cs2_config_read_file(filename, config_dir, &nbytes);
+    if (document) {
+	if (document->length > UINT32_MAX) {
+	    syslog(LOG_ERR, "%s: configuration is too large\n", __func__);
+	    return -1;
+	}
+	nbytes = (uint32_t)document->length;
+	config = malloc(nbytes ? nbytes : 1);
+	if (config)
+	    memcpy(config, document->data, nbytes);
+    } else {
+	config = cs2_config_read_file(filename, config_dir, &nbytes);
+    }
     if (config == NULL) {
 	fprintf(stderr, "%s: error reading config %s\n", __func__, filename);
 	syslog(LOG_ERR, "%s: error reading config %s\n", __func__, filename);
@@ -809,6 +943,13 @@ static int cs2_config_send_stream(char *filename, char *config_dir, uint32_t can
     return rc;
 }
 
+static int cs2_config_send_stream(char *filename, char *config_dir, uint32_t canid,
+			   int *socket_list, int socket_nmbr, int flags, uint8_t fill,
+			   int packets_per_write, cs2_config_send_fn send, void *arg) {
+    return cs2_config_send_stream_data(filename, config_dir, canid, socket_list, socket_nmbr,
+				       flags, fill, packets_per_write, send, arg, NULL);
+}
+
 
 /*
  * Initialize the core context, load local CS2 config data and store the
@@ -823,6 +964,7 @@ static int cs2_config_send_stream(char *filename, char *config_dir, uint32_t can
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir) {
     char track_file[MAXLINE];
     char loco_file[MAXLINE];
+    char magnet_file[MAXLINE];
     size_t dir_len;
     int path_len;
     struct itimerspec timer = { { PING_TIME, 0 }, { PING_TIME, 0 } };
@@ -855,12 +997,27 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	fprint_syslog(stderr, LOG_ERR, "config file path is too long");
 	return -1;
     }
-    if (cs2_core_load_locos(core, loco_file) < 0) {
+    if (!core->slave)
+	core->loco_document = cs2_config_document_load(loco_file, "lokomotive");
+    if ((!core->slave && !core->loco_document) || cs2_core_load_locos(core, loco_file) < 0) {
 	cs2_core_close(core);
 	return -1;
     }
     if (core->slave)
 	return 0;
+    path_len = snprintf(magnet_file, sizeof(magnet_file), "%smagnetartikel.cs2", config_dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(magnet_file)) {
+	fprint_syslog(stderr, LOG_ERR, "magnet config file path is too long");
+	cs2_core_close(core);
+	return -1;
+    }
+    core->magnet_document = cs2_config_document_load(magnet_file, "artikel");
+    if (!core->loco_document || !core->magnet_document ||
+	core->loco_document->count != core->loco_count) {
+	syslog(LOG_ERR, "%s: inconsistent locomotive or magnet configuration\n", __func__);
+	cs2_core_close(core);
+	return -1;
+    }
     cs2_core_mfx_initialize(core);
     if (!core->mfx) {
 	cs2_core_close(core);
@@ -949,11 +1106,17 @@ void cs2_core_close(struct cs2_core_t *core) {
 	free(stream->data);
 	free(stream);
     }
-    for (i = 0; i < core->loco_count; i++)
+    for (i = 0; i < core->loco_count; i++) {
 	free(core->locos[i].name);
+	free(core->locos[i].type);
+    }
     free(core->locos);
     core->locos = NULL;
     core->loco_count = 0;
+    cs2_config_document_free(core->loco_document);
+    cs2_config_document_free(core->magnet_document);
+    core->loco_document = NULL;
+    core->magnet_document = NULL;
     if (core->event_fd >= 0) {
 	if (close(core->event_fd) < 0)
 	    fprint_syslog_wc(stderr, LOG_ERR, "can't close core timer:", strerror(errno));
@@ -1153,11 +1316,16 @@ static int cs2_core_udp_config_frame(void *arg, int socket, unsigned char *data,
 static void cs2_core_send_config(struct cs2_core_t *core, int tcp_socket,
 				 char *name, uint32_t canid, int udp_ready, int tcp_ready) {
     int udp_destination = 0;
-    if (udp_ready && cs2_config_send_stream(name, core->config_dir, canid, &udp_destination, 1,
-					    CRC | COMPRESSED, 0, 1, cs2_core_udp_config_frame, core) < 0)
+    const struct cs2_config_document *document = NULL;
+    if (!core->slave && strcmp(name, "lokomotive.cs2") == 0)
+	document = core->loco_document;
+    else if (!core->slave && strcmp(name, "magnetartikel.cs2") == 0)
+	document = core->magnet_document;
+    if (udp_ready && cs2_config_send_stream_data(name, core->config_dir, canid, &udp_destination, 1,
+					    CRC | COMPRESSED, 0, 1, cs2_core_udp_config_frame, core, document) < 0)
 	syslog(LOG_ERR, "%s: failed to send UDP config stream for %s\n", __func__, name);
-    if (tcp_ready && cs2_config_send_stream(name, core->config_dir, canid, &tcp_socket, 1,
-					    CRC | COMPRESSED, 0, MAX_PACKETS, cs2_core_tcp_config_frame, core) < 0)
+    if (tcp_ready && cs2_config_send_stream_data(name, core->config_dir, canid, &tcp_socket, 1,
+					    CRC | COMPRESSED, 0, MAX_PACKETS, cs2_core_tcp_config_frame, core, document) < 0)
 	syslog(LOG_ERR, "%s: failed to send TCP config stream for %s\n", __func__, name);
 }
 
@@ -1170,6 +1338,23 @@ static int cs2_core_send_can_response(struct cs2_core_t *core, unsigned char *fr
     if (core->io.tcp_send_all(core->io.arg, frame, CAN_ENCAP_SIZE) < 0)
 	syslog(LOG_ERR, "%s: can't send TCP response\n", __func__);
     return can_result;
+}
+
+static int cs2_core_send_ms2_response(struct cs2_core_t *core, enum cs2_core_source source,
+				      int tcp_socket, unsigned char *frame) {
+    int failed = 0;
+    if (source == CS2_SRC_CAN)
+	return cs2_core_send_can_response(core, frame);
+    if (core->io.udp_send(core->io.arg, frame, CAN_ENCAP_SIZE) < 0) {
+	syslog(LOG_ERR, "%s: can't send UDP response\n", __func__);
+	failed = 1;
+    }
+    if (source == CS2_SRC_TCP &&
+	core->io.tcp_send(core->io.arg, tcp_socket, frame, CAN_ENCAP_SIZE) < 0) {
+	syslog(LOG_ERR, "%s: can't send TCP response\n", __func__);
+	failed = 1;
+    }
+    return failed ? -1 : 0;
 }
 
 static int cs2_core_mfx_send(struct cs2_core_t *core, unsigned int command,
@@ -1343,6 +1528,11 @@ static int cs2_core_mfx_name_in_use(struct cs2_core_t *core, const char *name) {
 static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     struct loco_data_t loco;
     struct mfxAdr_t mfx_adr;
+    struct cs2_config_document *document;
+    FILE *output;
+    char *data = NULL;
+    size_t length = 0;
+    int failed;
     char name[64];
     const char *decoder_name = core->mfx->name;
     size_t i;
@@ -1376,16 +1566,42 @@ static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
 	/* The core has no MFX-symbol-to-CS2-icon table; use the generic icon. */
 	loco.function[i].type = (uint8_t)(32 | core->mfx->function_modes[i]);
     }
-    if (cs2_core_mfx_write_loco_file(core, &loco) < 0)
-	return -1;
-    if (add_loco(&loco) != 0) {
-	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to config model\n", __func__);
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't build locomotive configuration:", strerror(errno));
 	return -1;
     }
+    failed = fwrite(core->loco_document->data, 1, core->loco_document->length, output)
+	!= core->loco_document->length || fputc('\n', output) == EOF;
+    if (!failed)
+	print_loco(output, &loco, 0);
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	free(data);
+	syslog(LOG_ERR, "%s: can't build locomotive configuration\n", __func__);
+	return -1;
+    }
+    document = cs2_config_document_create(data, length, "lokomotive");
+    if (!document)
+	return -1;
     if (cs2_core_add_loco(&loco, core) < 0) {
-	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to core state\n", __func__);
+	cs2_config_document_free(document);
 	return -1;
     }
+    if (cs2_core_mfx_write_loco_file(core, &loco) < 0) {
+	struct cs2_core_loco *added = &core->locos[--core->loco_count];
+	free(added->name);
+	free(added->type);
+	cs2_config_document_free(document);
+	return -1;
+    }
+    cs2_config_document_free(core->loco_document);
+    core->loco_document = document;
+    if (add_loco(&loco) != 0)
+	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to legacy config model\n", __func__);
     syslog(LOG_NOTICE, "%s: imported MFX locomotive %s (SID %u)\n",
 	   __func__, name, core->mfx->active->sid);
     return 0;
@@ -1874,17 +2090,241 @@ static struct cs2_config_stream *cs2_core_make_lokliste_stream(
     return cs2_core_make_config_stream(canid, data, length, 7);
 }
 
+static int cs2_record_line(const char *line, size_t length, const char *prefix) {
+    size_t n = strlen(prefix);
+    return length >= n && memcmp(line, prefix, n) == 0;
+}
+
+static int cs2_record_id(const struct cs2_config_document *doc, size_t index,
+			 unsigned long *id) {
+    size_t pos = doc->records[index].start, end = doc->records[index].end;
+    while (pos < end) {
+	size_t start = pos, len;
+	char number[32], *tail;
+	while (pos < end && doc->data[pos] != '\n')
+	    pos++;
+	len = pos - start;
+	if (len && doc->data[start + len - 1] == '\r')
+	    len--;
+	if (pos < end)
+	    pos++;
+	if (!cs2_record_line(doc->data + start, len, " .id="))
+	    continue;
+	if (len <= 5 || len - 5 >= sizeof(number))
+	    return -1;
+	memcpy(number, doc->data + start + 5, len - 5);
+	number[len - 5] = '\0';
+	if (!isdigit((unsigned char)number[0]))
+	    return -1;
+	errno = 0;
+	*id = strtoul(number, &tail, 10);
+	return errno || *tail ? -1 : 0;
+    }
+    return -1;
+}
+
+static struct cs2_config_stream *cs2_core_make_maginfo_stream(
+	struct cs2_core_t *core, uint32_t canid, size_t first, size_t count) {
+    struct cs2_config_document *doc = core->magnet_document;
+    char *data = NULL;
+    size_t length = 0, i;
+    int failed = 0;
+    FILE *output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't create magnet stream:", strerror(errno));
+	return NULL;
+    }
+    if (fprintf(output, "[magnetartikel]\n") < 0)
+	failed = 1;
+    for (i = 0; i < doc->count; i++) {
+	unsigned long id;
+	size_t start = doc->records[i].start, end = doc->records[i].end;
+	if (cs2_record_id(doc, i, &id) < 0) {
+	    syslog(LOG_ERR, "%s: magnet record %zu has invalid id\n", __func__, i);
+	    failed = 1;
+	    break;
+	}
+	if (id >= first && id - first < count &&
+	    fwrite(doc->data + start, 1, end - start, output) != end - start)
+	    failed = 1;
+    }
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	syslog(LOG_ERR, "%s: can't build magnet stream\n", __func__);
+	free(data);
+	return NULL;
+    }
+    return cs2_core_make_config_stream(canid, data, length, 6);
+}
+
+static int cs2_core_finish_info_function(FILE *output, int extended, int has_number, int has_type) {
+    if (!has_number) {
+	syslog(LOG_WARNING, "%s: locomotive function has no number\n", __func__);
+	return -1;
+    }
+    if (!has_type && fprintf(output, extended ? " ..typ2=0\n" : " ..typ=0\n") < 0)
+	return -1;
+    return 0;
+}
+
+static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
+	struct cs2_core_t *core, uint32_t canid, const char *name) {
+    static const char *fields[] = {
+	" .dv=", " .uid=", " .name=", " .adresse=", " .typ=", " .mfxuid=",
+	" .symbol=", " .av=", " .bv=", " .volume=", " .vmax=", " .vmin="
+    };
+    static const char *mfx_fields[] = {
+	" ..target=", " ..name=", " ..addr=", " ..xcel=",
+	" ..speedtable=", " ..volume=", " ..numfunc=", " ..func="
+    };
+    struct cs2_config_document *doc = core->loco_document;
+    struct cs2_core_loco *loco = NULL;
+    size_t i, index = 0, pos, end, length = 0;
+    unsigned int mfx_found = 0, fields_found = 0;
+    int in_function = 0, extended = 0, in_mfx = 0, failed = 0;
+    int function_number = 0, function_type = 0;
+    char *data = NULL;
+    FILE *output;
+
+    if (!*name) {
+	syslog(LOG_WARNING, "%s: empty locomotive name\n", __func__);
+	return NULL;
+    }
+    for (i = 0; i < core->loco_count; i++)
+	if (strncmp(core->locos[i].name, name, strlen(name)) == 0) {
+	    if (loco) {
+		syslog(LOG_WARNING, "%s: ambiguous locomotive name %s\n", __func__, name);
+		return NULL;
+	    }
+	    loco = &core->locos[i];
+	    index = i;
+	}
+    if (!loco) {
+	syslog(LOG_WARNING, "%s: unknown locomotive %s\n", __func__, name);
+	return NULL;
+    }
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't create locomotive info stream:", strerror(errno));
+	return NULL;
+    }
+    if (fprintf(output, "[lokomotive]\nlok\n") < 0)
+	failed = 1;
+    pos = doc->records[index].start;
+    end = doc->records[index].end;
+    while (pos < end) {
+	size_t start = pos, len;
+	const char *line;
+	while (pos < end && doc->data[pos] != '\n')
+	    pos++;
+	len = pos - start;
+	if (len && doc->data[start + len - 1] == '\r')
+	    len--;
+	if (pos < end)
+	    pos++;
+	line = doc->data + start;
+	if (in_function && len >= 2 && line[0] == ' ' && line[1] == '.' &&
+	    (len < 3 || line[2] != '.')) {
+	    if (cs2_core_finish_info_function(output, extended, function_number, function_type) < 0)
+		failed = 1;
+	    in_function = 0;
+	}
+	if (cs2_record_line(line, len, " .funktionen")) {
+	    in_function = 1;
+	    function_number = function_type = 0;
+	    in_mfx = 0;
+	    extended = cs2_record_line(line, len, " .funktionen_2");
+	    if (fprintf(output, "%s\n", extended ? " .fkt2" : " .fkt") < 0)
+		failed = 1;
+	    continue;
+	}
+	if (cs2_record_line(line, len, " .mfxAdr") && len == strlen(" .mfxAdr")) {
+	    in_function = 0;
+	    in_mfx = 1;
+	    if (fprintf(output, " .mfxAdr\n") < 0)
+		failed = 1;
+	    continue;
+	}
+	if (len >= 2 && line[0] == ' ' && line[1] == '.' &&
+	    (len < 3 || line[2] != '.')) {
+	    in_function = in_mfx = 0;
+	    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		if (cs2_record_line(line, len, fields[i])) {
+		    fields_found |= 1U << i;
+		    if (fprintf(output, "%.*s\n", (int)len, line) < 0)
+			failed = 1;
+		    break;
+		}
+	} else if (in_function &&
+		   (cs2_record_line(line, len, " ..nr=") ||
+		    cs2_record_line(line, len, " ..typ=") ||
+		    cs2_record_line(line, len, " ..nr2=") ||
+		    cs2_record_line(line, len, " ..typ2="))) {
+	    if (cs2_record_line(line, len, " ..nr=") || cs2_record_line(line, len, " ..nr2="))
+		function_number = 1;
+	    else
+		function_type = 1;
+	    if (extended && cs2_record_line(line, len, " ..nr=")) {
+		if (fprintf(output, " ..nr2=%.*s\n", (int)(len - 6), line + 6) < 0)
+		    failed = 1;
+	    } else if (extended && cs2_record_line(line, len, " ..typ=")) {
+		if (fprintf(output, " ..typ2=%.*s\n", (int)(len - 7), line + 7) < 0)
+		    failed = 1;
+	    } else if (fprintf(output, "%.*s\n", (int)len, line) < 0) {
+		failed = 1;
+	    }
+	} else if (in_mfx) {
+	    for (i = 0; i < sizeof(mfx_fields) / sizeof(mfx_fields[0]); i++)
+		if (cs2_record_line(line, len, mfx_fields[i]) && len > strlen(mfx_fields[i])) {
+		    size_t j = strlen(mfx_fields[i]);
+		    for (; j < len && isdigit((unsigned char)line[j]); j++)
+			;
+		    if (j != len) {
+			syslog(LOG_WARNING, "%s: invalid mfx address for %s\n", __func__, loco->name);
+			failed = 1;
+		    } else {
+			mfx_found |= 1U << i;
+		    }
+		    if (fprintf(output, "%.*s\n", (int)len, line) < 0)
+			failed = 1;
+		    break;
+		}
+	}
+    }
+    if (in_function && cs2_core_finish_info_function(output, extended, function_number, function_type) < 0)
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if ((fields_found & 0x1e) != 0x1e) {
+	syslog(LOG_WARNING, "%s: incomplete locomotive data for %s\n", __func__, loco->name);
+	failed = 1;
+    }
+    if (loco->type && strncmp(loco->type, "mfx", 3) == 0 && mfx_found != 0xff) {
+	syslog(LOG_WARNING, "%s: missing mfx address data for %s\n", __func__, loco->name);
+	failed = 1;
+    }
+    if (failed) {
+	free(data);
+	return NULL;
+    }
+    return cs2_core_make_config_stream(canid, data, length, 6);
+}
+
 static int cs2_core_queue_config_stream(struct cs2_core_t *core,
 					struct cs2_config_stream *stream,
+					enum cs2_core_source source, int tcp_socket,
 					unsigned char *frame) {
     struct cs2_config_stream **tail;
 
     frame[1] |= 1;
-    if (cs2_core_send_can_response(core, frame) < 0) {
+    if (cs2_core_send_ms2_response(core, source, tcp_socket, frame) < 0) {
 	free(stream->data);
 	free(stream);
 	return -1;
     }
+    stream->source = source;
+    stream->tcp_socket = tcp_socket;
     tail = &core->config_streams;
     while (*tail)
 	tail = &(*tail)->next;
@@ -1905,7 +2345,9 @@ static int cs2_core_is_ms2_version_request(const unsigned char *data) {
     return 0;
 }
 
-static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
+static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid,
+				     enum cs2_core_source source, int tcp_socket,
+				     unsigned char *frame) {
     struct cs2_loknamen_request **slot = &core->loknamen_requests;
     struct cs2_loknamen_request *request;
     struct cs2_config_stream *stream;
@@ -1913,8 +2355,27 @@ static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, un
     size_t first, count;
     uint16_t hash = canid & 0xFFFF;
 
-    while (*slot && (*slot)->hash != hash)
+    while (*slot && ((*slot)->hash != hash || (*slot)->source != source ||
+		     (source == CS2_SRC_TCP && (*slot)->tcp_socket != tcp_socket)))
 	slot = &(*slot)->next;
+    if (*slot && ((*slot)->kind == CS2_INFO_NAME1 || (*slot)->kind == CS2_INFO_NAME2))
+	goto followup;
+    if (memcmp(&frame[5], "lokinfo\0", 8) == 0 ||
+	memcmp(&frame[5], "maginfo\0", 8) == 0) {
+	if (!*slot) {
+	    *slot = calloc(1, sizeof(**slot));
+	    if (!*slot) {
+		fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 config request:", strerror(errno));
+		return;
+	    }
+	    (*slot)->hash = hash;
+	    (*slot)->source = source;
+	    (*slot)->tcp_socket = tcp_socket;
+	}
+	(*slot)->kind = frame[5] == 'l' ? CS2_INFO_NAME1 : CS2_MAGINFO;
+	memset((*slot)->name, 0, sizeof((*slot)->name));
+	return;
+    }
     if (memcmp(&frame[5], "loknamen", 8) == 0) {
 	if (!*slot) {
 	    request = calloc(1, sizeof(*request));
@@ -1923,34 +2384,79 @@ static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, un
 		return;
 	    }
 	    request->hash = hash;
+	    request->source = source;
+	    request->tcp_socket = tcp_socket;
 	    *slot = request;
 	}
+	(*slot)->kind = CS2_NAMES;
 	memcpy(reply, frame, CAN_ENCAP_SIZE);
 	reply[1] |= 1;
-	if (cs2_core_send_can_response(core, reply) < 0) {
+	if (cs2_core_send_ms2_response(core, source, tcp_socket, reply) < 0) {
 	    request = *slot;
 	    *slot = request->next;
 	    free(request);
 	}
 	return;
     }
-    if (!*slot || !isdigit(frame[5]))
+followup:
+    if (!*slot)
+	return;
+    if ((*slot)->kind == CS2_INFO_NAME1) {
+	memcpy((*slot)->name, &frame[5], 8);
+	(*slot)->kind = CS2_INFO_NAME2;
+	return;
+    }
+    if ((*slot)->kind == CS2_INFO_NAME2) {
+	size_t i;
+	int terminated = 0, invalid = 0;
+	request = *slot;
+	*slot = request->next;
+	memcpy(request->name + 8, &frame[5], 8);
+	for (i = 0; i < 16; i++) {
+	    if (!request->name[i])
+		terminated = 1;
+	    else if (terminated)
+		invalid = 1;
+	}
+	if (invalid) {
+	    syslog(LOG_WARNING, "%s: invalid locomotive name request\n", __func__);
+	    free(request);
+	    return;
+	}
+	stream = cs2_core_make_lokinfo_stream(core, canid, request->name);
+	free(request);
+	if (!stream)
+	    return;
+	memcpy(reply, frame, CAN_ENCAP_SIZE);
+	memcpy(&reply[2], &M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[2], 2);
+	(void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
+	return;
+    }
+    if ((*slot)->kind == CS2_NAMES && !isdigit(frame[5]))
 	return;
     request = *slot;
     *slot = request->next;
-    free(request);
     if (cs2_core_parse_loknamen_range(&frame[5], &first, &count) < 0) {
-	syslog(LOG_WARNING, "%s: invalid locomotive name range\n", __func__);
+	syslog(LOG_WARNING, "%s: invalid config range\n", __func__);
+	free(request);
 	return;
     }
-    stream = cs2_core_make_loknamen_stream(core, canid, first, count);
+    if (request->kind == CS2_MAGINFO)
+	stream = cs2_core_make_maginfo_stream(core, canid, first, count);
+    else
+	stream = cs2_core_make_loknamen_stream(core, canid, first, count);
+    memcpy(reply, frame, CAN_ENCAP_SIZE);
+    if (request->kind == CS2_MAGINFO)
+	memcpy(&reply[2], &M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[2], 2);
+    free(request);
     if (!stream)
 	return;
-    memcpy(reply, frame, CAN_ENCAP_SIZE);
-    (void)cs2_core_queue_config_stream(core, stream, reply);
+    (void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
 }
 
-static void cs2_core_handle_lokliste(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
+static void cs2_core_handle_lokliste(struct cs2_core_t *core, uint32_t canid,
+				     enum cs2_core_source source, int tcp_socket,
+				     unsigned char *frame) {
     struct cs2_config_stream *stream;
     unsigned char reply[CAN_ENCAP_SIZE];
 
@@ -1958,12 +2464,13 @@ static void cs2_core_handle_lokliste(struct cs2_core_t *core, uint32_t canid, un
     if (!stream)
 	return;
     memcpy(reply, frame, CAN_ENCAP_SIZE);
-    (void)cs2_core_queue_config_stream(core, stream, reply);
+    (void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
 }
 
 void cs2_core_service(struct cs2_core_t *core) {
     cs2_core_mfx_service(core);
-    while (core->config_streams && core->io.can_free(core->io.arg) > 0) {
+    while (core->config_streams &&
+	   (core->config_streams->source != CS2_SRC_CAN || core->io.can_free(core->io.arg) > 0)) {
 	struct cs2_config_stream *stream = core->config_streams;
 	unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
 	uint32_t value = htonl(stream->canid);
@@ -1982,7 +2489,8 @@ void cs2_core_service(struct cs2_core_t *core) {
 	    memcpy(&frame[5], stream->data + stream->offset, 8);
 	    stream->offset += 8;
 	}
-	if (cs2_core_send_can_response(core, frame) < 0 || stream->offset >= padded_length) {
+	if (cs2_core_send_ms2_response(core, stream->source, stream->tcp_socket, frame) < 0 ||
+	    stream->offset >= padded_length) {
 	    core->config_streams = stream->next;
 	    free(stream->data);
 	    free(stream);
@@ -2008,13 +2516,21 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     char config_name[9];
     char gbs_name[MAXLINE];
     int udp_ready, tcp_ready;
+    struct cs2_loknamen_request *pending = NULL;
 
     gbs_name[0] = '\0';
 
     memcpy(&canid, netframe, 4);
     canid = ntohl(canid);
 
+    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8)
+	for (pending = core->loknamen_requests; pending; pending = pending->next)
+	    if (pending->hash == (canid & 0xffff) && pending->source == src &&
+		(src != CS2_SRC_TCP || pending->tcp_socket == tcp_socket))
+		break;
+
     if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8 &&
+	(!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
 	cs2_core_is_ms2_version_request(&netframe[5])) {
 	syslog(LOG_NOTICE, "%s: MS2 version request %.8s is not supported\n",
 	       __func__, (char *)&netframe[5]);
@@ -2027,10 +2543,11 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	cs2_core_update_loco(core, canid, netframe);
 	cs2_core_handle_mfx_frame(core, canid, netframe);
 	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
-	    if (memcmp(&netframe[5], "lokliste", 8) == 0)
-		cs2_core_handle_lokliste(core, canid, netframe);
+	    if ((!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
+		memcmp(&netframe[5], "lokliste", 8) == 0)
+		cs2_core_handle_lokliste(core, canid, src, tcp_socket, netframe);
 	    else
-		cs2_core_handle_loknamen(core, canid, netframe);
+		cs2_core_handle_loknamen(core, canid, src, tcp_socket, netframe);
 	}
 	if (((canid & 0x1FFFF00UL) == 0x0434700UL) && (netframe[4] == 8)) {
 	    uint8_t fill = canid & 0xFF;
@@ -2056,6 +2573,21 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    }
 	}
 	return;
+    }
+
+    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
+	int known = memcmp(&netframe[5], "loknamen", 8) == 0 ||
+	    memcmp(&netframe[5], "lokinfo\0", 8) == 0 ||
+	    memcmp(&netframe[5], "maginfo\0", 8) == 0;
+	if ((!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
+	    memcmp(&netframe[5], "lokliste", 8) == 0) {
+	    cs2_core_handle_lokliste(core, canid, src, tcp_socket, netframe);
+	    return;
+	}
+	if (known || pending) {
+	    cs2_core_handle_loknamen(core, canid, src, tcp_socket, netframe);
+	    return;
+	}
     }
 
     switch (canid & 0xFFFF0000UL) {
