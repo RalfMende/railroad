@@ -2110,7 +2110,7 @@ static int cs2_core_finish_info_function(FILE *output, int extended, int has_num
 
 static int cs2_core_write_mfx_addresses(FILE *output, const struct loco_data_t *loco) {
     const unsigned int *blocks = loco->mfx_blocks;
-    static const unsigned int required[] = { 4, 5, 7, 8 };
+    static const unsigned int required[] = { 4, 5, 7 };
     size_t i;
 
     if (loco->mfx_block_count <= 8)
@@ -2120,15 +2120,16 @@ static int cs2_core_write_mfx_addresses(FILE *output, const struct loco_data_t *
 	if (!block || block % 4 != 0)
 	    return -1;
     }
-    if (blocks[4] > 1022 || blocks[5] > 1020 ||
+    if (blocks[8] % 4 != 0 || blocks[4] > 1022 || blocks[5] > 1020 ||
 	blocks[7] > 1011 || blocks[8] > 1022)
 	return -1;
+    /* A missing sound block uses the project's zero-address convention. */
     return fprintf(output,
 		   " .mfxAdr\n ..target=2\n ..name=3\n ..addr=%u\n"
 		   " ..xcel=%u\n ..speedtable=%u\n ..volume=%u\n"
 		   " ..numfunc=%u\n ..func=%u\n",
 		   blocks[7] + 12, blocks[5] + 2, blocks[5] + 3,
-		   blocks[8] + 1, loco->basic_function_count, blocks[4] + 1) < 0 ? -1 : 0;
+		   blocks[8] ? blocks[8] + 1 : 0, loco->basic_function_count, blocks[4] + 1) < 0 ? -1 : 0;
 }
 
 static struct cs2_config_stream *cs2_core_make_lokinfo_stream(

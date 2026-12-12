@@ -1174,13 +1174,15 @@ class TestNativeLocoNames(unittest.TestCase):
                      "lokomotive\n .name=Kaputt\n .uid=0x4003\n .adresse=3\n .typ=mfx\n"
                      " .blocks=0 0 12 16 64 176 124 x 300\n"
                      "lokomotive\n .name=Grenze\n .uid=0x4004\n .adresse=4\n .typ=mfx\n"
-                     " .blocks=0 0 12 16 64 176 124 1020 300\n")
+                     " .blocks=0 0 12 16 64 176 124 1020 300\n"
+                     "lokomotive\n .name=Soundfehler\n .uid=0x4005\n .adresse=5\n .typ=mfx\n"
+                     " .blocks=0 0 12 20 64 176 196 312 301\n")
         self.gw = Gateway(self, config_dir=self.dir)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
         client = self.gw.connect()
-        for name in (b"Testlok", b"Kurz", b"Kaputt", b"Grenze"):
+        for name in (b"Testlok", b"Kurz", b"Kaputt", b"Grenze", b"Soundfehler"):
             with self.subTest(name=name):
-                for data in (b"lokinfo\0", name.ljust(8, b"\0"), bytes(8)):
+                for data in (b"lokinfo\0", name[:8].ljust(8, b"\0"), name[8:].ljust(8, b"\0")):
                     self.gw.bus_send(0x0040bf0b, data)
                     wire = bytes.fromhex("0040bf0b08") + data
                     self.assertEqual(self.gw.udp_recv(), wire)
@@ -1190,6 +1192,63 @@ class TestNativeLocoNames(unittest.TestCase):
                 client.settimeout(0.2)
                 with self.assertRaises(socket.timeout):
                     client.recv(1)
+
+    def _request_teun_hocks(self, sound_block, blocks_after_functions):
+        blocks = " .blocks=0 0 12 20 64 176 196 312 %d 336 0 0 0 360 0 0\n" % sound_block
+        functions = "".join(" .funktionen\n ..nr=%d\n" % i for i in range(16))
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=BR 120 TeunHocks\n"
+                     " .uid=0x4002\n .adresse=0x2\n .typ=mfx\n"
+                     " .sid=0x2\n .mfxuid=0x73f6de98\n"
+                     + (functions + blocks if blocks_after_functions else blocks + functions))
+        self.gw = Gateway(self, config_dir=self.dir)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        client = self.gw.connect()
+        for data in (b"lokinfo\0", b"BR 120 T"):
+            self.gw.bus_send(0x0040bf0b, data)
+            self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0040bf0b08") + data)
+        return client
+
+    def _check_teun_hocks_stream(self, sound_block, after):
+        client = self._request_teun_hocks(sound_block, after)
+        self.gw.bus_send(0x0040bf0b, b"eunHocks")
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(
+            bytes.fromhex("00414b0f08") + b"eunHocks"))
+        self.assertEqual(self.gw.udp_recv(), bytes.fromhex("00414b0f08") + b"eunHocks")
+        self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0040bf0b08") + b"eunHocks")
+        header = self.gw.udp_recv()
+        self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+        length = int.from_bytes(header[5:9], "big")
+        frames = [self.gw.udp_recv() for _ in range((length + 7) // 8)]
+        stream = [header] + frames
+        self.assertEqual([self.gw.bus_recv(5) for _ in stream],
+                         [frame_to_can(frame) for frame in stream])
+        prefix = bytes.fromhex("0040bf0b08")
+        requests = [prefix + b"lokinfo\0", prefix + b"BR 120 T",
+                    bytes.fromhex("00414b0f08") + b"eunHocks", prefix + b"eunHocks"]
+        self.assertEqual(split_frames(recv_exact(client, (len(requests) + len(stream)) * 13)),
+                         requests + stream)
+        padded = b"".join(frame[5:] for frame in frames)
+        self.assertEqual(int.from_bytes(header[9:11], "big"), crc_ccitt(padded))
+        payload = padded[:length]
+        self.assertIn(b" .name=BR 120 TeunHocks\n", payload)
+        expected_volume = sound_block + 1 if sound_block else 0
+        self.assertIn(
+            (b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
+             b" ..speedtable=179\n ..volume=%d\n ..numfunc=16\n ..func=65\n") % expected_volume,
+            payload)
+        client.close()
+        self.gw.stop()
+
+    def test_sixteen_byte_loco_name_and_blocks_position(self):
+        for after in (False, True):
+            with self.subTest(blocks_after_functions=after):
+                self._check_teun_hocks_stream(300, after)
+
+    def test_lokinfo_for_locomotive_without_sound_block(self):
+        for after in (False, True):
+            with self.subTest(blocks_after_functions=after):
+                self._check_teun_hocks_stream(0, after)
 
     def test_maginfo_network_routing_and_requester_isolation(self):
         self.start_gateway(["Zug A"])
