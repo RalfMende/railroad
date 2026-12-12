@@ -298,10 +298,11 @@ class Gateway:
         self.clients = []
         self.log = tempfile.TemporaryFile()
         env = dict(os.environ, LD_PRELOAD=os.path.join(BUILD, "can_shim.so"), CAN_SHIM_FD=str(child.fileno()),
-                   CAN_SHIM_SNDBUF=str(sndbuf))
+                   CAN_SHIM_SNDBUF=str(sndbuf),
+                   CAN_SHIM_UDP_IN=str(self.ports["udp_in"]), CAN_SHIM_UDP_OUT=str(self.ports["udp_out"]),
+                   CAN_SHIM_TCP=str(self.ports["tcp"]), CAN_SHIM_TCP2=str(self.ports["tcp2"]))
         self.proc = subprocess.Popen(
-            [os.path.join(BUILD, "can2lan"), "-f", "-c", config_dir, "-u", str(self.ports["udp_in"]),
-             "-t", str(self.ports["tcp"]), "-s", str(self.ports["tcp2"]), "-d", str(self.ports["udp_out"]),
+            [os.path.join(BUILD, "can2lan"), "-f", "-c", config_dir,
              "-b", "127.0.0.1", "-i", "vcan0"] + list(args),
             env=env, pass_fds=(child.fileno(),), stdout=self.log, stderr=self.log)
         child.close()

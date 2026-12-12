@@ -225,6 +225,20 @@ class TestTcpRx(unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestServiceBuilds(unittest.TestCase):
+    def test_removed_port_options_are_rejected(self):
+        binary = os.path.join(native_support.BUILD, "can2lan")
+        for option in ("-u", "-t", "-s", "-d"):
+            with self.subTest(option=option):
+                result = subprocess.run([binary, option, "12345"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"invalid option", result.stderr)
+
+        result = subprocess.run([binary, "-h"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0)
+        for option in (b"-u ", b"-t ", b"-s ", b"-d "):
+            self.assertNotIn(option, result.stderr)
+
     def test_core_entrypoint_passes_arguments_and_exit_status_to_gateway(self):
         with tempfile.TemporaryDirectory() as directory:
             stub = os.path.join(directory, "gateway_stub.c")

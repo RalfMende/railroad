@@ -26,13 +26,9 @@
 #include <zlib.h>
 
 void print_usage(char *prg) {
-    fprintf(stderr, "\nUsage: %s -c <config_dir> -u <udp_port> -t <tcp_port> -d <udp_dest_port> -i <can interface>\n", prg);
+    fprintf(stderr, "\nUsage: %s -c <config_dir> -i <can interface>\n", prg);
     fprintf(stderr, "   Version 1.85\n\n");
     fprintf(stderr, "         -c <config_dir>     set the config directory\n");
-    fprintf(stderr, "         -u <port>           listening UDP port for the server - default 15731\n");
-    fprintf(stderr, "         -t <port>           listening TCP port for the server - default 15731\n");
-    fprintf(stderr, "         -s <port>           second listening TCP server port - default 15732\n");
-    fprintf(stderr, "         -d <port>           destination UDP port for the server - default 15730\n");
     fprintf(stderr, "         -b <bcast_addr/int> broadcast address or interface - default 255.255.255.255/br-lan\n");
     fprintf(stderr, "         -i <can int>        CAN interface - default can0\n");
     fprintf(stderr, "         -k                  use a connected CAN member as config source\n");

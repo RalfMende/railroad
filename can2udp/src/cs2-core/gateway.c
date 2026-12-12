@@ -23,6 +23,11 @@ static char *NET_UDP_FORMAT_STRG  = "      UDP->   0x%08X   [%d]";
 
 static char *PIDFILE = "/var/run/cs2-core.pid";
 
+static const uint16_t UDP_LISTEN_PORT = 15731;
+static const uint16_t UDP_DESTINATION_PORT = 15730;
+static const uint16_t TCP_LISTEN_PORT = 15731;
+static const uint16_t TCP_ASCII_LISTEN_PORT = 15732;
+
 char config_dir[MAXLINE];
 char **page_name;
 int pidfd, do_loop = 1;
@@ -195,10 +200,6 @@ int gateway_run(int argc, char **argv) {
     uint32_t id, mask;
 
     pidfd = 0;
-    int local_udp_port = 15731;
-    int local_tcp_port = 15731;
-    int local2_tcp_port = 15732;
-    int destination_port = 15730;
     int background = 1;
     /* const int off = 0; */
     const int on = 1;
@@ -242,7 +243,7 @@ int gateway_run(int argc, char **argv) {
     strcpy(udp_dst_address, "255.255.255.255");
     strcpy(bcast_interface, "br-lan");
 
-    while ((opt = getopt(argc, argv, "c:u:s:t:d:b:i:kT:x:F:gSmvhf?")) != -1) {
+    while ((opt = getopt(argc, argv, "c:b:i:kT:x:F:gSmvhf?")) != -1) {
 	switch (opt) {
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -251,18 +252,6 @@ int gateway_run(int argc, char **argv) {
 		fprintf(stderr, "config file dir to long\n");
 		exit(EXIT_FAILURE);
 	    }
-	    break;
-	case 'u':
-	    local_udp_port = strtoul(optarg, (char **)NULL, 10);
-	    break;
-	case 't':
-	    local_tcp_port = strtoul(optarg, (char **)NULL, 10);
-	    break;
-	case 's':
-	    local2_tcp_port = strtoul(optarg, (char **)NULL, 10);
-	    break;
-	case 'd':
-	    destination_port = strtoul(optarg, (char **)NULL, 10);
 	    break;
 	case 'b':
 	    if (strnlen(optarg, MAXIFLEN) <= MAXIFLEN - 1) {
@@ -335,7 +324,7 @@ int gateway_run(int argc, char **argv) {
 	    exit(EXIT_SUCCESS);
 	case '?':
 	    print_usage(basename(argv[0]));
-	    exit(optopt == 'F' ? EXIT_FAILURE : EXIT_SUCCESS);
+	    exit(optopt == '?' ? EXIT_SUCCESS : EXIT_FAILURE);
 	default:
 	    fprintf(stderr, "Unknown option %c\n", opt);
 	    print_usage(basename(argv[0]));
@@ -347,7 +336,7 @@ int gateway_run(int argc, char **argv) {
     if (udp_dst_address[0]) {
 	memset(&baddr, 0, sizeof(baddr));
 	baddr.sin_family = AF_INET;
-	baddr.sin_port = htons(destination_port);
+	baddr.sin_port = htons(UDP_DESTINATION_PORT);
 	s = inet_pton(AF_INET, udp_dst_address, &baddr.sin_addr);
     } else {
 	for (i = 0; i < timeout; i++) {
@@ -366,7 +355,7 @@ int gateway_run(int argc, char **argv) {
 	    if (udp_dst_address) {
 		memset(&baddr, 0, sizeof(baddr));
 		baddr.sin_family = AF_INET;
-		baddr.sin_port = htons(destination_port);
+		baddr.sin_port = htons(UDP_DESTINATION_PORT);
 		s = inet_pton(AF_INET, udp_dst_address, &baddr.sin_addr);
 		if (s > 0)
 		    break;
@@ -406,7 +395,7 @@ int gateway_run(int argc, char **argv) {
     memset(&saddr, 0, sizeof(saddr));
     saddr.sin_family = AF_INET;
     saddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    saddr.sin_port = htons(local_udp_port);
+    saddr.sin_port = htons(UDP_LISTEN_PORT);
     sa = socket(PF_INET, SOCK_DGRAM, 0);
     if (sa < 0) {
 	fprintf(stderr, "creating UDP reading socket error: %s\n", strerror(errno));
@@ -430,7 +419,7 @@ int gateway_run(int argc, char **argv) {
 
     tcp_addr.sin_family = AF_INET;
     tcp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    tcp_addr.sin_port = htons(local_tcp_port);
+    tcp_addr.sin_port = htons(TCP_LISTEN_PORT);
     if (bind(st, (struct sockaddr *)&tcp_addr, sizeof(tcp_addr)) < 0) {
 	fprintf(stderr, "binding TCP socket error: %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
@@ -457,7 +446,7 @@ int gateway_run(int argc, char **argv) {
     }
     tcp_addr2.sin_family = AF_INET;
     tcp_addr2.sin_addr.s_addr = htonl(INADDR_ANY);
-    tcp_addr2.sin_port = htons(local2_tcp_port);
+    tcp_addr2.sin_port = htons(TCP_ASCII_LISTEN_PORT);
     if (bind(st2, (struct sockaddr *)&tcp_addr2, sizeof(tcp_addr2)) < 0) {
 	fprintf(stderr, "binding second TCP socket error: %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
