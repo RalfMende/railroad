@@ -1,5 +1,6 @@
 #define CS2_CORE_NO_MAIN
 #include "cs2-core.c"
+#include "write-cs2-config.h"
 
 static int test_tcp_send(void *arg, int socket, unsigned char *data, int length) {
     (void)arg;

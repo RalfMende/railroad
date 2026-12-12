@@ -17,6 +17,7 @@
 #include "cs2-core-internal.h"
 #include "mfx.h"
 #include "read-cs2-config.h"
+#include "write-cs2-config.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -143,7 +144,7 @@ struct cs2_config_stream {
     struct cs2_config_stream *next;
 };
 
-void cs2_core_free_loco(struct cs2_core_loco *loco) {
+static void cs2_core_free_loco(struct cs2_core_loco *loco) {
     free(loco->config.name);
     free(loco->config.surname);
     free(loco->config.type);
@@ -151,7 +152,7 @@ void cs2_core_free_loco(struct cs2_core_loco *loco) {
     free(loco->config.mfxAdr);
 }
 
-int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
+static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     struct cs2_core_t *core = arg;
     struct cs2_core_loco *locos, loco = { 0 };
 
@@ -193,12 +194,34 @@ int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     return 0;
 }
 
-void cs2_config_document_free(struct cs2_config_document *document) {
+static void cs2_config_document_free(struct cs2_config_document *document) {
     if (!document)
 	return;
     free(document->records);
     free(document->data);
     free(document);
+}
+
+int cs2_core_persist_loco(struct cs2_core_t *core, struct loco_data_t *loco) {
+    struct cs2_config_document *document = cs2_config_append_loco(core->loco_document, loco);
+
+    if (!document)
+	return -1;
+    if (cs2_core_add_loco(loco, core) < 0) {
+	cs2_config_document_free(document);
+	return -1;
+    }
+    if (cs2_config_write_loco_file(core, document) < 0) {
+	struct cs2_core_loco *added = &core->locos[--core->loco_count];
+	cs2_core_free_loco(added);
+	cs2_config_document_free(document);
+	return -1;
+    }
+    cs2_config_document_free(core->loco_document);
+    core->loco_document = document;
+    if (add_loco(loco) != 0)
+	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to legacy config model\n", __func__);
+    return 0;
 }
 
 struct cs2_config_document *cs2_config_document_create(char *data, size_t length,
@@ -818,133 +841,6 @@ static char **cs2_config_read_track_file(char *filename, char **page_name) {
 	syslog(LOG_ERR, "%s: error reading file %s: %s\n", __func__, filename, strerror(errno));
 	return NULL;
     }
-}
-
-static int cs2_config_inflate(struct cs2_config_data_t *config_data) {
-    int ret;
-    z_stream strm;
-
-    if (config_data->deflated_size < 4)
-	return Z_DATA_ERROR;
-
-    strm.zalloc = Z_NULL;
-    strm.zfree = Z_NULL;
-    strm.opaque = Z_NULL;
-    strm.avail_in = 0;
-    strm.next_in = Z_NULL;
-    ret = inflateInit(&strm);
-    if (ret != Z_OK)
-	return ret;
-    strm.avail_in = config_data->deflated_size - 4;
-    strm.avail_out = config_data->inflated_size ? config_data->inflated_size : 1;
-    strm.next_in = config_data->deflated_data + 4;
-    strm.next_out = config_data->inflated_data;
-    ret = inflate(&strm, Z_FINISH);
-    if (ret == Z_STREAM_END && strm.total_out == (unsigned int)config_data->inflated_size &&
-	strm.total_in == (unsigned int)(config_data->deflated_size - 4))
-	ret = Z_OK;
-    else if (ret >= Z_OK)
-	ret = Z_DATA_ERROR;
-    (void)inflateEnd(&strm);
-    return ret;
-}
-
-static int cs2_config_write(struct cs2_config_data_t *config_data) {
-    FILE *config_fp;
-    uint16_t crc;
-    int i, write_error = 0, saved_errno = 0;
-    size_t written;
-    char *filename;
-
-    if (config_data->name == NULL) {
-	fprintf(stderr, "\nunexpected config data stream received\n");
-	syslog(LOG_ERR, "%s: unexpected config data stream received\n", __func__);
-	free(config_data->deflated_data);
-	config_data->deflated_data = NULL;
-	free(config_data->inflated_data);
-	config_data->inflated_data = NULL;
-	return 0;
-    }
-
-    filename = calloc(MAXLINE, 1);
-    if (filename == NULL) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't calloc:", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    strcpy(filename, config_data->dir);
-    strcat(filename, config_data->name);
-
-    crc = CRCCCITT(config_data->deflated_data, config_data->deflated_stream_size, 0xFFFF);
-
-    if (config_data->verbose)
-	printf("\n  writing to %s - size 0x%04x crc exp 0x%04x calc 0x%04x\n", config_data->name,
-	       config_data->deflated_stream_size, config_data->crc, crc);
-
-    if (crc != config_data->crc) {
-	fprintf(stderr, "\n%s: CRC mismatch for %s - expected 0x%04x calculated 0x%04x, not writing file\n",
-		__func__, config_data->name, config_data->crc, crc);
-	syslog(LOG_ERR, "%s: CRC mismatch for %s - expected 0x%04x calculated 0x%04x, not writing file\n",
-	       __func__, config_data->name, config_data->crc, crc);
-	free(filename);
-	free(config_data->deflated_data);
-	config_data->deflated_data = NULL;
-	free(config_data->inflated_data);
-	config_data->inflated_data = NULL;
-	return 0;
-    }
-
-    i = cs2_config_inflate(config_data);
-    if (config_data->verbose)
-	printf("inflate returned code %i\n", i);
-    if (i != 0) {
-	fprintf(stderr, "\n%s: inflate failed for %s - error %d, not writing file\n", __func__, config_data->name, i);
-	syslog(LOG_ERR, "%s: inflate failed for %s - error %d, not writing file\n", __func__, config_data->name, i);
-	free(filename);
-	free(config_data->deflated_data);
-	config_data->deflated_data = NULL;
-	free(config_data->inflated_data);
-	config_data->inflated_data = NULL;
-	return 0;
-    }
-
-    config_fp = fopen(filename, "wb");
-    if (!config_fp) {
-	fprintf(stderr, "\ncan't open file %s for writing - error: %s\n", filename, strerror(errno));
-	syslog(LOG_ERR, "%s: can't open file %s for writing - error: %s\n", __func__, filename, strerror(errno));
-	free(filename);
-	free(config_data->deflated_data);
-	config_data->deflated_data = NULL;
-	free(config_data->inflated_data);
-	config_data->inflated_data = NULL;
-	return 0;
-    } else if (config_data->verbose) {
-	for (i = 0; i < config_data->deflated_stream_size; i++) {
-	    if ((i % 8) == 0)
-		printf("\n");
-	    printf("%02x ", config_data->deflated_data[i]);
-	}
-	printf("\n");
-    }
-    errno = 0;
-    written = fwrite(config_data->inflated_data, 1, config_data->inflated_size, config_fp);
-    if (written != (size_t)config_data->inflated_size || ferror(config_fp)) {
-	write_error = 1;
-	saved_errno = errno ? errno : EIO;
-    }
-    if (fclose(config_fp) != 0 && !write_error) {
-	write_error = 1;
-	saved_errno = errno ? errno : EIO;
-    }
-    if (write_error) {
-	fprintf(stderr, "\n%s: can't write file %s: %s\n", __func__, filename, strerror(saved_errno));
-	syslog(LOG_ERR, "%s: can't write file %s: %s\n", __func__, filename, strerror(saved_errno));
-    }
-    free(filename);
-    free(config_data->deflated_data);
-    config_data->deflated_data = NULL;
-    free(config_data->inflated_data);
-    config_data->inflated_data = NULL;
-    return !write_error;
 }
 
 static int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *netframe,

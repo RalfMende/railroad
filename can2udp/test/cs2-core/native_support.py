@@ -95,7 +95,7 @@ def setUpModule():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "can2lan"),
           s("cs2-core/gateway.c"), s("cs2-core/cs2-core.c"), s("cs2-core/mfx.c"), s("cs2-core/gio.c"),
-          s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"), "-lz"])
+          s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"), s("cs2-core/write-cs2-config.c"), "-lz"])
     _gcc(["-shared", "-fPIC", "-o", os.path.join(BUILD, "can_shim.so"),
           os.path.join(HERE, "native", "can_shim.c"), "-ldl"])
 
@@ -108,6 +108,7 @@ def load_lib():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-shared", "-fPIC", "-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "libgio.so"),
           s("cs2-core/gio.c"), s("cs2-core/mfx.c"), s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"),
+          s("cs2-core/write-cs2-config.c"),
           os.path.join(HERE, "native", "core_config_test.c"),
           os.path.join(HERE, "native", "gio_stubs.c"), "-lz"])
     LIB = ctypes.CDLL(os.path.join(BUILD, "libgio.so"))

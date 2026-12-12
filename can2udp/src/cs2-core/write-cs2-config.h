@@ -1,0 +1,43 @@
+/* ----------------------------------------------------------------------------
+ * "THE BEER-WARE LICENSE" (Revision 42):
+ * <info@gerhard-bertelsmann.de> wrote this file. As long as you retain this
+ * notice you can do whatever you want with this stuff. If we meet some day,
+ * and you think this stuff is worth it, you can buy me a beer in return
+ * Gerhard Bertelsmann
+ * ----------------------------------------------------------------------------
+ */
+
+#ifndef _WRITE_CS2_CONFIG_H
+#define _WRITE_CS2_CONFIG_H
+
+#include <stdio.h>
+#include <stdint.h>
+#include "cs2-config.h"
+
+#define BIT(x)		(1UL << (x))
+#define MFXDEC		BIT(1)
+#define MFXHEX		BIT(2)
+#define MS2FKT		BIT(3)
+#define TCWA		BIT(4)
+
+struct cs2_config_data_t;
+struct cs2_config_document;
+struct cs2_core_t;
+
+void print_track_pages(void);
+void print_gbstats(void);
+void print_tracks(void);
+void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask);
+void print_loco_by_name(FILE *file, char *name, unsigned int mask);
+void print_all_locos(FILE *file, unsigned int mask);
+void print_loco_names(FILE *file);
+void print_ll_locos_short(FILE *file);
+int show_loco_list(FILE *file, int maxnmbr);
+void show_loco_names(FILE *file, int low, int nmbr);
+int cs2_config_write(struct cs2_config_data_t *config_data);
+struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_document *document,
+						    struct loco_data_t *loco);
+int cs2_config_write_loco_file(struct cs2_core_t *core,
+			       const struct cs2_config_document *document);
+
+#endif /* _WRITE_CS2_CONFIG_H */

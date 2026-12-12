@@ -21,12 +21,6 @@
 #define CONFIG_STRING	0x00
 #define CONFIG_FILE	0x01
 
-#define BIT(x)		(1UL << (x))
-#define MFXDEC		BIT(1)
-#define MFXHEX		BIT(2)
-#define MS2FKT		BIT(3)
-#define TCWA		BIT(4)
-
 int get_char_index(const char **list, char *str);
 int get_value(char *st, char *search);
 void delete_all_track_pages(void);
@@ -43,14 +37,6 @@ int td_id_sort(struct track_data_t *a, struct track_data_t *b);
 int tp_id_sort(struct track_page_t *a, struct track_page_t *b);
 void sort_tp_by_id(void);
 void sort_td_by_id(void);
-void print_track_pages(void);
-void print_gbstats(void);
-void print_tracks(void);
-void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask);
-void print_loco_by_name(FILE * file, char *name, unsigned int mask);
-void print_all_locos(FILE *file, unsigned int mask);
-void print_all_locos_short(FILE *file);
-void print_loco_names(FILE *file);
 void set_sid(void);
 int read_magnet_data(char *config_file, int config_type);
 int read_track_data(char *config_file);
@@ -62,8 +48,6 @@ int read_loco_data_with_callback(char *config_file, int config_type,
 int read_loco_memory_with_callback(const char *data, size_t length,
 				   int (*callback)(const struct loco_data_t *, void *), void *arg);
 int read_loco_names(char *config_file);
-int show_loco_list(FILE *file, int maxnmbr);
-void show_loco_names(FILE *file, int low, int nmbr);
 int get_loco_max(void);
 int get_loco_uid(char *name);
 

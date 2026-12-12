@@ -11,7 +11,6 @@
 #include "cs2-core-internal.h"
 #include "mfx-symbols-cs2.h"
 #include "mfx-symbols-cs3.h"
-#include <fcntl.h>
 
 enum cs2_mfx_stage {
     CS2_MFX_IDLE,
@@ -173,141 +172,6 @@ static int cs2_core_mfx_send_read_config(struct cs2_core_t *core, uint16_t cv, u
     return 0;
 }
 
-static int cs2_core_mfx_write_loco_file(struct cs2_core_t *core,
-					const struct cs2_config_document *document) {
-    char filename[MAXLINE], temporary[MAXLINE], buffer[8192];
-    char *resolved = NULL, *directory = NULL, *latest = NULL, *slash;
-    struct stat original, current, path_stat, temp_stat;
-    FILE *file = NULL;
-    int input = -1, fd = -1, dir = -1, result = -1, temp_created = 0;
-    int path_length, temp_length;
-    size_t pos = 0;
-    ssize_t n;
-
-    path_length = snprintf(filename, sizeof(filename), "%slokomotive.cs2", core->config_dir);
-    if (path_length < 0 || (size_t)path_length >= sizeof(filename)) {
-	syslog(LOG_ERR, "%s: locomotive config path is too long\n", __func__);
-	return -1;
-    }
-    resolved = realpath(filename, NULL);
-    if (!resolved) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't resolve locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    directory = strdup(resolved);
-    if (!directory) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive config path:", strerror(errno));
-	goto cleanup;
-    }
-    slash = strrchr(directory, '/');
-    if (slash == directory)
-	slash[1] = '\0';
-    else
-	*slash = '\0';
-    temp_length = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", resolved);
-    if (temp_length < 0 || (size_t)temp_length >= sizeof(temporary)) {
-	syslog(LOG_ERR, "%s: temporary locomotive config path is too long\n", __func__);
-	goto cleanup;
-    }
-    input = open(resolved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (input < 0 || fstat(input, &original) < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't open locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    if (!S_ISREG(original.st_mode)) {
-	syslog(LOG_ERR, "%s: locomotive config is not a regular file\n", __func__);
-	goto cleanup;
-    }
-    dir = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't open locomotive config directory:", strerror(errno));
-	goto cleanup;
-    }
-    fd = mkstemp(temporary);
-    if (fd < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't create temporary locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    temp_created = 1;
-    if (fstat(fd, &temp_stat) < 0 ||
-	((temp_stat.st_uid != original.st_uid || temp_stat.st_gid != original.st_gid) &&
-	 fchown(fd, original.st_uid, original.st_gid) < 0) ||
-	fchmod(fd, original.st_mode & 07777) < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't preserve locomotive config permissions:", strerror(errno));
-	goto cleanup;
-    }
-    file = fdopen(fd, "w");
-    if (!file) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't open temporary locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    fd = -1;
-    if (fwrite(document->data, 1, document->length, file) != document->length ||
-	fflush(file) != 0 || fsync(fileno(file)) < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't write locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    if (fclose(file) != 0) {
-	file = NULL;
-	fprint_syslog_wc(stderr, LOG_ERR, "can't close temporary locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    file = NULL;
-    while ((n = read(input, buffer, sizeof(buffer))) != 0) {
-	if (n < 0) {
-	    if (errno == EINTR)
-		continue;
-	    fprint_syslog_wc(stderr, LOG_ERR, "can't verify locomotive config:", strerror(errno));
-	    goto cleanup;
-	}
-	if ((size_t)n > core->loco_document->length - pos ||
-	    memcmp(buffer, core->loco_document->data + pos, (size_t)n) != 0) {
-	    syslog(LOG_ERR, "%s: locomotive config changed externally; refusing to overwrite\n", __func__);
-	    goto cleanup;
-	}
-	pos += (size_t)n;
-    }
-    latest = realpath(filename, NULL);
-    if (!latest || fstat(input, &current) < 0 || lstat(resolved, &path_stat) < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't verify locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    if (strcmp(latest, resolved) != 0 || pos != core->loco_document->length ||
-	current.st_dev != original.st_dev || current.st_ino != original.st_ino ||
-	current.st_size != original.st_size ||
-	current.st_mtim.tv_sec != original.st_mtim.tv_sec ||
-	current.st_mtim.tv_nsec != original.st_mtim.tv_nsec ||
-	current.st_ctim.tv_sec != original.st_ctim.tv_sec ||
-	current.st_ctim.tv_nsec != original.st_ctim.tv_nsec ||
-	path_stat.st_dev != original.st_dev || path_stat.st_ino != original.st_ino) {
-	syslog(LOG_ERR, "%s: locomotive config changed externally; refusing to overwrite\n", __func__);
-	goto cleanup;
-    }
-    if (rename(temporary, resolved) < 0) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't replace locomotive config:", strerror(errno));
-	goto cleanup;
-    }
-    temp_created = 0;
-    result = 0;
-    if (fsync(dir) < 0)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't sync locomotive config directory:", strerror(errno));
-cleanup:
-    if (file && fclose(file) != 0)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't close temporary locomotive config:", strerror(errno));
-    if (fd >= 0 && close(fd) < 0)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't close temporary locomotive config:", strerror(errno));
-    if (input >= 0 && close(input) < 0)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't close locomotive config:", strerror(errno));
-    if (dir >= 0 && close(dir) < 0)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't close locomotive config directory:", strerror(errno));
-    if (temp_created && unlink(temporary) < 0 && errno != ENOENT)
-	fprint_syslog_wc(stderr, LOG_ERR, "can't remove temporary locomotive config:", strerror(errno));
-    free(latest);
-    free(directory);
-    free(resolved);
-    return result;
-}
-
 static int cs2_core_mfx_name_in_use(struct cs2_core_t *core, const char *name) {
     size_t i;
     for (i = 0; i < core->loco_count; i++)
@@ -347,11 +211,6 @@ static int cs2_core_mfx_function_icon(enum cs2_mfx_symbol_set set, const uint8_t
 static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     struct loco_data_t loco;
     struct mfxAdr_t mfx_adr;
-    struct cs2_config_document *document;
-    FILE *output;
-    char *data = NULL;
-    size_t length = 0, content_length, line_start, line_end, pos;
-    int failed;
     char name[64];
     const char *decoder_name = core->mfx->name;
     size_t i;
@@ -399,61 +258,8 @@ static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
 		   core->mfx->function_symbols[i][0], core->mfx->function_symbols[i][1],
 		   core->mfx->function_symbols[i][2]);
     }
-    output = open_memstream(&data, &length);
-    if (!output) {
-	fprint_syslog_wc(stderr, LOG_ERR, "can't build locomotive configuration:", strerror(errno));
+    if (cs2_core_persist_loco(core, &loco) < 0)
 	return -1;
-    }
-    content_length = core->loco_document->length;
-    while (content_length) {
-	line_end = content_length;
-	if (core->loco_document->data[line_end - 1] == '\n')
-	    line_end--;
-	line_start = line_end;
-	while (line_start && core->loco_document->data[line_start - 1] != '\n')
-	    line_start--;
-	for (pos = line_start; pos < line_end; pos++)
-	    if (core->loco_document->data[pos] != ' ' &&
-		core->loco_document->data[pos] != '\t' &&
-		core->loco_document->data[pos] != '\r')
-		break;
-	if (pos != line_end)
-	    break;
-	content_length = line_start;
-    }
-    failed = fwrite(core->loco_document->data, 1, content_length, output) != content_length;
-    if (!failed && content_length &&
-	core->loco_document->data[content_length - 1] != '\n' &&
-	fputc('\n', output) == EOF)
-	failed = 1;
-    if (!failed)
-	print_loco(output, &loco, 0);
-    if (ferror(output))
-	failed = 1;
-    if (fclose(output) != 0)
-	failed = 1;
-    if (failed) {
-	free(data);
-	syslog(LOG_ERR, "%s: can't build locomotive configuration\n", __func__);
-	return -1;
-    }
-    document = cs2_config_document_create(data, length, "lokomotive");
-    if (!document)
-	return -1;
-    if (cs2_core_add_loco(&loco, core) < 0) {
-	cs2_config_document_free(document);
-	return -1;
-    }
-    if (cs2_core_mfx_write_loco_file(core, document) < 0) {
-	struct cs2_core_loco *added = &core->locos[--core->loco_count];
-	cs2_core_free_loco(added);
-	cs2_config_document_free(document);
-	return -1;
-    }
-    cs2_config_document_free(core->loco_document);
-    core->loco_document = document;
-    if (add_loco(&loco) != 0)
-	syslog(LOG_ERR, "%s: can't add persisted MFX locomotive to legacy config model\n", __func__);
     syslog(LOG_NOTICE, "%s: imported MFX locomotive %s (SID %u)\n",
 	   __func__, name, core->mfx->active->sid);
     return 0;
