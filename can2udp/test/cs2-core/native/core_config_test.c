@@ -118,6 +118,28 @@ int test_loco_config_matches(struct test_loco_core *test, size_t index,
 	config->mfxAdr->target == mfx_target;
 }
 
+void test_loco_standard_fields(struct test_loco_core *test, size_t index,
+			       unsigned int *fields) {
+    const struct loco_data_t *config = &test->core.locos[index].config;
+    fields[0] = config->address;
+    fields[1] = config->sid;
+    fields[2] = config->mfxuid;
+    fields[3] = config->symbol;
+    fields[4] = config->function[0].type;
+    fields[5] = config->function[0].duration;
+    fields[6] = config->function[15].type;
+    fields[7] = config->function[15].duration;
+    fields[8] = config->function[15].value;
+}
+
+int test_loco_print(struct test_loco_core *test, size_t index, const char *path) {
+    FILE *file = fopen(path, "w");
+    if (!file)
+	return -1;
+    print_loco(file, &test->core.locos[index].config, 0);
+    return fclose(file);
+}
+
 unsigned int test_loco_velocity(struct test_loco_core *test, size_t index) {
     return test->core.locos[index].velocity;
 }

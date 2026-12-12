@@ -1,0 +1,189 @@
+"""Tests for the corresponding cs2-core C source file."""
+
+from wire_model import *
+from native_support import *
+import native_support
+
+setUpModule = native_support.setUpModule
+tearDownModule = native_support.tearDownModule
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeLocoState(LibTestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-locos-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        with open(os.path.join(self.dir, "gleisbild.cs2"), "w") as fp:
+            fp.write("[gleisbild]\n")
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
+            fp.write("[magnetartikel]\n")
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Zug B\n .uid=0x4001\n"
+                     " .velocity=999\n .richtung=2\n"
+                     "lokomotive\n .name=Zug A\n .uid=0x4002\n"
+                     " .velocity=100\n .richtung=2\n")
+
+    def test_initial_state_and_confirmed_can_updates(self):
+        for slave in (0, 1):
+            with self.subTest(slave=slave):
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+                self.assertTrue(core)
+                try:
+                    self.assertEqual(native_support.LIB.test_loco_count(core), 2)
+                    self.assertEqual([native_support.LIB.test_loco_name(core, i) for i in range(2)], [b"Zug B", b"Zug A"])
+                    self.assertEqual([native_support.LIB.test_loco_velocity(core, i) for i in range(2)], [0, 0])
+                    self.assertEqual([native_support.LIB.test_loco_direction(core, i) for i in range(2)], [1, 1])
+                    # Requests do not update state; only the confirmed response does.
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00080300060000400103200000"))
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 0)
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00090300060000400103200000"))
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 800)
+                    for invalid in ("00090300050000400101000000",
+                                    "00090300060000409901000000",
+                                    "00090300060000400104000000",
+                                    "000b0300050000400104000000"):
+                        native_support.LIB.test_loco_handle_can(core, bytes.fromhex(invalid))
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 800)
+                    self.assertEqual(native_support.LIB.test_loco_direction(core, 0), 1)
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("000b0300050000400102000000"))
+                    self.assertEqual(native_support.LIB.test_loco_direction(core, 0), 2)
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 0)
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 1), 0)
+                    self.assertEqual(native_support.LIB.test_loco_direction(core, 1), 1)
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00090300060000400103200000"))
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("000b0300050000400100000000"))
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 800)
+                    self.assertEqual(native_support.LIB.test_loco_direction(core, 0), 2)
+                    native_support.LIB.test_loco_handle_can(core, bytes.fromhex("000b0300050000400103000000"))
+                    self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 0)
+                    self.assertEqual(native_support.LIB.test_loco_direction(core, 0), 1)
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
+    def test_duplicate_names_and_independent_core_lifetimes(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "a") as fp:
+            fp.write("lokomotive\n .name=Zug B\n .uid=0x4003\n")
+        first = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(first)
+        try:
+            second = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+            self.assertTrue(second)
+            try:
+                self.assertEqual(native_support.LIB.test_loco_count(first), 3)
+                self.assertEqual([native_support.LIB.test_loco_name(first, i) for i in range(3)],
+                                 [b"Zug B", b"Zug A", b"Zug B"])
+                native_support.LIB.test_loco_handle_can(first, bytes.fromhex("00090300060000400303200000"))
+                self.assertEqual(native_support.LIB.test_loco_velocity(first, 0), 0)
+                self.assertEqual(native_support.LIB.test_loco_velocity(first, 2), 800)
+            finally:
+                native_support.LIB.test_loco_destroy(second)
+            self.assertEqual(native_support.LIB.test_loco_name(first, 2), b"Zug B")
+        finally:
+            native_support.LIB.test_loco_destroy(first)
+
+    def test_missing_loco_name_fails_initialization(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .uid=0x4001\n")
+        with quiet_stderr():
+            self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 1))
+
+    def test_complete_known_config_survives_parser_and_reallocation(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4005\n"
+                     " .typ=mfx\n .dv=46481\n .icon=mSD3_Logo\n"
+                     " .funktionen\n ..nr=0\n ..typ=43\n"
+                     " .mfxAdr\n ..target=12\n"
+                     "lokomotive\n .name=Other\n .uid=0x4006\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 0)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_count(core), 2)
+            self.assertTrue(native_support.LIB.test_loco_config_matches(core, 0, 46481, b"mSD3_Logo", 43, 12))
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    def test_specification_fields_and_first_and_last_functions(self):
+        # CS2 CAN protocol 2.0, chapter 8: locomotive fields and functions 0..15.
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nversion\n .major=0\n .minor=3\n"
+                     "lokomotive\n .uid=0xc002\n .name=Dcc-2\n"
+                     " .adresse=0x3e8\n .typ=dcc\n .sid=0xcdcd\n"
+                     " .mfxuid=0xffffffff\n .symbol=3\n"
+                     " .funktionen\n ..nr=0\n ..typ=1\n ..dauer=0\n"
+                     " .funktionen\n ..nr=15\n ..typ=2\n ..dauer=17\n ..wert=1\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_count(core), 1)
+            self.assertEqual(native_support.LIB.test_loco_name(core, 0), b"Dcc-2")
+            self.assertEqual(native_support.LIB.test_loco_uid(core, 0), 0xc002)
+            fields = (ctypes.c_uint * 9)()
+            native_support.LIB.test_loco_standard_fields(core, 0, fields)
+            self.assertEqual(list(fields), [0x3e8, 0xcdcd, 0xffffffff, 3, 1, 0, 2, 17, 1])
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    def test_unknown_fields_do_not_discard_known_fields_or_next_locomotive(self):
+        # Chapter 8 explicitly allows extensions unknown to older readers.
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=First\n .uid=0x4001\n"
+                     " .futurefield=123\nlokomotive\n .name=Second\n .uid=0x4002\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_count(core), 2)
+            self.assertEqual([native_support.LIB.test_loco_name(core, i) for i in range(2)],
+                             [b"First", b"Second"])
+            self.assertEqual([native_support.LIB.test_loco_uid(core, i) for i in range(2)],
+                             [0x4001, 0x4002])
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    @unittest.expectedFailure
+    def test_momentary_function_duration_survives_roundtrip(self):
+        # Chapter 8 specifies -1 for a momentary function.
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Moment\n .uid=0x4001\n"
+                     " .typ=dcc\n .funktionen\n ..nr=0\n ..typ=1\n ..dauer=-1\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            path = os.path.join(self.dir, "roundtrip.cs2")
+            self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
+            with open(path) as fp:
+                self.assertIn(" ..dauer=-1\n", fp.read())
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    def test_blank_lines_and_final_line_without_newline(self):
+        prefix = ("\n \t\n[lokomotive]\n\nlokomotive\n .name=Zug B\n \t\n"
+                  " .uid=0x4001\n\nlokomotive\n .name=Zug A\n .uid=0x4002")
+        for slave in (0, 1):
+            for suffix in ("", "\n", "\n ", "\n" * 128 + " \t\n \n"):
+                with self.subTest(slave=slave, suffix=repr(suffix)):
+                    with open(os.path.join(self.dir, "lokomotive.cs2"), "wb") as fp:
+                        fp.write((prefix + suffix).encode())
+                    libc = ctypes.CDLL(None)
+                    libc.fflush(None)
+                    saved_stdout = os.dup(1)
+                    with tempfile.TemporaryFile() as output:
+                        try:
+                            os.dup2(output.fileno(), 1)
+                            core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+                            libc.fflush(None)
+                        finally:
+                            os.dup2(saved_stdout, 1)
+                            os.close(saved_stdout)
+                        output.seek(0)
+                        captured = output.read()
+                    self.assertTrue(core)
+                    try:
+                        self.assertEqual(captured, b"")
+                        self.assertEqual(native_support.LIB.test_loco_count(core), 2)
+                        self.assertEqual([native_support.LIB.test_loco_name(core, i) for i in range(2)],
+                                         [b"Zug B", b"Zug A"])
+                        self.assertEqual([native_support.LIB.test_loco_uid(core, i) for i in range(2)],
+                                         [0x4001, 0x4002])
+                    finally:
+                        native_support.LIB.test_loco_destroy(core)
+
+
