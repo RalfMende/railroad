@@ -2005,7 +2005,7 @@ static struct cs2_config_stream *cs2_core_make_loknamen_stream(
 static struct cs2_config_stream *cs2_core_make_lokliste_stream(
 	struct cs2_core_t *core, uint32_t canid) {
     char *data = NULL;
-    size_t length = 0, i, count = core->loco_count < 40 ? core->loco_count : 40;
+    size_t length = 0, i;
     int failed = 0;
     FILE *output = open_memstream(&data, &length);
 
@@ -2015,7 +2015,7 @@ static struct cs2_config_stream *cs2_core_make_lokliste_stream(
     }
     if (fprintf(output, "[lokliste]\n .dv=0\n") < 0)
 	failed = 1;
-    for (i = 0; i < count; i++) {
+    for (i = 0; i < core->loco_count; i++) {
 	if (fprintf(output, " .idx=%zu\n .llindex=%zu\n .name=%s\n",
 		    i, i, core->locos[i].config.name) < 0)
 	    failed = 1;
@@ -2434,10 +2434,39 @@ static void cs2_core_handle_lokliste(struct cs2_core_t *core, uint32_t canid,
     (void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
 }
 
+void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket) {
+    struct cs2_config_stream **stream = &core->config_streams;
+    struct cs2_loknamen_request **request = &core->loknamen_requests;
+
+    while (*stream) {
+	struct cs2_config_stream *current = *stream;
+	if (current->source != CS2_SRC_TCP || current->tcp_socket != tcp_socket) {
+	    stream = &current->next;
+	    continue;
+	}
+	*stream = current->next;
+	free(current->data);
+	free(current);
+    }
+    while (*request) {
+	struct cs2_loknamen_request *current = *request;
+	if (current->source != CS2_SRC_TCP || current->tcp_socket != tcp_socket) {
+	    request = &current->next;
+	    continue;
+	}
+	*request = current->next;
+	free(current);
+    }
+}
+
 void cs2_core_service(struct cs2_core_t *core) {
     cs2_core_mfx_service(core);
+    /* Leave TCP queue space for other traffic while a large stream drains. */
     while (core->config_streams &&
-	   (core->config_streams->source != CS2_SRC_CAN || core->io.can_free(core->io.arg) > 0)) {
+	   (core->config_streams->source != CS2_SRC_CAN || core->io.can_free(core->io.arg) > 0) &&
+	   (core->config_streams->source != CS2_SRC_TCP ||
+	    core->io.tcp_pending(core->io.arg, core->config_streams->tcp_socket) <
+		TCP_TX_QUEUE_MAX / 2)) {
 	struct cs2_config_stream *stream = core->config_streams;
 	unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
 	uint32_t value = htonl(stream->canid);

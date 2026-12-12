@@ -33,6 +33,8 @@ struct cs2_core_io {
     int (*udp_send)(void *arg, unsigned char *frame, int len);
     /* send a 13-byte CAN frame to a single TCP client */
     int (*tcp_send)(void *arg, int tcp_socket, unsigned char *frame, int len);
+    /* number of bytes waiting in a TCP client's send queue */
+    size_t (*tcp_pending)(void *arg, int tcp_socket);
     /* send a 13-byte CAN frame to all connected TCP clients */
     int (*tcp_send_all)(void *arg, unsigned char *frame, int len);
     /* send a 13-byte CAN frame to the CAN bus (blocking, paced) */
@@ -97,8 +99,10 @@ struct cs2_core_t {
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir);
 /* dispatch a ready core event descriptor */
 int cs2_core_handle_event(struct cs2_core_t *core);
-/* enqueue pending config stream frames when CAN queue space is available */
+/* enqueue pending config stream frames when transport queue space is available */
 void cs2_core_service(struct cs2_core_t *core);
+/* discard requests and streams belonging to a disconnected TCP client */
+void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket);
 /* release core state and event resources */
 void cs2_core_close(struct cs2_core_t *core);
 int cs2_core_send_start_frames(struct cs2_core_t *core);

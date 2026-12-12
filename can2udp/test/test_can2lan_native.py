@@ -2106,7 +2106,7 @@ class TestNativeLocoNames(unittest.TestCase):
         canid = 0x00404711
         self.send_can_request(canid, b"lokliste")
         content = b"[lokliste]\n .dv=0\n"
-        for index, name in enumerate(names[:40]):
+        for index, name in enumerate(names):
             content += (" .idx=%d\n .llindex=%d\n .name=%s\n" %
                         (index, index, name)).encode()
         padded = content.ljust((len(content) + 7) // 8 * 8, b"\0")
@@ -2131,10 +2131,82 @@ class TestNativeLocoNames(unittest.TestCase):
         self.start_gateway(names)
         self.check_range(names, 0, 100)
 
-    def test_lokliste_is_uncompressed_dlc_seven_and_omits_crc(self):
+    def test_lokliste_is_uncompressed_dlc_seven_and_omits_entry_crc(self):
         names = ["Zug B", "Zug A", "Zug B"]
         self.start_gateway(names)
         self.check_lokliste(names)
+
+    def test_lokliste_over_40_entries_reaches_all_can_destinations(self):
+        names = ["Lok %02d" % i for i in range(41)]
+        self.start_gateway(names)
+        self.check_lokliste(names)
+
+    def test_lokliste_over_1024_entries_reaches_can_bus(self):
+        names = ["L%04d" % i for i in range(1025)]
+        self.start_gateway(names)
+        self.send_can_request(0x00404711, b"lokliste")
+        content = b"[lokliste]\n .dv=0\n" + b"".join(
+            (" .idx=%d\n .llindex=%d\n .name=%s\n" % (i, i, name)).encode()
+            for i, name in enumerate(names)
+        )
+        padded = content.ljust((len(content) + 7) // 8 * 8, b"\0")
+        header = (bytes.fromhex("0042471107") + len(content).to_bytes(4, "big")
+                  + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
+        frames = [header] + [bytes.fromhex("0042471108") + padded[i:i + 8]
+                             for i in range(0, len(padded), 8)]
+        periodic = (frame_to_can(M_BOOTLOADER_CAN_BOUND),
+                    frame_to_can(M_SOFTWARE_VERSION_REQUEST_MEMBER_PING))
+        for expected in frames:
+            frame = self.gw.bus_recv(5)
+            while frame in periodic:
+                frame = self.gw.bus_recv(5)
+            self.assertEqual(frame, frame_to_can(expected))
+
+    def test_lokliste_contains_more_than_1024_entries(self):
+        names = ["Lok %04d mit langer Beschreibung" % i for i in range(1025)]
+        self.start_gateway(names)
+        client = self.clients[0]
+        request = bytes.fromhex("0040471108") + b"lokliste"
+        client.sendall(request)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041471108") + b"lokliste")
+
+        header = recv_exact(client, 13)
+        self.assertEqual(header[:5], bytes.fromhex("0042471107"))
+        length = int.from_bytes(header[5:9], "big")
+        padded_length = (length + 7) & ~7
+        self.assertGreater(padded_length // 8 * 13, TCP_TX_QUEUE_MAX)
+        frames = split_frames(recv_exact(client, padded_length // 8 * 13, timeout=15))
+        self.assertTrue(all(frame[:5] == bytes.fromhex("0042471108") for frame in frames))
+        payload = b"".join(frame[5:] for frame in frames)
+        self.assertEqual(int.from_bytes(header[9:11], "big"), crc_ccitt(payload))
+        expected = b"[lokliste]\n .dv=0\n" + b"".join(
+            (" .idx=%d\n .llindex=%d\n .name=%s\n" % (i, i, name)).encode()
+            for i, name in enumerate(names)
+        )
+        self.assertEqual(payload[:length], expected)
+        self.assertEqual(payload[length:], b"\0" * (padded_length - length))
+
+    def test_disconnected_tcp_client_does_not_leave_pending_name_request(self):
+        self.start_gateway(["Zug A"])
+        client = self.clients[0]
+        request = bytes.fromhex("0040471108") + b"loknamen"
+        client.sendall(request)
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041471108") + b"loknamen")
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        client.close()
+
+        marker = seq_frame(123)
+        self.clients[1].sendall(marker)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(marker))
+        replacement = self.gw.connect()
+        followup = bytes.fromhex("0040471108") + b"0 1\0\0\0\0\0"
+        replacement.sendall(followup)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(followup))
+        self.assertEqual(recv_exact(replacement, 13), bytes.fromhex("0041471108") + followup[5:])
+        replacement.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            replacement.recv(1)
 
     def test_slave_does_not_answer_can_name_requests(self):
         names = ["Zug A", "Zug B"]

@@ -118,6 +118,11 @@ static int gw_tcp_send(void *arg, int tcp_socket, unsigned char *frame, int len)
     return net_to_net(tcp_socket, NULL, frame, len);
 }
 
+static size_t gw_tcp_pending(void *arg, int tcp_socket) {
+    (void)arg;
+    return tcp_tx_pending(tcp_socket);
+}
+
 static int gw_tcp_send_all(void *arg, unsigned char *frame, int len) {
     struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
     int i, ret = 0;
@@ -231,6 +236,7 @@ int main(int argc, char **argv) {
     core_io.arg = &gw_io;
     core_io.udp_send = gw_udp_send;
     core_io.tcp_send = gw_tcp_send;
+    core_io.tcp_pending = gw_tcp_pending;
     core_io.tcp_send_all = gw_tcp_send_all;
     core_io.can_send = gw_can_send;
     core_io.can_enqueue = gw_can_enqueue;
@@ -574,6 +580,7 @@ int main(int argc, char **argv) {
 	for (i = 0; i <= max_tcp_i; i++) {
 	    if ((tcp_client[i] >= 0) && tcp_tx_dead(tcp_client[i])) {
 		syslog(LOG_NOTICE, "%s: closing TCP client fd %d - can't keep up with the CAN traffic\n", __func__, tcp_client[i]);
+		cs2_core_tcp_disconnected(&core, tcp_client[i]);
 		close_tcp_client(&tcp_client[i], &tcp_rx[i], &all_fds, &tcp_connections);
 	    }
 	}
@@ -767,6 +774,7 @@ int main(int argc, char **argv) {
 			printf("%s client %s closed connection\n", timestamp, inet_ntop(AF_INET, &tcp_addr.sin_addr, buffer, sizeof(buffer)));
 		    }
 		    syslog(LOG_NOTICE, "%s: client %s closed connection\n", __func__, inet_ntop(AF_INET, &tcp_addr.sin_addr, buffer, sizeof(buffer)));
+		    cs2_core_tcp_disconnected(&core, tcp_client[i]);
 		    close_tcp_client(&tcp_client[i], &tcp_rx[i], &all_fds, &tcp_connections);
 		} else {
 		    /* TCP is a byte stream: reassemble complete 13-byte CAN frames per connection */
