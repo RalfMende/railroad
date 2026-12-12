@@ -1,5 +1,5 @@
-#ifndef MFX_SYMBOLS_H
-#define MFX_SYMBOLS_H
+#ifndef MFX_SYMBOLS_CS2_H
+#define MFX_SYMBOLS_CS2_H
 
 #include <stdint.h>
 
@@ -117,4 +117,4 @@ static const struct { uint8_t g, s1, s2, icon; } cs2_mfx_symbols[] = {
 	{ 0x00, 0x2F, 0x00,  21 },
 };
 
-#endif /* MFX_SYMBOLS_H */
+#endif /* MFX_SYMBOLS_CS2_H */

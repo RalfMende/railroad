@@ -9,7 +9,8 @@
 
 #include "mfx.h"
 #include "cs2-core-internal.h"
-#include "mfx-symbols.h"
+#include "mfx-symbols-cs2.h"
+#include "mfx-symbols-cs3.h"
 #include <fcntl.h>
 
 enum cs2_mfx_stage {
@@ -315,17 +316,32 @@ static int cs2_core_mfx_name_in_use(struct cs2_core_t *core, const char *name) {
     return 0;
 }
 
-static uint8_t cs2_core_mfx_function_icon(const uint8_t symbol[3]) {
-	size_t i;
-	int pass;
+static int cs2_core_mfx_function_icon(enum cs2_mfx_symbol_set set, const uint8_t symbol[3]) {
+    size_t i;
+    int pass;
 
-	/* The group is optional in the symbol description: retry on S1/S2 only. */
-	for (pass = 0; pass < 2; pass++)
-		for (i = 0; i < sizeof(cs2_mfx_symbols) / sizeof(cs2_mfx_symbols[0]); i++)
-			if ((pass || cs2_mfx_symbols[i].g == (symbol[0] & 0x7F)) &&
-			    cs2_mfx_symbols[i].s1 == symbol[1] && cs2_mfx_symbols[i].s2 == symbol[2])
-				return (uint8_t)(cs2_mfx_symbols[i].icon | (symbol[0] & 0x80));
-	return 0;
+    /* The group is optional in the symbol description: retry on S1/S2 only. */
+    for (pass = 0; pass < 2; pass++) {
+	if (set == CS2_MFX_SYMBOLS_CS2) {
+	    for (i = 0; i < sizeof(cs2_mfx_symbols) / sizeof(cs2_mfx_symbols[0]); i++)
+		if ((pass || cs2_mfx_symbols[i].g == (symbol[0] & 0x7F)) &&
+		    cs2_mfx_symbols[i].s1 == symbol[1] && cs2_mfx_symbols[i].s2 == symbol[2])
+		    return cs2_mfx_symbols[i].icon | (symbol[0] & 0x80);
+	} else {
+	    for (i = 0; i < sizeof(cs3_mfx_symbols) / sizeof(cs3_mfx_symbols[0]); i++)
+		if ((pass || cs3_mfx_symbols[i].g == (symbol[0] & 0x7F)) &&
+		    cs3_mfx_symbols[i].s1 == symbol[1] && cs3_mfx_symbols[i].s2 == symbol[2]) {
+		    if (cs3_mfx_symbols[i].icon >= 128) {
+			syslog(LOG_ERR, "%s: CS3 icon %u for MFX symbol %02x %02x %02x cannot be encoded unambiguously\n",
+			       __func__, (unsigned int)cs3_mfx_symbols[i].icon,
+			       (unsigned int)symbol[0], (unsigned int)symbol[1], (unsigned int)symbol[2]);
+			return -1;
+		    }
+		    return cs3_mfx_symbols[i].icon | (symbol[0] & 0x80);
+		}
+	}
+    }
+    return 0;
 }
 
 static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
@@ -372,10 +388,14 @@ static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     }
     loco.basic_function_count = 16;
     for (i = 0; i < core->mfx->function_count && i < MAX_LOCO_FUNCTIONS; i++) {
+	int icon = cs2_core_mfx_function_icon(core->mfx_symbol_set, core->mfx->function_symbols[i]);
+	if (icon < 0)
+	    return -1;
 	loco.function[i].number = (uint8_t)i;
-	loco.function[i].type = cs2_core_mfx_function_icon(core->mfx->function_symbols[i]);
+	loco.function[i].type = (uint8_t)icon;
 	if (!loco.function[i].type && (core->mfx->function_symbols[i][1] || core->mfx->function_symbols[i][2]))
-	    syslog(LOG_WARNING, "%s: no known CS2 icon for MFX function symbol %02x %02x %02x\n", __func__,
+	    syslog(LOG_WARNING, "%s: no known %s icon for MFX function symbol %02x %02x %02x\n", __func__,
+		   core->mfx_symbol_set == CS2_MFX_SYMBOLS_CS2 ? "CS2" : "CS3",
 		   core->mfx->function_symbols[i][0], core->mfx->function_symbols[i][1],
 		   core->mfx->function_symbols[i][2]);
     }

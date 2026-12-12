@@ -2063,8 +2063,8 @@ class TestNativeMfxRegistration(unittest.TestCase):
     def net_frame(canid, dlc, data):
         return canid.to_bytes(4, "big") + bytes([dlc]) + data.ljust(8, b"\0")
 
-    def start_gateway(self, slave=False):
-        self.gw = Gateway(self, args=("-S",) if slave else (), config_dir=self.dir)
+    def start_gateway(self, slave=False, args=()):
+        self.gw = Gateway(self, args=(("-S",) if slave else ()) + args, config_dir=self.dir)
         if not slave:
             self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
 
@@ -2091,7 +2091,10 @@ class TestNativeMfxRegistration(unittest.TestCase):
             expected = next_request if offset == len(values) - 1 else None
             self.inject_can_frame(response, expected)
 
-    def import_decoder(self, before_finish=None, full_blocks=False, last_block_type=8):
+    def import_decoder(self, before_finish=None, full_blocks=False, last_block_type=8,
+                       function_symbol=(0x87, 0x25, 0x00), function_symbols=None):
+        if function_symbols is None:
+            function_symbols = [function_symbol]
         uid = 0x12345678
         sid = 2
         uid_bytes = uid.to_bytes(4, "big")
@@ -2136,12 +2139,16 @@ class TestNativeMfxRegistration(unittest.TestCase):
                            self.read_request(function_block, 0))
         self.send_cv_batch(function_block, 0, [1, 4, 2, 0],
                            self.read_request(function_block, 4))
-        self.send_cv_batch(function_block, 4, [1, 1, 0, 0],
+        self.send_cv_batch(function_block, 4, [len(function_symbols), 1, 0, 0],
                            self.read_request(function_block + 1, 0))
         if before_finish:
             before_finish()
-        self.send_cv_batch(function_block + 1, 0, [0x10, 0x87, 0x25, 0x00],
-                           self.read_request(176, 0) if full_blocks else None)
+        for i, symbol in enumerate(function_symbols):
+            if i + 1 < len(function_symbols):
+                next_request = self.read_request(function_block + 2 + i, 0)
+            else:
+                next_request = self.read_request(176, 0) if full_blocks else None
+            self.send_cv_batch(function_block + 1 + i, 0, [0x10, *symbol], next_request)
         if full_blocks:
             for cv, block_type, next_cv in ((176, 5, 312), (312, 7, 300),
                                             (300, last_block_type, None)):
@@ -2168,7 +2175,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIn(".uid=0x4002", saved)
         self.assertIn(".sid=0x2", saved)
         self.assertIn(".mfxuid=0x12345678", saved)
-        self.assertIn("..typ=187", saved)
+        self.assertIn("..typ=138", saved)
         self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
 
         self.inject_can_frame(discovery, verify)
@@ -2183,6 +2190,68 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
         expected = model_config_stream(saved.encode(), 0x00401234)
         self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_cs2_symbol_table_preserves_legacy_momentary_icon(self):
+        self.start_gateway(args=("-F", "cs2"))
+        self.import_decoder()
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertIn("..typ=187", fp.read())
+
+    def test_cs3_icons_match_v260_recording(self):
+        symbols = [
+            (0x03, 0x03, 0x00), (0x07, 0x07, 0x05), (0x08, 0x08, 0x00),
+            (0x07, 0x25, 0x00), (0x07, 0x07, 0x05), (0x0B, 0x0B, 0x00),
+            (0x03, 0x03, 0x40), (0x87, 0x25, 0x00), (0x03, 0x03, 0x80),
+            (0x07, 0x07, 0x01), (0x0A, 0x0A, 0x00), (0x07, 0x29, 0x03),
+            (0x87, 0x07, 0x13), (0x89, 0x09, 0x04), (0, 0, 0),
+            (0x07, 0x07, 0x2F),
+        ]
+        expected = [1, 43, 23, 10, 43, 18, 41, 138, 42, 20, 8, 116, 220, 231, 0, 112]
+        self.start_gateway()
+        self.import_decoder(function_symbols=symbols)
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            new_loco = fp.read().split("lokomotive\n")[-1]
+        functions = new_loco.split(" .funktionen\n")[1:]
+        actual = []
+        for function in functions:
+            types = [line for line in function.splitlines() if line.startswith(" ..typ=")]
+            actual.append(int(types[0].split("=")[1]) if types else 0)
+        self.assertEqual(actual, expected)
+
+    def test_explicit_cs3_symbol_table_and_unrepresentable_icon(self):
+        self.start_gateway(args=("-F", "cs3"))
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path) as fp:
+            original = fp.read()
+        self.import_decoder(function_symbol=(0x07, 0x07, 0x12))
+        time.sleep(0.2)
+        with open(path) as fp:
+            self.assertEqual(fp.read(), original)
+        self.assertTrue(self.gw.alive())
+
+    def test_cs3_icon_below_limit_preserves_momentary_bit(self):
+        self.start_gateway(args=("-F", "cs3"))
+        self.import_decoder(function_symbol=(0x84, 0x04, 0x02))
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertIn("..typ=254", fp.read())
+
+    def test_cs3_icon_above_byte_range_is_not_truncated(self):
+        self.start_gateway()
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path) as fp:
+            original = fp.read()
+        self.import_decoder(function_symbol=(0x00, 0x30, 0x00))
+        time.sleep(0.2)
+        with open(path) as fp:
+            self.assertEqual(fp.read(), original)
+
+    def test_invalid_symbol_table_option(self):
+        for args in (("-F", "other"), ("-F",)):
+            with self.subTest(args=args):
+                result = subprocess.run([os.path.join(BUILD, "can2lan"), *args],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"-F", result.stderr)
 
     def test_imported_blocks_enable_lokinfo_before_and_after_restart(self):
         self.start_gateway()

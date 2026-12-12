@@ -170,6 +170,7 @@ void print_usage(char *prg) {
     fprintf(stderr, "         -k                  use a connected CAN member as config source\n");
     fprintf(stderr, "         -g                  obsolete: use -S for slave mode)\n");
     fprintf(stderr, "         -S                  cs2-core acts like a central station in slave mode (default: master mode)\n");
+    fprintf(stderr, "         -F <cs2|cs3>        mfx function symbol table (default: cs3)\n");
     fprintf(stderr, "         -T                  timeout starting %s in sec - default %d sec\n", prg, MAX_UDP_BCAST_RETRY);
     fprintf(stderr, "         -m                  doing MS1 workaround - default: don't do it\n");
     fprintf(stderr, "         -x                  excluding mask/filter CAN->LAN e.g. \"0x00FF0000 0x00170000\"\n");
@@ -256,7 +257,7 @@ int main(int argc, char **argv) {
     strcpy(udp_dst_address, "255.255.255.255");
     strcpy(bcast_interface, "br-lan");
 
-    while ((opt = getopt(argc, argv, "c:u:s:t:d:b:i:kT:x:gSmvhf?")) != -1) {
+    while ((opt = getopt(argc, argv, "c:u:s:t:d:b:i:kT:x:F:gSmvhf?")) != -1) {
 	switch (opt) {
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -310,6 +311,16 @@ int main(int argc, char **argv) {
 	case 'S':
 	    core.slave = 1;
 	    break;
+	case 'F':
+	    if (strcmp(optarg, "cs2") == 0)
+		core.mfx_symbol_set = CS2_MFX_SYMBOLS_CS2;
+	    else if (strcmp(optarg, "cs3") == 0)
+		core.mfx_symbol_set = CS2_MFX_SYMBOLS_CS3;
+	    else {
+		fprintf(stderr, "invalid -F mfx symbol table: %s (expected cs2 or cs3)\n", optarg);
+		exit(EXIT_FAILURE);
+	    }
+	    break;
 	case 'm':
 	    core.ms1_workaround = 1;
 	    break;
@@ -335,9 +346,11 @@ int main(int argc, char **argv) {
 	    }
 	    break;
 	case 'h':
-	case '?':
 	    print_usage(basename(argv[0]));
 	    exit(EXIT_SUCCESS);
+	case '?':
+	    print_usage(basename(argv[0]));
+	    exit(optopt == 'F' ? EXIT_FAILURE : EXIT_SUCCESS);
 	default:
 	    fprintf(stderr, "Unknown option %c\n", opt);
 	    print_usage(basename(argv[0]));

@@ -52,6 +52,11 @@ enum cs2_core_source {
     CS2_SRC_CAN		/* frame from the CAN bus */
 };
 
+enum cs2_mfx_symbol_set {
+    CS2_MFX_SYMBOLS_CS3,
+    CS2_MFX_SYMBOLS_CS2
+};
+
 struct cs2_core_loco;
 struct cs2_loknamen_request;
 struct cs2_config_stream;
@@ -69,6 +74,7 @@ struct cs2_core_t {
     struct cs2_loknamen_request *loknamen_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
+    enum cs2_mfx_symbol_set mfx_symbol_set; /* -F: CS3 by default */
     int slave;				/* -S: slave mode - answer CAN member pings, don't send them */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */
     int event_fd;			/* core event descriptor, -1 if none */
