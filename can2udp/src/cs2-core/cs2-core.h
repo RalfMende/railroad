@@ -26,6 +26,8 @@
 
 #include "gateway.h"
 
+void print_usage(char *prg);
+
 /* I/O callbacks implemented by the gateway (gateway.c) */
 struct cs2_core_io {
     void *arg;

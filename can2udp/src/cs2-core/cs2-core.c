@@ -25,6 +25,27 @@
 #include <unistd.h>
 #include <zlib.h>
 
+void print_usage(char *prg) {
+    fprintf(stderr, "\nUsage: %s -c <config_dir> -u <udp_port> -t <tcp_port> -d <udp_dest_port> -i <can interface>\n", prg);
+    fprintf(stderr, "   Version 1.85\n\n");
+    fprintf(stderr, "         -c <config_dir>     set the config directory\n");
+    fprintf(stderr, "         -u <port>           listening UDP port for the server - default 15731\n");
+    fprintf(stderr, "         -t <port>           listening TCP port for the server - default 15731\n");
+    fprintf(stderr, "         -s <port>           second listening TCP server port - default 15732\n");
+    fprintf(stderr, "         -d <port>           destination UDP port for the server - default 15730\n");
+    fprintf(stderr, "         -b <bcast_addr/int> broadcast address or interface - default 255.255.255.255/br-lan\n");
+    fprintf(stderr, "         -i <can int>        CAN interface - default can0\n");
+    fprintf(stderr, "         -k                  use a connected CAN member as config source\n");
+    fprintf(stderr, "         -g                  obsolete: use -S for slave mode)\n");
+    fprintf(stderr, "         -S                  cs2-core acts like a central station in slave mode (default: master mode)\n");
+    fprintf(stderr, "         -F <cs2|cs3>        mfx function symbol table (default: cs3)\n");
+    fprintf(stderr, "         -T                  timeout starting %s in sec - default %d sec\n", prg, MAX_UDP_BCAST_RETRY);
+    fprintf(stderr, "         -m                  doing MS1 workaround - default: don't do it\n");
+    fprintf(stderr, "         -x                  excluding mask/filter CAN->LAN e.g. \"0x00FF0000 0x00170000\"\n");
+    fprintf(stderr, "         -f                  running in foreground\n");
+    fprintf(stderr, "         -v                  verbose output (in foreground)\n\n");
+}
+
 #ifndef CS2_CORE_NO_MAIN
 int main(int argc, char **argv) {
     return gateway_run(argc, argv);
