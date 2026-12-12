@@ -1338,7 +1338,7 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	cs2_core_close(core);
 	return -1;
     }
-    cs2_core_mfx_initialize(core);
+    mfx_initialize(core);
     if (!core->mfx) {
 	cs2_core_close(core);
 	return -1;
@@ -1408,7 +1408,7 @@ int cs2_core_handle_event(struct cs2_core_t *core) {
 
 void cs2_core_close(struct cs2_core_t *core) {
     size_t i;
-    cs2_core_mfx_close(core);
+    mfx_close(core);
     while (core->loknamen_requests) {
 	struct cs2_loknamen_request *request = core->loknamen_requests;
 	core->loknamen_requests = request->next;
@@ -2377,7 +2377,7 @@ void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket) {
 }
 
 void cs2_core_service(struct cs2_core_t *core) {
-    cs2_core_mfx_service(core);
+    mfx_service(core);
     /* Leave TCP queue space for other traffic while a large stream drains. */
     while (core->config_streams &&
 	   (core->config_streams->source != CS2_SRC_CAN || core->io.can_free(core->io.arg) > 0) &&
@@ -2495,7 +2495,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     if (src == CS2_SRC_CAN) {
 	cs2_core_update_loco(core, canid, netframe);
 	cs2_core_update_status(core, canid, netframe);
-	cs2_core_handle_mfx_frame(core, canid, netframe);
+	mfx_handle_frame(core, canid, netframe);
 	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL &&
 	    netframe[4] == 8) {
 	    char name[9];
