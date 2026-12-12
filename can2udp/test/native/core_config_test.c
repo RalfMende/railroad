@@ -102,7 +102,16 @@ size_t test_loco_count(struct test_loco_core *test) {
 }
 
 const char *test_loco_name(struct test_loco_core *test, size_t index) {
-    return test->core.locos[index].name;
+    return test->core.locos[index].config.name;
+}
+
+int test_loco_config_matches(struct test_loco_core *test, size_t index,
+			     unsigned int dv, const char *icon,
+			     unsigned int function_type, unsigned int mfx_target) {
+    struct loco_data_t *config = &test->core.locos[index].config;
+    return config->dv == dv && config->icon && strcmp(config->icon, icon) == 0 &&
+	config->function[0].type == function_type && config->mfxAdr &&
+	config->mfxAdr->target == mfx_target;
 }
 
 unsigned int test_loco_velocity(struct test_loco_core *test, size_t index) {

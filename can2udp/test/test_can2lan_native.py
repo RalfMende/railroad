@@ -154,6 +154,8 @@ def load_lib():
         ("test_loco_destroy", [c_void_p], None),
         ("test_loco_count", [c_void_p], ctypes.c_size_t),
         ("test_loco_name", [c_void_p, ctypes.c_size_t], c_char_p),
+        ("test_loco_config_matches", [c_void_p, ctypes.c_size_t, ctypes.c_uint, c_char_p,
+                                      ctypes.c_uint, ctypes.c_uint], c_int),
         ("test_loco_velocity", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_direction", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_handle_can", [c_void_p, c_char_p], None),
@@ -267,6 +269,21 @@ class TestNativeLocoState(LibTestCase):
             fp.write("[lokomotive]\nlokomotive\n .uid=0x4001\n")
         with quiet_stderr():
             self.assertFalse(LIB.test_loco_create(os.fsencode(self.dir), 1))
+
+    def test_complete_known_config_survives_parser_and_reallocation(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4005\n"
+                     " .typ=mfx\n .dv=46481\n .icon=mSD3_Logo\n"
+                     " .funktionen\n ..nr=0\n ..typ=43\n"
+                     " .mfxAdr\n ..target=12\n"
+                     "lokomotive\n .name=Other\n .uid=0x4006\n")
+        core = LIB.test_loco_create(os.fsencode(self.dir), 0)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(LIB.test_loco_count(core), 2)
+            self.assertTrue(LIB.test_loco_config_matches(core, 0, 46481, b"mSD3_Logo", 43, 12))
+        finally:
+            LIB.test_loco_destroy(core)
 
 
 def tearDownModule():
@@ -1953,7 +1970,9 @@ class TestNativeMfxRegistration(unittest.TestCase):
         shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4001\n"
-                     " .typ=mfx\n .adresse=1\n .sid=1\n .mfxuid=0xabcdef01\n")
+                     " .typ=mfx\n .adresse=1\n .sid=1\n .mfxuid=0xabcdef01\n"
+                     " .dv=46481\n .blocks=0 0 12 16 24\n .futureField=retained\n"
+                     " .prg\n ..unknown=retained\n")
 
     @staticmethod
     def net_frame(canid, dlc, data):
@@ -1987,8 +2006,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
             expected = next_request if offset == len(values) - 1 else None
             self.inject_can_frame(response, expected)
 
-    def test_new_decoder_is_bound_read_and_persisted(self):
-        self.start_gateway()
+    def import_decoder(self, before_finish=None):
         uid = 0x12345678
         sid = 2
         uid_bytes = uid.to_bytes(4, "big")
@@ -2028,10 +2046,25 @@ class TestNativeMfxRegistration(unittest.TestCase):
                            self.read_request(4, 0))
         self.send_cv_batch(4, 0, [1, 4, 2, 0], self.read_request(4, 4))
         self.send_cv_batch(4, 4, [1, 1, 0, 0], self.read_request(5, 0))
+        if before_finish:
+            before_finish()
         self.send_cv_batch(5, 0, [0x10, 0x80, 0x03, 0x40])
+        return discovery, verify, verify_response
 
-        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+    def test_new_decoder_is_bound_read_and_persisted(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        os.chmod(path, 0o640)
+        with open(path) as fp:
+            original = fp.read()
+        original_inode = os.stat(path).st_ino
+        self.start_gateway()
+        discovery, verify, verify_response = self.import_decoder()
+
+        with open(path) as fp:
             saved = fp.read()
+        self.assertTrue(saved.startswith(original + "lokomotive\n"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        self.assertNotEqual(os.stat(path).st_ino, original_inode)
         self.assertIn(".name=Engine", saved)
         self.assertIn(".uid=0x4002", saved)
         self.assertIn(".sid=0x2", saved)
@@ -2050,6 +2083,56 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
         expected = model_config_stream(saved.encode(), 0x00401234)
         self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_import_adds_separator_when_original_has_no_final_newline(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "rb") as fp:
+            original = fp.read().rstrip(b"\n")
+        with open(path, "wb") as fp:
+            fp.write(original)
+        self.start_gateway()
+        self.import_decoder()
+        with open(path, "rb") as fp:
+            self.assertTrue(fp.read().startswith(original + b"\nlokomotive\n"))
+
+    def test_import_removes_trailing_empty_lines_before_new_loco(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "rb") as fp:
+            original = fp.read()
+        with open(path, "ab") as fp:
+            fp.write(b"\n \t\r\n ")
+        self.start_gateway()
+        self.import_decoder()
+        with open(path, "rb") as fp:
+            self.assertTrue(fp.read().startswith(original + b"lokomotive\n"))
+
+    def test_import_preserves_config_symlink(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        target = os.path.join(self.dir, "real-lokomotive.cs2")
+        os.rename(path, target)
+        os.symlink("real-lokomotive.cs2", path)
+        self.start_gateway()
+        self.import_decoder()
+        self.assertTrue(os.path.islink(path))
+        with open(target) as fp:
+            self.assertIn(".mfxuid=0x12345678\n", fp.read())
+
+    def test_external_config_change_aborts_import(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        self.start_gateway()
+
+        def external_change():
+            with open(path, "a") as fp:
+                fp.write(" .external=keep\n")
+
+        discovery, _, _ = self.import_decoder(external_change)
+        with open(path) as fp:
+            saved = fp.read()
+        self.assertIn(" .external=keep\n", saved)
+        self.assertNotIn(".mfxuid=0x12345678", saved)
+        self.assertFalse(any(name.startswith("lokomotive.cs2.tmp.") for name in os.listdir(self.dir)))
+        bind = self.net_frame(0x00044B0F, 6, bytes.fromhex("123456780002"))
+        self.inject_can_frame(discovery, bind)
 
     def test_existing_decoder_negative_verify_rebinds(self):
         with open(os.path.join(self.dir, "lokomotive.cs2"), "a") as fp:
