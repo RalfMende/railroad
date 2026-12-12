@@ -8,20 +8,7 @@ setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
-class TestNativeLocoState(LibTestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="can2lan-locos-")
-        self.addCleanup(shutil.rmtree, self.dir, True)
-        with open(os.path.join(self.dir, "gleisbild.cs2"), "w") as fp:
-            fp.write("[gleisbild]\n")
-        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
-            fp.write("[magnetartikel]\n")
-        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
-            fp.write("[lokomotive]\nlokomotive\n .name=Zug B\n .uid=0x4001\n"
-                     " .velocity=999\n .richtung=2\n"
-                     "lokomotive\n .name=Zug A\n .uid=0x4002\n"
-                     " .velocity=100\n .richtung=2\n")
-
+class TestNativeLocoState(LocoStateFixture, LibTestCase):
     def test_initial_state_and_confirmed_can_updates(self):
         for slave in (0, 1):
             with self.subTest(slave=slave):
@@ -138,21 +125,6 @@ class TestNativeLocoState(LibTestCase):
         finally:
             native_support.LIB.test_loco_destroy(core)
 
-    @unittest.expectedFailure
-    def test_momentary_function_duration_survives_roundtrip(self):
-        # Chapter 8 specifies -1 for a momentary function.
-        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
-            fp.write("[lokomotive]\nlokomotive\n .name=Moment\n .uid=0x4001\n"
-                     " .typ=dcc\n .funktionen\n ..nr=0\n ..typ=1\n ..dauer=-1\n")
-        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
-        self.assertTrue(core)
-        try:
-            path = os.path.join(self.dir, "roundtrip.cs2")
-            self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
-            with open(path) as fp:
-                self.assertIn(" ..dauer=-1\n", fp.read())
-        finally:
-            native_support.LIB.test_loco_destroy(core)
 
     def test_blank_lines_and_final_line_without_newline(self):
         prefix = ("\n \t\n[lokomotive]\n\nlokomotive\n .name=Zug B\n \t\n"

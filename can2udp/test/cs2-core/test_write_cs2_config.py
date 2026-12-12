@@ -1,0 +1,193 @@
+"""Tests for writing CS2 configuration files."""
+
+from wire_model import *
+from native_support import *
+import native_support
+
+setUpModule = native_support.setUpModule
+tearDownModule = native_support.tearDownModule
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
+    def test_valid_stream_writes_config(self):
+        self.feed(self.frames())
+        self.assertEqual(self.content(), self.CONTENT)
+        self.assertFalse(self.cfg.start or self.cfg.stream)
+
+    def test_empty_config_stream_writes_empty_file(self):
+        self.feed(model_config_stream(b"", 0x00420300))
+        self.assertEqual(self.content(), b"")
+        self.assertFalse(self.cfg.start or self.cfg.stream)
+
+    def test_valid_streams_with_varied_lengths_and_padding(self):
+        for size in (1, 7, 8, 9, 256, 4096):
+            with self.subTest(size=size):
+                content = bytes(i % 251 for i in range(size))
+                self.feed(model_config_stream(content, 0x00420300))
+                self.assertEqual(self.content(), content)
+
+    def test_crc_error_does_not_replace_config_and_receiver_recovers(self):
+        frames = self.frames()
+        bad = bytearray(frames[-1])
+        bad[-1] ^= 1
+        self.feed(frames[:-1] + [bytes(bad)])
+        self.assertEqual(self.content(), self.ORIGINAL)
+        self.feed(frames)
+        self.assertEqual(self.content(), self.CONTENT)
+
+    def test_copy_stops_after_crc_error(self):
+        peer = self.start_copy()
+        frames = self.frames()
+        bad = bytearray(frames[-1])
+        bad[-1] ^= 1
+        self.assert_copy_aborted(peer, frames[:-1] + [bytes(bad)])
+        self.assertEqual(self.content(), self.ORIGINAL)
+
+    def test_copy_stops_after_decompression_error(self):
+        peer = self.start_copy()
+        frames = [bytearray(frame) for frame in self.frames()]
+        frames[1][9] = 0xFF
+        crc = crc_ccitt(b"".join(frame[5:13] for frame in frames[1:]))
+        frames[0][9:11] = crc.to_bytes(2, "big")
+        self.assert_copy_aborted(peer, [bytes(frame) for frame in frames])
+        self.assertEqual(self.content(), self.ORIGINAL)
+
+    def test_copy_rejects_incomplete_or_wrong_length_zlib_streams(self):
+        compressed = zlib.compress(self.CONTENT)
+        cases = (("truncated", compressed[:-1], len(self.CONTENT)),
+                 ("length_too_large", compressed, len(self.CONTENT) + 1),
+                 ("length_too_small", compressed, len(self.CONTENT) - 1),
+                 ("zero_length", compressed, 0),
+                 ("trailing_bytes", compressed + b"\x01", len(self.CONTENT)))
+        for label, data, inflated_size in cases:
+            with self.subTest(case=label):
+                with open(self.path, "wb") as fp:
+                    fp.write(self.ORIGINAL)
+                peer = self.start_copy()
+                self.assert_copy_aborted(peer, self.compressed_frames(data, inflated_size))
+                self.assertEqual(self.content(), self.ORIGINAL)
+
+    def test_copy_stops_when_config_file_cannot_be_opened(self):
+        peer = self.start_copy()
+        self.cfg.name = b"missing/lokomotive.cs2"
+        self.assert_copy_aborted(peer, self.frames())
+        self.assertEqual(self.content(), self.ORIGINAL)
+
+    def test_copy_stops_when_config_name_is_missing(self):
+        peer = self.start_copy()
+        self.cfg.name = None
+        self.assert_copy_aborted(peer, self.frames())
+        self.assertEqual(self.content(), self.ORIGINAL)
+
+    def test_copy_stops_when_file_write_or_close_fails(self):
+        peer = self.start_copy()
+        os.unlink(self.path)
+        os.symlink("/dev/full", self.path)
+        self.assert_copy_aborted(peer, self.frames())
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
+    def test_new_decoder_is_bound_read_and_persisted(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        os.chmod(path, 0o640)
+        with open(path) as fp:
+            original = fp.read()
+        original_inode = os.stat(path).st_ino
+        self.start_gateway()
+        discovery, verify, verify_response = self.import_decoder()
+
+        with open(path) as fp:
+            saved = fp.read()
+        self.assertTrue(saved.startswith(original + "lokomotive\n"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        self.assertNotEqual(os.stat(path).st_ino, original_inode)
+        self.assertIn(".name=Engine", saved)
+        self.assertIn(".uid=0x4002", saved)
+        self.assertIn(".sid=0x2", saved)
+        self.assertIn(".mfxuid=0x12345678", saved)
+        self.assertIn("..typ=138", saved)
+        self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
+
+        self.inject_can_frame(discovery, verify)
+        self.inject_can_frame(verify_response)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertEqual(fp.read(), saved)
+
+        client = self.gw.connect()
+        request = bytes.fromhex("0040123408") + b"loks\0\0\0\0"
+        client.sendall(request)
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
+        expected = model_config_stream(saved.encode(), 0x00401234)
+        self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_import_adds_separator_when_original_has_no_final_newline(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "rb") as fp:
+            original = fp.read().rstrip(b"\n")
+        with open(path, "wb") as fp:
+            fp.write(original)
+        self.start_gateway()
+        self.import_decoder()
+        with open(path, "rb") as fp:
+            self.assertTrue(fp.read().startswith(original + b"\nlokomotive\n"))
+
+    def test_import_removes_trailing_empty_lines_before_new_loco(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "rb") as fp:
+            original = fp.read()
+        with open(path, "ab") as fp:
+            fp.write(b"\n \t\r\n ")
+        self.start_gateway()
+        self.import_decoder()
+        with open(path, "rb") as fp:
+            self.assertTrue(fp.read().startswith(original + b"lokomotive\n"))
+
+    def test_import_preserves_config_symlink(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        target = os.path.join(self.dir, "real-lokomotive.cs2")
+        os.rename(path, target)
+        os.symlink("real-lokomotive.cs2", path)
+        self.start_gateway()
+        self.import_decoder()
+        self.assertTrue(os.path.islink(path))
+        with open(target) as fp:
+            self.assertIn(".mfxuid=0x12345678\n", fp.read())
+
+    def test_external_config_change_aborts_import(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        self.start_gateway()
+
+        def external_change():
+            with open(path, "a") as fp:
+                fp.write(" .external=keep\n")
+
+        discovery, _, _ = self.import_decoder(external_change)
+        with open(path) as fp:
+            saved = fp.read()
+        self.assertIn(" .external=keep\n", saved)
+        self.assertNotIn(".mfxuid=0x12345678", saved)
+        self.assertFalse(any(name.startswith("lokomotive.cs2.tmp.") for name in os.listdir(self.dir)))
+        bind = self.net_frame(0x00044B0F, 6, bytes.fromhex("123456780002"))
+        self.inject_can_frame(discovery, bind)
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeLocoWriting(LocoStateFixture, LibTestCase):
+    @unittest.expectedFailure
+    def test_momentary_function_duration_survives_roundtrip(self):
+        # Chapter 8 specifies -1 for a momentary function.
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Moment\n .uid=0x4001\n"
+                     " .typ=dcc\n .funktionen\n ..nr=0\n ..typ=1\n ..dauer=-1\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            path = os.path.join(self.dir, "roundtrip.cs2")
+            self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
+            with open(path) as fp:
+                self.assertIn(" ..dauer=-1\n", fp.read())
+        finally:
+            native_support.LIB.test_loco_destroy(core)

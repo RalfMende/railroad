@@ -437,3 +437,191 @@ def request_udp_config_content(test, gateway, name):
 
 
 
+
+
+class LocoStateFixture:
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-locos-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        with open(os.path.join(self.dir, "gleisbild.cs2"), "w") as fp:
+            fp.write("[gleisbild]\n")
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
+            fp.write("[magnetartikel]\n")
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Zug B\n .uid=0x4001\n"
+                     " .velocity=999\n .richtung=2\n"
+                     "lokomotive\n .name=Zug A\n .uid=0x4002\n"
+                     " .velocity=100\n .richtung=2\n")
+
+
+class StreamReceptionFixture:
+    """Exercise the core stream receiver against an isolated file."""
+
+    CONTENT = b"[lokomotive]\nname\n .name=BR 140\n"
+    ORIGINAL = b"existing configuration\n"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-rx-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(self.path, "wb") as fp:
+            fp.write(self.ORIGINAL)
+        self.cfg = ConfigData(dir=os.fsencode(self.dir + "/"), name=b"lokomotive.cs2")
+        self.addCleanup(self.free_buffers)
+
+    def free_buffers(self):
+        libc = ctypes.CDLL(None)
+        libc.free.argtypes = [ctypes.c_void_p]
+        for field in ("deflated_data", "inflated_data"):
+            libc.free(getattr(self.cfg, field))
+            setattr(self.cfg, field, None)
+
+    def feed(self, frames):
+        with quiet_stderr():
+            return [LIB.test_config_reassemble(ctypes.byref(self.cfg), frame) for frame in frames]
+
+    def content(self):
+        with open(self.path, "rb") as fp:
+            return fp.read()
+
+    def frames(self):
+        return model_config_stream(self.CONTENT, 0x00420300)
+
+    def compressed_frames(self, compressed, inflated_size):
+        payload = inflated_size.to_bytes(4, "big") + compressed
+        padded = payload.ljust((len(payload) + 7) // 8 * 8, b"\0")
+        header = (bytes.fromhex("00420300") + b"\x06" + len(payload).to_bytes(4, "big")
+                  + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
+        return [header] + [bytes.fromhex("0042030008") + padded[i:i + 8]
+                           for i in range(0, len(padded), 8)]
+
+    def start_copy(self):
+        sender, peer = socket.socketpair()
+        self.addCleanup(sender.close)
+        self.addCleanup(peer.close)
+        self.cfg.state = 1  # CS2_STATE_NORMAL_CONFIG
+        self.cfg.next = 1  # loks is already being copied; mags is next
+        self.cfg.cs2_tcp_socket = sender.fileno()
+        return peer
+
+    def assert_copy_aborted(self, peer, frames):
+        self.assertEqual(self.feed(frames)[-1], 0)
+        self.assertEqual(self.cfg.state, 0)
+        self.assertEqual(self.cfg.next, 1)
+        self.assertFalse(self.cfg.start or self.cfg.stream)
+        self.assertFalse(self.cfg.deflated_data or self.cfg.inflated_data)
+        peer.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            peer.recv(1)
+
+
+
+class MfxRegistrationFixture:
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-mfx-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4001\n"
+                     " .typ=mfx\n .adresse=1\n .sid=1\n .mfxuid=0xabcdef01\n"
+                     " .dv=46481\n .blocks=0 0 12 16 24\n .futureField=retained\n"
+                     " .prg\n ..unknown=retained\n")
+
+    @staticmethod
+    def net_frame(canid, dlc, data):
+        return canid.to_bytes(4, "big") + bytes([dlc]) + data.ljust(8, b"\0")
+
+    def start_gateway(self, slave=False, args=()):
+        self.gw = Gateway(self, args=(("-S",) if slave else ()) + args, config_dir=self.dir)
+        if not slave:
+            self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+
+    def inject_can_frame(self, frame, expected_command=None):
+        canid = int.from_bytes(frame[:4], "big")
+        self.gw.bus_send(canid, frame[5:], frame[4])
+        if expected_command is not None:
+            self.assertEqual(self.gw.bus_recv(5), frame_to_can(expected_command))
+            self.assertEqual(self.gw.udp_recv(5), expected_command)
+        self.assertEqual(self.gw.udp_recv(5), frame)
+
+    def read_request(self, cv, index):
+        loc_id = 0x4002
+        cv_index = (index << 10) | cv
+        data = loc_id.to_bytes(4, "big") + cv_index.to_bytes(2, "big") + b"\x04"
+        return self.net_frame(0x000E4B0F, 7, data)
+
+    def send_cv_batch(self, cv, index, values, next_request=None):
+        for offset, value in enumerate(values):
+            current_index = index + offset
+            cv_index = (current_index << 10) | cv
+            data = (0x4002).to_bytes(4, "big") + cv_index.to_bytes(2, "big") + bytes([value])
+            response = self.net_frame(0x000F434D, 7, data)
+            expected = next_request if offset == len(values) - 1 else None
+            self.inject_can_frame(response, expected)
+
+    def import_decoder(self, before_finish=None, full_blocks=False, last_block_type=8,
+                       function_symbol=(0x87, 0x25, 0x00), function_symbols=None):
+        if function_symbols is None:
+            function_symbols = [function_symbol]
+        uid = 0x12345678
+        sid = 2
+        uid_bytes = uid.to_bytes(4, "big")
+        sid_bytes = sid.to_bytes(2, "big")
+        loc_id = (0x4000 + sid).to_bytes(4, "big")
+
+        discovery = self.net_frame(0x00030300, 5, uid_bytes + b"\x20")
+        bind = self.net_frame(0x00044B0F, 6, uid_bytes + sid_bytes)
+        self.inject_can_frame(discovery, bind)
+
+        bind_response = self.net_frame(0x0005434D, 6, uid_bytes + sid_bytes)
+        verify = self.net_frame(0x00064B0F, 6, uid_bytes + sid_bytes)
+        self.inject_can_frame(bind_response, verify)
+
+        verify_response = self.net_frame(0x0007434D, 7, uid_bytes + sid_bytes + b"\xd1")
+        write = self.net_frame(0x00104B0F, 8, loc_id + b"\0\0\x03\x80")
+        self.inject_can_frame(verify_response, write)
+
+        unrelated_write = self.net_frame(0x0011434D, 8, b"\0\0\x40\x01\0\0\x03\x80")
+        self.inject_can_frame(unrelated_write)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        write_response = self.net_frame(0x0011434D, 8, loc_id + b"\0\0\x03\x80")
+        self.inject_can_frame(write_response)
+        initial_read = self.read_request(0, 0)
+        self.assertEqual(self.gw.bus_recv(3), frame_to_can(initial_read))
+        self.assertEqual(self.gw.udp_recv(3), initial_read)
+
+        unrelated_read = self.net_frame(0x000F434D, 7, loc_id + b"\0\x01\x01")
+        self.inject_can_frame(unrelated_read)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.send_cv_batch(0, 0, [1, 1, 1, 0], self.read_request(0, 4))
+        self.send_cv_batch(0, 4, [1, 2, 0, 0], self.read_request(1, 0))
+        if full_blocks:
+            self.send_cv_batch(1, 0, [0x17, 16, 44, 78], self.read_request(1, 4))
+            self.send_cv_batch(1, 4, [75, 0, 0, 0], self.read_request(2, 0))
+        else:
+            self.send_cv_batch(1, 0, [0x17, 1, 0, 0], self.read_request(2, 0))
+        self.send_cv_batch(2, 0, [0x18, ord("E"), ord("n"), ord("g")],
+                           self.read_request(2, 4))
+        function_block = 64 if full_blocks else 4
+        self.send_cv_batch(2, 4, [ord("i"), ord("n"), ord("e"), 0],
+                           self.read_request(function_block, 0))
+        self.send_cv_batch(function_block, 0, [1, 4, 2, 0],
+                           self.read_request(function_block, 4))
+        self.send_cv_batch(function_block, 4, [len(function_symbols), 1, 0, 0],
+                           self.read_request(function_block + 1, 0))
+        if before_finish:
+            before_finish()
+        for i, symbol in enumerate(function_symbols):
+            if i + 1 < len(function_symbols):
+                next_request = self.read_request(function_block + 2 + i, 0)
+            else:
+                next_request = self.read_request(176, 0) if full_blocks else None
+            self.send_cv_batch(function_block + 1 + i, 0, [0x10, *symbol], next_request)
+        if full_blocks:
+            for cv, block_type, next_cv in ((176, 5, 312), (312, 7, 300),
+                                            (300, last_block_type, None)):
+                self.send_cv_batch(cv, 0, [1, block_type, 1, 0], self.read_request(cv, 4))
+                self.send_cv_batch(cv, 4, [1, 1, 0, 0],
+                                   self.read_request(next_cv, 0) if next_cv is not None else None)
+        return discovery, verify, verify_response
+
