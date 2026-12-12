@@ -931,6 +931,8 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 
     while (sret != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	if (line[strspn(line, " \t\v\f")] == '\0')
+	    goto next_loco_line;
 	if (line[0] != ' ') {
 	    l0_token_n = get_char_index(l0_token, line);
 	    switch (l0_token_n) {
@@ -1264,6 +1266,7 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		break;
 	    }
 	}
+next_loco_line:
 	if (config_type & CONFIG_FILE) {
 	    sret = fgets(line, MAXSIZE, fp);
 	} else {

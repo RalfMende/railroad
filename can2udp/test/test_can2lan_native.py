@@ -154,6 +154,7 @@ def load_lib():
         ("test_loco_destroy", [c_void_p], None),
         ("test_loco_count", [c_void_p], ctypes.c_size_t),
         ("test_loco_name", [c_void_p, ctypes.c_size_t], c_char_p),
+        ("test_loco_uid", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_config_matches", [c_void_p, ctypes.c_size_t, ctypes.c_uint, c_char_p,
                                       ctypes.c_uint, ctypes.c_uint], c_int),
         ("test_loco_velocity", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
@@ -284,6 +285,38 @@ class TestNativeLocoState(LibTestCase):
             self.assertTrue(LIB.test_loco_config_matches(core, 0, 46481, b"mSD3_Logo", 43, 12))
         finally:
             LIB.test_loco_destroy(core)
+
+    def test_blank_lines_and_final_line_without_newline(self):
+        prefix = ("\n \t\n[lokomotive]\n\nlokomotive\n .name=Zug B\n \t\n"
+                  " .uid=0x4001\n\nlokomotive\n .name=Zug A\n .uid=0x4002")
+        for slave in (0, 1):
+            for suffix in ("", "\n", "\n ", "\n" * 128 + " \t\n \n"):
+                with self.subTest(slave=slave, suffix=repr(suffix)):
+                    with open(os.path.join(self.dir, "lokomotive.cs2"), "wb") as fp:
+                        fp.write((prefix + suffix).encode())
+                    libc = ctypes.CDLL(None)
+                    libc.fflush(None)
+                    saved_stdout = os.dup(1)
+                    with tempfile.TemporaryFile() as output:
+                        try:
+                            os.dup2(output.fileno(), 1)
+                            core = LIB.test_loco_create(os.fsencode(self.dir), slave)
+                            libc.fflush(None)
+                        finally:
+                            os.dup2(saved_stdout, 1)
+                            os.close(saved_stdout)
+                        output.seek(0)
+                        captured = output.read()
+                    self.assertTrue(core)
+                    try:
+                        self.assertEqual(captured, b"")
+                        self.assertEqual(LIB.test_loco_count(core), 2)
+                        self.assertEqual([LIB.test_loco_name(core, i) for i in range(2)],
+                                         [b"Zug B", b"Zug A"])
+                        self.assertEqual([LIB.test_loco_uid(core, i) for i in range(2)],
+                                         [0x4001, 0x4002])
+                    finally:
+                        LIB.test_loco_destroy(core)
 
 
 def tearDownModule():

@@ -105,6 +105,10 @@ const char *test_loco_name(struct test_loco_core *test, size_t index) {
     return test->core.locos[index].config.name;
 }
 
+unsigned int test_loco_uid(struct test_loco_core *test, size_t index) {
+    return test->core.locos[index].config.uid;
+}
+
 int test_loco_config_matches(struct test_loco_core *test, size_t index,
 			     unsigned int dv, const char *icon,
 			     unsigned int function_type, unsigned int mfx_target) {
