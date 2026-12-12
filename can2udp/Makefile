@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=can2udp
-PKG_RELEASE:=2.62.1
+PKG_RELEASE:=2.62.2
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -120,7 +120,7 @@ ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
-	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/etc/init.d/ms2-loco-list
+	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/usr/share/can2udp/ms2-loco-list.init
 	$(INSTALL_BIN) ./files/wake-up-links88.init $(1)/etc/init.d/wake-up-links88
 	$(INSTALL_DIR) $(1)/root
 	$(INSTALL_BIN) ./files/no-pic.sh $(1)/root
@@ -165,9 +165,18 @@ endef
 
 ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 define Package/can2udp/enable-cs2-core
-	if [ -f "$${IPKG_INSTROOT}/etc/init.d/can2lan" ]; then \
-		/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/can2lan" disable || exit 1; \
-	fi
+	for service in can2lan ms2-loco-list; do \
+		if [ -z "$${IPKG_INSTROOT}" ]; then \
+			if pidof "$$service" >/dev/null; then \
+				/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/usr/share/can2udp/$$service.init" stop || exit 1; \
+			else \
+				status=$$?; if [ "$$status" -ne 1 ]; then \
+					echo "Could not check $$service process" >&2; exit "$$status"; \
+				fi; \
+			fi; \
+		fi; \
+		rm -f "$${IPKG_INSTROOT}"/etc/rc.d/S??"$$service" "$${IPKG_INSTROOT}"/etc/rc.d/K??"$$service" || exit 1; \
+	done
 	/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/cs2-core" enable || exit 1
 endef
 endif
@@ -176,6 +185,15 @@ define Package/can2udp/postinst
         ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update
         ln -sf /www/config $${IPKG_INSTROOT}/www/betatest/cs2
         ln -sf /www/config $${IPKG_INSTROOT}/betatest/cs2
+	config_dir="$${IPKG_INSTROOT}/www/config"; \
+	if [ ! -d "$$config_dir" ]; then \
+		echo "Missing configuration directory: $$config_dir" >&2; exit 1; \
+	fi; \
+	failed=$$(find "$$config_dir" \( -type d ! -exec chmod a+x {} \; -o \
+		-type f -name '*.cs2' ! -exec chmod a+r {} \; \) -print) || exit 1; \
+	if [ -n "$$failed" ]; then \
+		echo "Could not update configuration permissions: $$failed" >&2; exit 1; \
+	fi
 	$(Package/can2udp/enable-cs2-core)
 endef
 

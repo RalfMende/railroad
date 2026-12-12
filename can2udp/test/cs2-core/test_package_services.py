@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestPackageServices(unittest.TestCase):
-    def test_srseii_package_does_not_install_can2lan_as_a_conffile(self):
+    def test_srseii_package_does_not_install_legacy_services_as_init_scripts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
@@ -31,22 +31,47 @@ class TestPackageServices(unittest.TestCase):
             result = subprocess.run(["make", "-n", "-f", str(makefile), "package-test", "conffiles"],
                                     check=True, capture_output=True, text=True)
             self.assertNotIn("/package/etc/init.d/can2lan", result.stdout)
+            self.assertNotIn("/package/etc/init.d/ms2-loco-list", result.stdout)
             self.assertNotIn("/etc/init.d/can2lan", result.stdout.splitlines())
             self.assertIn("/package/usr/share/can2udp/can2lan.init", result.stdout)
+            self.assertIn("/package/usr/share/can2udp/ms2-loco-list.init", result.stdout)
 
-    def run_postinst(self, old_can2lan):
+    def run_postinst(self, old_can2lan=False, live=False, running=(), pidof_error=None,
+                     stop_error=None, chmod_error=False):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
             (root / "rules.mk").touch()
             (root / "include" / "package.mk").touch()
-            for directory in ("etc/init.d", "etc/rc.d", "usr/bin", "www/betatest", "betatest"):
+            for directory in ("etc/init.d", "etc/rc.d", "usr/bin", "www/betatest",
+                              "www/config/gleisbilder", "betatest"):
                 (root / directory).mkdir(parents=True, exist_ok=True)
+            for name in ("lokomotive.cs2", "gleisbilder/seite mit leerzeichen.cs2", "status.sr2"):
+                config = root / "www/config" / name
+                config.write_text("existing configuration\n")
+                config.chmod(0o600)
+            (root / "www/config/gleisbilder").chmod(0o700)
             old_script = root / "etc/init.d/can2lan"
             if old_can2lan:
                 old_script.write_text("existing custom service\n")
+            for service in ("can2lan", "ms2-loco-list"):
+                for prefix in ("S99", "K10"):
+                    (root / "etc/rc.d" / (prefix + service)).symlink_to("../init.d/" + service)
             rc = root / "etc/rc.common"
-            rc.write_text('#!/bin/sh\nprintf "%s %s\\n" "$(basename "$1")" "$2" >> "$CALLS"\n')
+            rc.write_text('#!/bin/sh\nprintf "%s %s\\n" "$(basename "$1")" "$2" >> "$CALLS"\n'
+                          '[ "$2" != stop ] || [ "$(basename "$1")" != "$STOP_ERROR" ]\n')
+            commands = root / "commands"
+            commands.mkdir()
+            pidof = commands / "pidof"
+            pidof.write_text('#!/bin/sh\n'
+                             '[ "$1" != "$PIDOF_ERROR" ] || exit 2\n'
+                             'case " $RUNNING " in *" $1 "*) exit 0;; *) exit 1;; esac\n')
+            pidof.chmod(0o755)
+            if chmod_error:
+                chmod = commands / "chmod"
+                chmod.write_text('#!/bin/sh\ncase "$2" in *lokomotive.cs2) exit 1;; esac\n'
+                                 'exec /bin/chmod "$@"\n')
+                chmod.chmod(0o755)
             hook = root / "postinst-pkg"
             makefile = root / "test.mk"
             makefile.write_text(
@@ -57,20 +82,72 @@ class TestPackageServices(unittest.TestCase):
             )
             generated = subprocess.run(["make", "-s", "-f", str(makefile), "emit"], check=True,
                                        capture_output=True, text=True)
-            hook.write_text(generated.stdout)
+            script = generated.stdout
+            if live:
+                script = script.replace("${IPKG_INSTROOT}", str(root))
+                script = script.replace(f'[ -z "{root}" ]', '[ -z "${IPKG_INSTROOT}" ]')
+            hook.write_text(script)
             calls = root / "calls"
-            env = dict(os.environ, IPKG_INSTROOT=str(root), CALLS=str(calls))
+            env = dict(os.environ, IPKG_INSTROOT="" if live else str(root), CALLS=str(calls),
+                       PATH=str(commands) + os.pathsep + os.environ["PATH"],
+                       STOP_ERROR=stop_error or "", PIDOF_ERROR=pidof_error or "",
+                       RUNNING=" ".join(running))
             result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
             if old_can2lan:
                 self.assertEqual(old_script.read_text(), "existing custom service\n")
-            return result, calls.read_text().splitlines() if calls.exists() else []
+            links = list((root / "etc/rc.d").iterdir())
+            modes = {name: (root / "www/config" / name).stat().st_mode & 0o777
+                     for name in ("lokomotive.cs2", "gleisbilder/seite mit leerzeichen.cs2",
+                                  "gleisbilder", "status.sr2")}
+            return result, calls.read_text().splitlines() if calls.exists() else [], links, modes
 
-    def test_existing_can2lan_is_disabled_before_cs2_core_is_enabled(self):
-        result, calls = self.run_postinst(old_can2lan=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["can2lan disable", "cs2-core enable"])
-
-    def test_cs2_core_is_enabled_without_an_existing_can2lan_service(self):
-        result, calls = self.run_postinst(old_can2lan=False)
+    def test_existing_services_are_disabled_and_config_is_readable(self):
+        result, calls, links, modes = self.run_postinst(old_can2lan=True, pidof_error="can2lan")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["cs2-core enable"])
+        self.assertEqual(links, [])
+        self.assertEqual(modes, {"lokomotive.cs2": 0o644,
+                                 "gleisbilder/seite mit leerzeichen.cs2": 0o644,
+                                 "gleisbilder": 0o711, "status.sr2": 0o600})
+
+    def test_cs2_core_is_enabled_without_an_existing_can2lan_service(self):
+        result, calls, links, _ = self.run_postinst()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["cs2-core enable"])
+        self.assertEqual(links, [])
+
+    def test_live_install_stops_both_running_services_before_enabling_core(self):
+        result, calls, links, _ = self.run_postinst(
+            live=True, running=("can2lan", "ms2-loco-list"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["can2lan.init stop", "ms2-loco-list.init stop", "cs2-core enable"])
+        self.assertEqual(links, [])
+
+    def test_live_install_succeeds_when_services_are_not_running(self):
+        result, calls, links, _ = self.run_postinst(live=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["cs2-core enable"])
+        self.assertEqual(links, [])
+
+    def test_live_install_reports_process_check_failure(self):
+        for service in ("can2lan", "ms2-loco-list"):
+            with self.subTest(service=service):
+                result, calls, _, _ = self.run_postinst(live=True, pidof_error=service)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"Could not check {service} process", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_live_install_reports_failure_to_stop_service(self):
+        for service in ("can2lan", "ms2-loco-list"):
+            with self.subTest(service=service):
+                result, calls, _, _ = self.run_postinst(live=True, running=(service,),
+                                                        stop_error=service + ".init")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [service + ".init stop"])
+
+    def test_install_reports_failure_to_change_config_permissions(self):
+        result, calls, _, _ = self.run_postinst(chmod_error=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not update configuration permissions:", result.stderr)
+        self.assertIn("lokomotive.cs2", result.stderr)
+        self.assertEqual(calls, [])

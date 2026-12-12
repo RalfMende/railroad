@@ -45,11 +45,14 @@ The other files are for testing or pre-alpha state.
 
 `make -C src can2lan cs2-core` builds both programs. The OpenWrt package
 installs them as `/usr/bin/can2lan` and `/usr/bin/cs2-core`. On SRSEII
-(mt76x8), installation disables any existing can2lan service and enables
-and starts cs2-core using `wlan0,br-lan`. The legacy can2lan init script is
-provided at `/usr/share/can2udp/can2lan.init`, not automatically installed
-as a service. The programs use the same CAN interface and network ports and
-must not run simultaneously.
+(mt76x8), installation stops and disables both can2lan and ms2-loco-list,
+then enables and starts cs2-core using `wlan0,br-lan`. The
+legacy init scripts are provided under `/usr/share/can2udp/`, not automatically
+installed as services. can2lan and cs2-core use the same CAN interface and
+network ports and must not run simultaneously.
+
+Installation makes existing `.cs2` files under `/www/config` readable by
+everyone and makes their directories traversable, including in subdirectories.
 
 OpenWrt preserves modified init scripts listed as conffiles during upgrades,
 placing a replacement beside them with an `-opkg` suffix. After upgrading,
