@@ -27,6 +27,7 @@ import ctypes
 import os
 import platform
 import random
+import re
 import select
 import shutil
 import signal
@@ -1160,6 +1161,292 @@ class Gateway:
         return sock
 
 
+def receive_udp_config_content(test, gateway, header=None, ignored=()):
+    if header is None:
+        header = gateway.udp_recv()
+    test.assertIsNotNone(header, "config stream header is missing")
+    test.assertEqual(header[:2], b"\x00\x42")
+    test.assertEqual(header[4], 6)
+    stream_length = int.from_bytes(header[5:9], "big")
+    padded_length = (stream_length + 7) & ~7
+    stream = bytearray()
+    while len(stream) < padded_length:
+        frame = gateway.udp_recv()
+        test.assertIsNotNone(frame, "config stream data is incomplete")
+        if frame in ignored:
+            continue
+        test.assertEqual(frame[4], 8)
+        stream.extend(frame[5:13])
+    test.assertGreaterEqual(stream_length, 4)
+    return zlib.decompress(stream[4:stream_length])
+
+
+def request_udp_config_content(test, gateway, name):
+    request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + name.encode().ljust(8, b"\0")
+    test.assertEqual(len(request), 13)
+    gateway.udp_send(request)
+    test.assertEqual(gateway.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+    test.assertEqual(gateway.bus_recv(), frame_to_can(request))
+    return receive_udp_config_content(test, gateway)
+
+
+class TestNativeStatusStreams(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.config_dir = os.path.join(self.temp_dir.name, "config")
+        shutil.copytree(CONFIG_DIR, self.config_dir)
+
+        with open(os.path.join(self.config_dir, "lokomotive.cs2"), encoding="utf-8") as file:
+            loco_config = file.read()
+        uid_match = re.search(r"(?m)^\s*\.uid=(\S+)", loco_config)
+        name_match = re.search(r"(?m)^\s*\.name=(.*)$", loco_config)
+        self.assertIsNotNone(uid_match)
+        self.assertIsNotNone(name_match)
+        self.loco_uid = int(uid_match.group(1), 0)
+        self.loco_name = name_match.group(1)
+
+        self._write_status("lokomotive.sr2", (
+            "[lokstatus]\nversion\n .minor=1\n"
+            f"lokomotive\n .name={self.loco_name}\n .velocity=321\n .richtung=2\n"
+            "funktionen\n ..nr=0\n ..wert=1\n"
+        ))
+        self._write_status("magnetartikel.sr2", (
+            "[magnetartikel]\nversion\n .minor=1\nartikel\n .id=2\n .stellung=2\n"
+        ))
+        self._write_status("gleisbild.sr2", (
+            "[gleisbild]\nversion\n .minor=1\nelement\n .id=0x105\n .zustand=1\n"
+            "element\n .id=0x107\n"
+        ))
+        self._write_status("fahrstrassen.sr2", (
+            "[fahrstrassen]\nversion\n .minor=1\nfahrstrasse\n .id=5\n .on=1\n"
+        ))
+
+        self.gw = Gateway(self, config_dir=self.config_dir)
+        start = self.gw.bus_recv()
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+
+    def _write_status(self, filename, content):
+        with open(os.path.join(self.config_dir, filename), "w", encoding="utf-8") as file:
+            file.write(content)
+
+    def _send_can_response(self, canid, data, dlc):
+        self.gw.bus_send(canid, data, dlc)
+        self.assertEqual(
+            self.gw.udp_recv(),
+            frame_to_net(canid | CAN_EFF_FLAG, data, dlc),
+        )
+
+    def test_status_streams_load_sr2_and_follow_can_updates(self):
+        loco_status = request_udp_config_content(self, self.gw, "lokstat")
+        self.assertIn(
+            f" .name={self.loco_name}\n .velocity=321\n .richtung=2\n"
+            "funktionen\n ..nr=0\n ..wert=1\n".encode(),
+            loco_status,
+        )
+        self.assertIn(
+            b"artikel\n .id=2\n .stellung=2\n",
+            request_udp_config_content(self, self.gw, "magstat"),
+        )
+        self.assertIn(
+            b"element\n .id=261\n .zustand=1\n",
+            request_udp_config_content(self, self.gw, "gbsstat"),
+        )
+        self.assertIn(
+            b"fahrstrasse\n .id=5\n .on=1\n",
+            request_udp_config_content(self, self.gw, "fsstat"),
+        )
+
+        self._send_can_response(
+            0x000B0000, self.loco_uid.to_bytes(4, "big") + b"\x01", 5)
+        self._send_can_response(
+            0x00090000, self.loco_uid.to_bytes(4, "big") + (768).to_bytes(2, "big"), 6)
+        self._send_can_response(
+            0x000D0000, self.loco_uid.to_bytes(4, "big") + b"\x00\x01", 6)
+        self._send_can_response(
+            0x00170000, (2).to_bytes(4, "big") + b"\x03\x01", 6)
+        self._send_can_response(
+            0x003B0000,
+            (0x01000065).to_bytes(4, "big") + b"\x00\x01\x00\x00",
+            8,
+        )
+
+        updated_loco = request_udp_config_content(self, self.gw, "lokstat")
+        self.assertIn(b" .velocity=768\n .richtung=1\n", updated_loco)
+        self.assertIn(b"funktionen\n ..nr=0\n ..wert=1\n", updated_loco)
+        self.assertIn(
+            b"artikel\n .id=2\n .stellung=3\n",
+            request_udp_config_content(self, self.gw, "magstat"),
+        )
+        self.assertIn(
+            b"element\n .id=261\n .zustand=3\n",
+            request_udp_config_content(self, self.gw, "gbsstat"),
+        )
+
+    def test_can_status_request_replies_over_can_udp_and_tcp(self):
+        client = self.gw.connect()
+        request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"lokstat\0"
+        request_can_id = 0x00401234
+        self.gw.bus_send(request_can_id, request[5:], 8)
+        ack = bytes([0x00, 0x41, 0x12, 0x34, 0x08]) + request[5:]
+        udp_prefix = []
+        while True:
+            frame = self.gw.udp_recv()
+            if frame[1] == 0x42:
+                udp_header = frame
+                break
+            udp_prefix.append(frame)
+            self.assertIn(frame, (request, ack))
+        tcp_prefix = []
+        while True:
+            frame = recv_exact(client, 13)
+            if frame[1] == 0x42:
+                tcp_header = frame
+                break
+            tcp_prefix.append(frame)
+            self.assertIn(frame, (request, ack))
+        self.assertIn(ack, udp_prefix)
+        self.assertIn(ack, tcp_prefix)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(ack))
+
+        content = receive_udp_config_content(
+            self, self.gw, udp_header, ignored=(request, ack))
+        stream_frames = model_config_stream(content, request_can_id)
+        tcp_stream = [tcp_header]
+        while len(tcp_stream) < len(stream_frames):
+            frame = recv_exact(client, 13)
+            if frame[1] == 0x42 and frame[4] == 8:
+                tcp_stream.append(frame)
+            else:
+                self.assertIn(frame, (request, ack))
+        self.assertEqual(tcp_stream, stream_frames)
+
+        can_header = self.gw.bus_recv()
+        self.assertEqual(can_header[0] & 0x1FFFFFFF, 0x00421234)
+        self.assertEqual(can_header[1], 6)
+        stream_length = int.from_bytes(can_header[2][:4], "big")
+        can_stream = [can_header]
+        for _ in range((stream_length + 7) // 8):
+            can_frame = self.gw.bus_recv()
+            self.assertEqual(can_frame[0] & 0x1FFFFFFF, 0x00421234)
+            self.assertEqual(can_frame[1], 8)
+            can_stream.append(can_frame)
+        self.assertEqual(
+            [frame[2] for frame in can_stream],
+            [frame[5:13] for frame in stream_frames],
+        )
+
+
+class TestNativeEmptyStatusStreams(unittest.TestCase):
+    def test_missing_status_file_does_not_discard_other_status_files(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        config_dir = os.path.join(temp_dir.name, "config")
+        shutil.copytree(CONFIG_DIR, config_dir)
+        os.unlink(os.path.join(config_dir, "gleisbild.sr2"))
+        with open(os.path.join(config_dir, "magnetartikel.sr2"), "w", encoding="utf-8") as file:
+            file.write("[magnetartikel]\nartikel\n .id=2\n .stellung=3\n")
+
+        gw = Gateway(self, config_dir=config_dir)
+        start = gw.bus_recv()
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+        self.assertIn(b"artikel\n .id=2\n .stellung=3\n",
+                      request_udp_config_content(self, gw, "magstat"))
+        self.assertEqual(request_udp_config_content(self, gw, "gbsstat"),
+                         b"[gleisbild]\nversion\n .major=0\n .minor=1\n")
+
+    def test_missing_and_empty_files_initialize_state_and_accept_can_updates(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                temp_dir = tempfile.TemporaryDirectory()
+                self.addCleanup(temp_dir.cleanup)
+                config_dir = os.path.join(temp_dir.name, "config")
+                shutil.copytree(CONFIG_DIR, config_dir)
+                for filename in ("lokomotive.sr2", "magnetartikel.sr2",
+                                 "gleisbild.sr2", "fahrstrassen.sr2"):
+                    path = os.path.join(config_dir, filename)
+                    if missing:
+                        os.unlink(path)
+                    else:
+                        with open(path, "w", encoding="utf-8"):
+                            pass
+
+                with open(os.path.join(config_dir, "lokomotive.cs2"), encoding="utf-8") as file:
+                    loco_config = file.read()
+                uid = int(re.search(r"(?m)^\s*\.uid=(\S+)", loco_config).group(1), 0)
+                name = re.search(r"(?m)^\s*\.name=(.*)$", loco_config).group(1)
+
+                gw = Gateway(self, config_dir=config_dir)
+                start = gw.bus_recv()
+                self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+                self.assertIn(f"lokomotive\n .name={name}\n".encode(),
+                              request_udp_config_content(self, gw, "lokstat"))
+                for request, section in (("magstat", "magnetartikel"),
+                                         ("gbsstat", "gleisbild"),
+                                         ("fsstat", "fahrstrassen")):
+                    self.assertEqual(
+                        request_udp_config_content(self, gw, request),
+                        f"[{section}]\nversion\n .major=0\n .minor=1\n".encode(),
+                    )
+
+                for canid, data, dlc in (
+                    (0x00090000, uid.to_bytes(4, "big") + (768).to_bytes(2, "big"), 6),
+                    (0x00170000, (2).to_bytes(4, "big") + b"\x03\x01", 6),
+                    (0x003B0000, (0x01000065).to_bytes(4, "big") + b"\x00\x01\x00\x00", 8),
+                ):
+                    gw.bus_send(canid, data, dlc)
+                    self.assertEqual(gw.udp_recv(), frame_to_net(canid | CAN_EFF_FLAG, data, dlc))
+
+                self.assertIn(b" .velocity=768\n",
+                              request_udp_config_content(self, gw, "lokstat"))
+                self.assertIn(b"artikel\n .id=2\n .stellung=3\n",
+                              request_udp_config_content(self, gw, "magstat"))
+                track_status = request_udp_config_content(self, gw, "gbsstat")
+                self.assertIn(b"element\n .id=261\n .zustand=3\n", track_status)
+                self.assertIn(b"element\n .id=263\n .zustand=1\n", track_status)
+
+
+class TestNativeLargeStatusStream(unittest.TestCase):
+    def test_status_stream_larger_than_legacy_compression_buffer(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        config_dir = os.path.join(temp_dir.name, "config")
+        shutil.copytree(CONFIG_DIR, config_dir)
+
+        status = (
+            "[magnetartikel]\nversion\n .minor=1\n"
+            + "".join(
+                f"artikel\n .id={i}\n .stellung={i % 4}\n"
+                for i in range(16000)
+            )
+        )
+        with open(os.path.join(config_dir, "magnetartikel.sr2"), "w", encoding="utf-8") as file:
+            file.write(status)
+
+        gw = Gateway(self, config_dir=config_dir)
+        start = gw.bus_recv()
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+
+        client = gw.connect()
+        request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"magstat\0"
+        client.sendall(request)
+        ack = recv_exact(client, 13)
+        self.assertEqual(ack, bytes([0x00, 0x41]) + request[2:])
+        self.assertEqual(gw.bus_recv(), frame_to_can(request))
+        header = recv_exact(client, 13)
+        self.assertEqual(header[:2], b"\x00\x42")
+        stream_length = int.from_bytes(header[5:9], "big")
+        self.assertGreater(stream_length, 0x8000)
+        padded_length = (stream_length + 7) & ~7
+        stream = bytearray()
+        while len(stream) < padded_length:
+            frame = recv_exact(client, 13)
+            self.assertEqual(frame[4], 8)
+            stream.extend(frame[5:13])
+        content = zlib.decompress(stream[4:stream_length])
+        self.assertEqual(content.count(b"artikel\n"), 16000)
+
+
 class TestNativeGateway(unittest.TestCase):
     """The complete can2lan binary: UDP/TCP <-> (simulated) CAN bus."""
 
@@ -1447,12 +1734,22 @@ class TestNativeGateway(unittest.TestCase):
                                (b"fsstat", "fahrstrassen.sr2")):
             with self.subTest(name=name):
                 request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + name.ljust(8, b"\0")
-                with open(os.path.join(CONFIG_DIR, filename), "rb") as fp:
-                    expected = model_config_stream(fp.read(), 0x00401234)
-                self.gw.udp_send(request)
-                self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
-                self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
-                self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+                if filename.endswith(".sr2"):
+                    content = request_udp_config_content(self, self.gw, name.decode())
+                    section = {
+                        b"lokstat": b"[lokstatus]\n",
+                        b"magstat": b"[magnetartikel]\n",
+                        b"gbsstat": b"[gleisbild]\n",
+                        b"fsstat": b"[fahrstrassen]\n",
+                    }[name]
+                    self.assertTrue(content.startswith(section), content[:80])
+                else:
+                    with open(os.path.join(CONFIG_DIR, filename), "rb") as fp:
+                        expected = model_config_stream(fp.read(), 0x00401234)
+                    self.gw.udp_send(request)
+                    self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+                    self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+                    self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertIsNone(self.gw.bus_recv(0.2))
         self.assertIsNone(self.gw.udp_recv(0.2))
         client.settimeout(0.2)

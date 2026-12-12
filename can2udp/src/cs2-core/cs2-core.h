@@ -58,6 +58,8 @@ enum cs2_mfx_symbol_set {
 };
 
 struct cs2_core_loco;
+struct cs2_core_status_value;
+struct cs2_core_gbs_mapping;
 struct cs2_loknamen_request;
 struct cs2_config_stream;
 struct cs2_mfx_state;
@@ -69,6 +71,14 @@ struct cs2_core_t {
     char *config_dir;
     struct cs2_core_loco *locos;
     size_t loco_count;
+    struct cs2_core_status_value *magnet_status;
+    size_t magnet_status_count;
+    struct cs2_core_status_value *gbs_status;
+    size_t gbs_status_count;
+    struct cs2_core_status_value *fahrstrassen_status;
+    size_t fahrstrassen_status_count;
+    struct cs2_core_gbs_mapping *gbs_mappings;
+    size_t gbs_mapping_count;
     struct cs2_config_document *loco_document;
     struct cs2_config_document *magnet_document;
     struct cs2_loknamen_request *loknamen_requests;

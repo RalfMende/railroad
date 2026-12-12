@@ -8,6 +8,19 @@ struct cs2_core_loco {
     struct loco_data_t config;
     unsigned int velocity;
     unsigned int direction;
+    unsigned int function_count;
+    unsigned int function_value[MAX_LOCO_FUNCTIONS];
+};
+
+struct cs2_core_status_value {
+    uint32_t id;
+    uint32_t value;
+};
+
+struct cs2_core_gbs_mapping {
+    uint32_t element_id;
+    uint32_t source_id;
+    int is_contact;
 };
 
 struct cs2_config_document {

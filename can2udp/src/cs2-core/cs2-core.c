@@ -18,6 +18,9 @@
 #include "mfx.h"
 #include "ascii-frame.h"
 #include "read-cs2-config.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -164,6 +167,8 @@ int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
     if (!loco.config.sid && config->type && strncmp(config->type, "mfx", 3) == 0)
 	loco.config.sid = config->uid & 0x3FFF;
     loco.direction = 1;
+    loco.function_count = config->basic_function_count > MAX_LOCO_FUNCTIONS ?
+	MAX_LOCO_FUNCTIONS : config->basic_function_count;
     core->locos[core->loco_count++] = loco;
     return 0;
 }
@@ -275,13 +280,448 @@ static int cs2_core_load_locos(struct cs2_core_t *core, char *filename) {
     return 0;
 }
 
+static int cs2_core_status_path(char *path, size_t path_size,
+				const char *config_dir, const char *name) {
+    int length = snprintf(path, path_size, "%s%s", config_dir, name);
+
+    if (length < 0 || (size_t)length >= path_size) {
+	syslog(LOG_ERR, "%s: status file path is too long\n", __func__);
+	return -1;
+    }
+    return 0;
+}
+
+static struct cs2_config_document *cs2_core_load_status_document(const char *path,
+								 const char *entry) {
+    struct cs2_config_document *document;
+
+    if (access(path, F_OK) < 0) {
+	if (errno != ENOENT) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't access status file:", strerror(errno));
+	    return NULL;
+	}
+	syslog(LOG_NOTICE, "%s: status file %s is missing; starting with empty state\n",
+	       __func__, path);
+	{
+	    char *empty = strdup("");
+	    if (!empty) {
+		fprint_syslog_wc(stderr, LOG_ERR, "can't allocate empty status data:", strerror(errno));
+		return NULL;
+	    }
+	    document = cs2_config_document_create(empty, 0, entry);
+	}
+	if (!document)
+	    syslog(LOG_ERR, "%s: can't allocate empty status document\n", __func__);
+	return document;
+    }
+    return cs2_config_document_load(path, entry);
+}
+
+static int cs2_core_record_field(const struct cs2_config_document *document,
+				 const struct cs2_config_record *record,
+				 const char *field, char *value, size_t value_size) {
+    size_t position = record->start;
+    size_t field_length = strlen(field);
+
+    while (position < record->end) {
+	size_t start = position, end, value_start, value_length;
+	while (position < record->end && document->data[position] != '\n')
+	    position++;
+	end = position;
+	if (position < record->end)
+	    position++;
+	if (end > start && document->data[end - 1] == '\r')
+	    end--;
+	while (start < end && (document->data[start] == ' ' || document->data[start] == '\t'))
+	    start++;
+	if (end - start <= field_length ||
+	    memcmp(document->data + start, field, field_length) != 0 ||
+	    document->data[start + field_length] != '=')
+	    continue;
+	value_start = start + field_length + 1;
+	while (value_start < end &&
+	       (document->data[value_start] == ' ' || document->data[value_start] == '\t'))
+	    value_start++;
+	value_length = end - value_start;
+	while (value_length &&
+	       (document->data[value_start + value_length - 1] == ' ' ||
+		document->data[value_start + value_length - 1] == '\t'))
+	    value_length--;
+	if (value_length >= value_size)
+	    return -1;
+	memcpy(value, document->data + value_start, value_length);
+	value[value_length] = '\0';
+	return 1;
+    }
+    return 0;
+}
+
+static int cs2_core_parse_u32(const char *text, uint32_t *value) {
+    char *end;
+    unsigned long parsed;
+
+    if (!text[0] || text[0] == '-')
+	return -1;
+    errno = 0;
+    parsed = strtoul(text, &end, 0);
+    if (errno || end == text || *end || parsed > UINT32_MAX)
+	return -1;
+    *value = (uint32_t)parsed;
+    return 0;
+}
+
+static int cs2_core_record_u32(const struct cs2_config_document *document,
+			       const struct cs2_config_record *record,
+			       const char *field, uint32_t *value) {
+    char text[MAXLINE];
+    int found = cs2_core_record_field(document, record, field, text, sizeof(text));
+
+    if (found <= 0)
+	return found;
+    return cs2_core_parse_u32(text, value) < 0 ? -1 : 1;
+}
+
+static int cs2_core_set_status_value(struct cs2_core_status_value **values,
+				     size_t *count, uint32_t id, uint32_t value) {
+    struct cs2_core_status_value *resized;
+    size_t i;
+
+    for (i = 0; i < *count; i++) {
+	if ((*values)[i].id == id) {
+	    (*values)[i].value = value;
+	    return 0;
+	}
+    }
+    if (*count == SIZE_MAX / sizeof(**values)) {
+	syslog(LOG_ERR, "%s: too many status entries\n", __func__);
+	return -1;
+    }
+    resized = realloc(*values, (*count + 1) * sizeof(**values));
+    if (!resized) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate status entry:", strerror(errno));
+	return -1;
+    }
+    *values = resized;
+    (*values)[*count].id = id;
+    (*values)[*count].value = value;
+    (*count)++;
+    return 0;
+}
+
+static int cs2_core_load_status_values(const char *path, const char *entry,
+				       const char *id_field, const char *value_field,
+				       struct cs2_core_status_value **values,
+				       size_t *count) {
+    struct cs2_config_document *document;
+    size_t i;
+
+    document = cs2_core_load_status_document(path, entry);
+    if (!document)
+	return -1;
+    for (i = 0; i < document->count; i++) {
+	uint32_t id, value = 0;
+	int found = cs2_core_record_u32(document, &document->records[i], id_field, &id);
+	int value_found;
+	if (found != 1) {
+	    syslog(LOG_ERR, "%s: invalid or missing %s in %s\n", __func__, id_field, path);
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+	value_found = cs2_core_record_u32(document, &document->records[i], value_field, &value);
+	if (value_found < 0) {
+	    syslog(LOG_ERR, "%s: invalid %s in %s\n", __func__, value_field, path);
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+	if (cs2_core_set_status_value(values, count, id, value) < 0) {
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+    }
+    cs2_config_document_free(document);
+    return 0;
+}
+
+static struct cs2_core_loco *cs2_core_find_loco_by_name(struct cs2_core_t *core,
+							 const char *name) {
+    size_t i;
+
+    for (i = 0; i < core->loco_count; i++)
+	if (strcmp(core->locos[i].config.name, name) == 0)
+	    return &core->locos[i];
+    return NULL;
+}
+
+static int cs2_core_load_loco_status(struct cs2_core_t *core, const char *path) {
+    struct cs2_config_document *document;
+    size_t i;
+
+    document = cs2_core_load_status_document(path, "lokomotive");
+    if (!document)
+	return -1;
+    for (i = 0; i < document->count; i++) {
+	const struct cs2_config_record *record = &document->records[i];
+	struct cs2_core_loco *loco;
+	char name[MAXLINE];
+	uint32_t value;
+	int found = cs2_core_record_field(document, record, ".name", name, sizeof(name));
+	size_t position = record->start;
+	unsigned int function = UINT_MAX;
+	int in_functions = 0;
+
+	if (found != 1) {
+	    syslog(LOG_ERR, "%s: missing locomotive name in %s\n", __func__, path);
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+	loco = cs2_core_find_loco_by_name(core, name);
+	if (!loco)
+	    continue;
+	found = cs2_core_record_u32(document, record, ".velocity", &value);
+	if (found < 0 || (found == 1 && value > 1023)) {
+	    syslog(LOG_ERR, "%s: invalid locomotive velocity in %s\n", __func__, path);
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+	if (found == 1)
+	    loco->velocity = value;
+	found = cs2_core_record_u32(document, record, ".richtung", &value);
+	if (found < 0 || (found == 1 && value > 3)) {
+	    syslog(LOG_ERR, "%s: invalid locomotive direction in %s\n", __func__, path);
+	    cs2_config_document_free(document);
+	    return -1;
+	}
+	if (found == 1)
+	    loco->direction = value;
+	while (position < record->end) {
+	    size_t start = position, end;
+	    while (position < record->end && document->data[position] != '\n')
+		position++;
+	    end = position;
+	    if (position < record->end)
+		position++;
+	    while (start < end && isspace((unsigned char)document->data[start]))
+		start++;
+	    if (end > start && document->data[end - 1] == '\r')
+		end--;
+	    while (end > start && isspace((unsigned char)document->data[end - 1]))
+		end--;
+	    if ((end - start == 10 && memcmp(document->data + start, "funktionen", 10) == 0) ||
+		(end - start == 11 && memcmp(document->data + start, ".funktionen", 11) == 0)) {
+		in_functions = 1;
+		function = UINT_MAX;
+		continue;
+	    }
+	    if (start < end && document->data[start] == '.' &&
+		(start + 1 >= end || document->data[start + 1] != '.'))
+		in_functions = 0;
+	    if (!in_functions || end - start < 5)
+		continue;
+	    if (end - start >= 5 && memcmp(document->data + start, "..nr=", 5) == 0) {
+		char text[MAXLINE];
+		size_t length = end - start - 5;
+		if (length >= sizeof(text)) {
+		    cs2_config_document_free(document);
+		    return -1;
+		}
+		memcpy(text, document->data + start + 5, length);
+		text[length] = '\0';
+		if (cs2_core_parse_u32(text, &value) < 0 || value >= MAX_LOCO_FUNCTIONS) {
+		    syslog(LOG_ERR, "%s: invalid locomotive function number in %s\n", __func__, path);
+		    cs2_config_document_free(document);
+		    return -1;
+		}
+		function = value;
+		continue;
+	    }
+	    if (function != UINT_MAX && end - start >= 7 &&
+		memcmp(document->data + start, "..wert=", 7) == 0) {
+		char text[MAXLINE];
+		size_t length = end - start - 7;
+		if (length >= sizeof(text)) {
+		    cs2_config_document_free(document);
+		    return -1;
+		}
+		memcpy(text, document->data + start + 7, length);
+		text[length] = '\0';
+		if (cs2_core_parse_u32(text, &value) < 0 || value > 31) {
+		    syslog(LOG_ERR, "%s: invalid locomotive function value in %s\n", __func__, path);
+		    cs2_config_document_free(document);
+		    return -1;
+		}
+		loco->function_value[function] = value;
+		if (loco->function_count <= function)
+		    loco->function_count = function + 1;
+	    }
+	}
+    }
+    cs2_config_document_free(document);
+    return 0;
+}
+
+static int cs2_core_add_gbs_mapping(struct cs2_core_t *core, uint32_t element_id,
+				    uint32_t source_id, int is_contact) {
+    struct cs2_core_gbs_mapping *resized;
+    size_t i;
+
+    for (i = 0; i < core->gbs_mapping_count; i++)
+	if (core->gbs_mappings[i].element_id == element_id &&
+	    core->gbs_mappings[i].is_contact == is_contact) {
+	    core->gbs_mappings[i].source_id = source_id;
+	    return 0;
+	}
+    if (core->gbs_mapping_count == SIZE_MAX / sizeof(*core->gbs_mappings))
+	return -1;
+    resized = realloc(core->gbs_mappings,
+		      (core->gbs_mapping_count + 1) * sizeof(*core->gbs_mappings));
+    if (!resized) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate track status mapping:", strerror(errno));
+	return -1;
+    }
+    core->gbs_mappings = resized;
+    core->gbs_mappings[core->gbs_mapping_count].element_id = element_id;
+    core->gbs_mappings[core->gbs_mapping_count].source_id = source_id;
+    core->gbs_mappings[core->gbs_mapping_count].is_contact = is_contact;
+    core->gbs_mapping_count++;
+    return 0;
+}
+
+static int cs2_core_load_gbs_mappings(struct cs2_core_t *core) {
+    size_t page;
+
+    if (!page_name)
+	return 0;
+    for (page = 0; page < MAX_TRACK_PAGE; page++) {
+	char path[MAXLINE];
+	struct cs2_config_document *document;
+	size_t i;
+	int length;
+
+	if (!page_name[page])
+	    continue;
+	length = snprintf(path, sizeof(path), "%sgleisbilder/%s",
+			  core->config_dir, page_name[page]);
+	if (length < 0 || (size_t)length >= sizeof(path)) {
+	    syslog(LOG_ERR, "%s: track page path is too long\n", __func__);
+	    return -1;
+	}
+	if (access(path, F_OK) < 0) {
+	    if (errno == ENOENT)
+		continue;
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't access track page:", strerror(errno));
+	    return -1;
+	}
+	document = cs2_config_document_load(path, "element");
+	if (!document)
+	    return -1;
+	for (i = 0; i < document->count; i++) {
+	    char type[MAXLINE];
+	    uint32_t element_id, article, device_id, source_id;
+	    int type_found = cs2_core_record_field(document, &document->records[i],
+						   ".typ", type, sizeof(type));
+	    int id_found, article_found, device_found;
+
+	    if (type_found < 0) {
+		cs2_config_document_free(document);
+		return -1;
+	    }
+	    if (type_found != 1)
+		continue;
+	    id_found = cs2_core_record_u32(document, &document->records[i], ".id", &element_id);
+	    article_found = cs2_core_record_u32(document, &document->records[i], ".artikel", &article);
+	    if (id_found != 1 || article_found != 1)
+		continue;
+	    if (strcmp(type, "s88kontakt") == 0) {
+		device_found = cs2_core_record_u32(document, &document->records[i],
+						   ".deviceId", &device_id);
+		if (device_found != 1 || article > UINT16_MAX || device_id > UINT16_MAX)
+		    continue;
+		source_id = (device_id << 16) | article;
+	    } else {
+		source_id = article;
+	    }
+	    if (cs2_core_add_gbs_mapping(core, element_id, source_id,
+					 strcmp(type, "s88kontakt") == 0) < 0) {
+		cs2_config_document_free(document);
+		return -1;
+	    }
+	}
+	cs2_config_document_free(document);
+    }
+    return 0;
+}
+
+static int cs2_core_load_status(struct cs2_core_t *core) {
+    char path[MAXLINE];
+
+    if (cs2_core_status_path(path, sizeof(path), core->config_dir, "lokomotive.sr2") < 0 ||
+	cs2_core_load_loco_status(core, path) < 0)
+	return -1;
+    if (cs2_core_status_path(path, sizeof(path), core->config_dir, "magnetartikel.sr2") < 0 ||
+	cs2_core_load_status_values(path, "artikel", ".id", ".stellung",
+				    &core->magnet_status, &core->magnet_status_count) < 0)
+	return -1;
+    if (cs2_core_status_path(path, sizeof(path), core->config_dir, "gleisbild.sr2") < 0 ||
+	cs2_core_load_status_values(path, "element", ".id", ".zustand",
+				    &core->gbs_status, &core->gbs_status_count) < 0)
+	return -1;
+    if (cs2_core_status_path(path, sizeof(path), core->config_dir, "fahrstrassen.sr2") < 0 ||
+	cs2_core_load_status_values(path, "fahrstrasse", ".id", ".on",
+				    &core->fahrstrassen_status,
+				    &core->fahrstrassen_status_count) < 0)
+	return -1;
+    return cs2_core_load_gbs_mappings(core);
+}
+
+static void cs2_core_update_status(struct cs2_core_t *core, uint32_t canid,
+				  const unsigned char *frame) {
+    unsigned int command = (canid >> 17) & 0xFF;
+
+    if (!(canid & 0x10000))
+	return;
+    if (command == 0x0B && (frame[4] == 6 || frame[4] == 8)) {
+	uint32_t id;
+	size_t i;
+	memcpy(&id, &frame[5], sizeof(id));
+	id = ntohl(id);
+	if (cs2_core_set_status_value(&core->magnet_status,
+				      &core->magnet_status_count, id, frame[9]) < 0)
+	    syslog(LOG_ERR, "%s: can't update magnet status\n", __func__);
+	for (i = 0; i < core->gbs_mapping_count; i++)
+	    if (!core->gbs_mappings[i].is_contact &&
+		core->gbs_mappings[i].source_id == id) {
+		if (cs2_core_set_status_value(&core->gbs_status,
+					      &core->gbs_status_count,
+					      core->gbs_mappings[i].element_id,
+					      frame[9]) < 0)
+		    syslog(LOG_ERR, "%s: can't update track status\n", __func__);
+	    }
+    } else if (command == 0x1D && frame[4] == 8) {
+	uint32_t contact_uid;
+	size_t i;
+	memcpy(&contact_uid, &frame[5], sizeof(contact_uid));
+	contact_uid = ntohl(contact_uid);
+	for (i = 0; i < core->gbs_mapping_count; i++)
+	    if (core->gbs_mappings[i].is_contact &&
+		core->gbs_mappings[i].source_id == contact_uid) {
+		if (cs2_core_set_status_value(&core->gbs_status,
+					      &core->gbs_status_count,
+					      core->gbs_mappings[i].element_id,
+					      frame[10]) < 0)
+		    syslog(LOG_ERR, "%s: can't update track status\n", __func__);
+	    }
+    }
+}
+
 static void cs2_core_update_loco(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
     uint32_t uid;
     unsigned int command = (canid >> 17) & 0xFF;
     size_t i;
 
-    if (!(canid & 0x10000) || !((command == 0x04 && frame[4] == 6) ||
-				 (command == 0x05 && frame[4] == 5)))
+    if (!(canid & 0x10000) ||
+	!((command == 0x04 && frame[4] == 6) ||
+	  (command == 0x05 && frame[4] == 5) ||
+	  (command == 0x06 && (frame[4] == 6 || frame[4] == 8))))
 	return;
     memcpy(&uid, &frame[5], sizeof(uid));
     uid = ntohl(uid);
@@ -293,18 +733,21 @@ static void cs2_core_update_loco(struct cs2_core_t *core, uint32_t canid, unsign
 	    unsigned int velocity = ((unsigned int)frame[9] << 8) | frame[10];
 	    if (velocity <= 1023)
 		loco->velocity = velocity;
-	} else if (frame[9] >= 1 && frame[9] <= 3) {
+	} else if (command == 0x05 && frame[9] >= 1 && frame[9] <= 3) {
 	    unsigned int direction = frame[9] == 3 ? 3 - loco->direction : frame[9];
 	    if (loco->direction != direction)
 		loco->velocity = 0;
 	    loco->direction = direction;
+	} else if (command == 0x06 && frame[9] < MAX_LOCO_FUNCTIONS) {
+	    loco->function_value[frame[9]] = frame[10] ? 1 : 0;
+	    if (loco->function_count <= frame[9])
+		loco->function_count = frame[9] + 1;
 	}
     }
 }
 
 typedef int (*cs2_config_send_fn)(void *arg, int destination, unsigned char *data, int length);
 
-#define CHUNK 0x8000
 #define windowBits 15
 #define MAX_CONFIG_STREAM_SIZE (4 * 1024 * 1024)
 
@@ -760,13 +1203,15 @@ static int cs2_config_send_stream_data(char *filename, char *config_dir, uint32_
     uint8_t *config;
     uint8_t *out;
     z_stream strm;
+    uLong deflate_capacity;
     int inflated_size, deflated_size, padded_nbytes, i, src_i, n_packets;
     uint16_t crc, temp16;
     uint8_t netframe[MAXMTU];
     int rc = 0;
 
     if (document) {
-	if (document->length > UINT32_MAX) {
+	if (document->length > MAX_CONFIG_STREAM_SIZE ||
+	    document->length > UINT32_MAX) {
 	    syslog(LOG_ERR, "%s: configuration is too large\n", __func__);
 	    return -1;
 	}
@@ -784,23 +1229,30 @@ static int cs2_config_send_stream_data(char *filename, char *config_dir, uint32_
     }
 
     if (flags & COMPRESSED) {
-	/* we need some more bytes to prepare send data (includes inflated file size and padding)    */
-	/* assuming that out[CHUNK] is large enough to compress the whole file, otherwise don't send */
-	out = (uint8_t *) calloc(CHUNK + 12, 1);
-	if (out == NULL) {
-	    fprintf(stderr, "%s: error calloc failed creating deflation buffer\n", __func__);
-	    syslog(LOG_ERR, "%s: error calloc failed creating deflation buffer\n", __func__);
+	strm_init(&strm);
+	deflate_capacity = deflateBound(&strm, nbytes);
+	if (deflate_capacity > INT_MAX - 12 ||
+	    deflate_capacity > SIZE_MAX - 11) {
+	    deflateEnd(&strm);
+	    syslog(LOG_ERR, "%s: compressed configuration is too large\n", __func__);
 	    free(config);
 	    return -1;
 	}
-	strm_init(&strm);
+	out = (uint8_t *)calloc((size_t)deflate_capacity + 11, 1);
+	if (out == NULL) {
+	    fprintf(stderr, "%s: error calloc failed creating deflation buffer\n", __func__);
+	    syslog(LOG_ERR, "%s: error calloc failed creating deflation buffer\n", __func__);
+	    deflateEnd(&strm);
+	    free(config);
+	    return -1;
+	}
 	strm.next_in = config;
 	strm.avail_in = nbytes;
-	strm.avail_out = CHUNK;
+	strm.avail_out = (uInt)deflate_capacity;
 	/* store deflated file beginning at byte 5 */
 	strm.next_out = &out[4];
 	i = deflate(&strm, Z_FINISH);
-	deflated_size = CHUNK - strm.avail_out;
+	deflated_size = (int)(deflate_capacity - strm.avail_out);
 	deflateEnd(&strm);
 	free(config);
 	if (i != Z_STREAM_END) {
@@ -991,6 +1443,10 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     }
     core->cfg.dir = config_dir;
     page_name = cs2_config_read_track_file(track_file, page_name);
+    if (cs2_core_load_status(core) < 0) {
+	cs2_core_close(core);
+	return -1;
+    }
     if (cs2_core_send_start_frames(core) < 0) {
 	cs2_core_close(core);
 	return -1;
@@ -1053,6 +1509,18 @@ void cs2_core_close(struct cs2_core_t *core) {
     free(core->locos);
     core->locos = NULL;
     core->loco_count = 0;
+    free(core->magnet_status);
+    core->magnet_status = NULL;
+    core->magnet_status_count = 0;
+    free(core->gbs_status);
+    core->gbs_status = NULL;
+    core->gbs_status_count = 0;
+    free(core->fahrstrassen_status);
+    core->fahrstrassen_status = NULL;
+    core->fahrstrassen_status_count = 0;
+    free(core->gbs_mappings);
+    core->gbs_mappings = NULL;
+    core->gbs_mapping_count = 0;
     cs2_config_document_free(core->loco_document);
     cs2_config_document_free(core->magnet_document);
     core->loco_document = NULL;
@@ -1253,20 +1721,113 @@ static int cs2_core_udp_config_frame(void *arg, int socket, unsigned char *data,
     return core->io.udp_send(core->io.arg, data, length);
 }
 
+static int cs2_core_write_status_header(FILE *output, const char *section) {
+    return fprintf(output, "[%s]\nversion\n .major=0\n .minor=1\n", section) < 0 ? -1 : 0;
+}
+
+static int cs2_core_serialize_status(struct cs2_core_t *core, const char *name,
+				     struct cs2_config_document *document) {
+    FILE *output = open_memstream(&document->data, &document->length);
+    size_t i;
+    int failed = 0;
+
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate status stream:", strerror(errno));
+	return -1;
+    }
+    if (strcmp(name, "lokomotive.sr2") == 0) {
+	if (cs2_core_write_status_header(output, "lokstatus") < 0)
+	    failed = 1;
+	for (i = 0; !failed && i < core->loco_count; i++) {
+	    const struct cs2_core_loco *loco = &core->locos[i];
+	    unsigned int function;
+	    if (strchr(loco->config.name, '\n') || strchr(loco->config.name, '\r') ||
+		fprintf(output, "lokomotive\n .name=%s\n", loco->config.name) < 0) {
+		failed = 1;
+		break;
+	    }
+	    if ((loco->velocity && fprintf(output, " .velocity=%u\n", loco->velocity) < 0) ||
+		(loco->direction && fprintf(output, " .richtung=%u\n", loco->direction) < 0)) {
+		failed = 1;
+		break;
+	    }
+	    for (function = 0; function < loco->function_count; function++) {
+		if (fprintf(output, "funktionen\n ..nr=%u\n", function) < 0 ||
+		    (loco->function_value[function] &&
+		     fprintf(output, " ..wert=%u\n", loco->function_value[function]) < 0)) {
+		    failed = 1;
+		    break;
+		}
+	    }
+	}
+    } else if (strcmp(name, "magnetartikel.sr2") == 0) {
+	if (cs2_core_write_status_header(output, "magnetartikel") < 0)
+	    failed = 1;
+	for (i = 0; !failed && i < core->magnet_status_count; i++) {
+	    const struct cs2_core_status_value *status = &core->magnet_status[i];
+	    if (fprintf(output, "artikel\n .id=%u\n", status->id) < 0 ||
+		(status->value && fprintf(output, " .stellung=%u\n", status->value) < 0))
+		failed = 1;
+	}
+    } else if (strcmp(name, "gleisbild.sr2") == 0) {
+	if (cs2_core_write_status_header(output, "gleisbild") < 0)
+	    failed = 1;
+	for (i = 0; !failed && i < core->gbs_status_count; i++) {
+	    const struct cs2_core_status_value *status = &core->gbs_status[i];
+	    if (fprintf(output, "element\n .id=%u\n", status->id) < 0 ||
+		(status->value && fprintf(output, " .zustand=%u\n", status->value) < 0))
+		failed = 1;
+	}
+    } else if (strcmp(name, "fahrstrassen.sr2") == 0) {
+	if (cs2_core_write_status_header(output, "fahrstrassen") < 0)
+	    failed = 1;
+	for (i = 0; !failed && i < core->fahrstrassen_status_count; i++) {
+	    const struct cs2_core_status_value *status = &core->fahrstrassen_status[i];
+	    if (fprintf(output, "fahrstrasse\n .id=%u\n", status->id) < 0 ||
+		(status->value && fprintf(output, " .on=%u\n", status->value) < 0))
+		failed = 1;
+	}
+    } else {
+	failed = 1;
+    }
+    if (fclose(output) < 0)
+	failed = 1;
+    if (failed) {
+	free(document->data);
+	document->data = NULL;
+	document->length = 0;
+	fprint_syslog_wc(stderr, LOG_ERR, "can't serialize status stream:", strerror(errno));
+	return -1;
+    }
+    return 0;
+}
+
 static void cs2_core_send_config(struct cs2_core_t *core, int tcp_socket,
 				 char *name, uint32_t canid, int udp_ready, int tcp_ready) {
     int udp_destination = 0;
     const struct cs2_config_document *document = NULL;
+    struct cs2_config_document status_document = { 0 };
+    int is_status = strcmp(name, "lokomotive.sr2") == 0 ||
+	strcmp(name, "magnetartikel.sr2") == 0 ||
+	strcmp(name, "gleisbild.sr2") == 0 ||
+	strcmp(name, "fahrstrassen.sr2") == 0;
+
     if (!core->slave && strcmp(name, "lokomotive.cs2") == 0)
 	document = core->loco_document;
     else if (!core->slave && strcmp(name, "magnetartikel.cs2") == 0)
 	document = core->magnet_document;
+    else if (is_status && (udp_ready || tcp_ready)) {
+	if (cs2_core_serialize_status(core, name, &status_document) < 0)
+	    return;
+	document = &status_document;
+    }
     if (udp_ready && cs2_config_send_stream_data(name, core->config_dir, canid, &udp_destination, 1,
 					    CRC | COMPRESSED, 0, 1, cs2_core_udp_config_frame, core, document) < 0)
 	syslog(LOG_ERR, "%s: failed to send UDP config stream for %s\n", __func__, name);
     if (tcp_ready && cs2_config_send_stream_data(name, core->config_dir, canid, &tcp_socket, 1,
 					    CRC | COMPRESSED, 0, MAX_PACKETS, cs2_core_tcp_config_frame, core, document) < 0)
 	syslog(LOG_ERR, "%s: failed to send TCP config stream for %s\n", __func__, name);
+    free(status_document.data);
 }
 
 static int cs2_core_send_can_response(struct cs2_core_t *core, unsigned char *frame) {
@@ -1361,6 +1922,54 @@ static struct cs2_config_stream *cs2_core_make_config_stream(
     stream->crc = CRCCCITT(padded, padded_length, 0xFFFF);
     stream->header_dlc = header_dlc;
     return stream;
+}
+
+static struct cs2_config_stream *cs2_core_make_compressed_config_stream(
+	uint32_t canid, const char *data, size_t length) {
+    z_stream strm = { 0 };
+    unsigned char *compressed;
+    uLong capacity;
+    size_t compressed_length;
+    uint32_t inflated_length;
+    int result;
+
+    if (length > MAX_CONFIG_STREAM_SIZE || length > UINT_MAX) {
+	syslog(LOG_ERR, "%s: status stream is too large\n", __func__);
+	return NULL;
+    }
+    result = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+			  windowBits, 8, Z_DEFAULT_STRATEGY);
+    if (result != Z_OK) {
+	syslog(LOG_ERR, "%s: can't initialize status compression: %d\n", __func__, result);
+	return NULL;
+    }
+    capacity = deflateBound(&strm, (uLong)length);
+    if (capacity > UINT_MAX - 4 || capacity > SIZE_MAX - 4) {
+	deflateEnd(&strm);
+	syslog(LOG_ERR, "%s: compressed status stream is too large\n", __func__);
+	return NULL;
+    }
+    compressed = malloc((size_t)capacity + 4);
+    if (!compressed) {
+	deflateEnd(&strm);
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate compressed status stream:", strerror(errno));
+	return NULL;
+    }
+    inflated_length = htonl((uint32_t)length);
+    memcpy(compressed, &inflated_length, sizeof(inflated_length));
+    strm.next_in = (Bytef *)data;
+    strm.avail_in = (uInt)length;
+    strm.next_out = compressed + 4;
+    strm.avail_out = (uInt)capacity;
+    result = deflate(&strm, Z_FINISH);
+    compressed_length = (size_t)capacity - strm.avail_out;
+    if (deflateEnd(&strm) != Z_OK || result != Z_STREAM_END) {
+	syslog(LOG_ERR, "%s: can't compress status stream: %d\n", __func__, result);
+	free(compressed);
+	return NULL;
+    }
+    return cs2_core_make_config_stream(canid, (char *)compressed,
+				       compressed_length + 4, 6);
 }
 
 static struct cs2_config_stream *cs2_core_make_loknamen_stream(
@@ -1856,12 +2465,52 @@ void cs2_core_service(struct cs2_core_t *core) {
     }
 }
 
+static char *cs2_core_status_filename(const char *name) {
+    if (strcmp(name, "lokstat") == 0)
+	return "lokomotive.sr2";
+    if (strcmp(name, "magstat") == 0)
+	return "magnetartikel.sr2";
+    if (strcmp(name, "gbsstat") == 0)
+	return "gleisbild.sr2";
+    if (strcmp(name, "fsstat") == 0)
+	return "fahrstrassen.sr2";
+    return NULL;
+}
+
+static void cs2_core_handle_can_status_request(struct cs2_core_t *core,
+						uint32_t canid,
+						unsigned char *frame) {
+    char name[9];
+    char *filename;
+    struct cs2_config_document document = { 0 };
+    struct cs2_config_stream *stream;
+    unsigned char reply[CAN_ENCAP_SIZE];
+
+    memcpy(name, &frame[5], 8);
+    name[8] = '\0';
+    filename = cs2_core_status_filename(name);
+    if (!filename)
+	return;
+    if (cs2_core_serialize_status(core, filename, &document) < 0)
+	return;
+    stream = cs2_core_make_compressed_config_stream(canid, document.data,
+						    document.length);
+    free(document.data);
+    if (!stream) {
+	syslog(LOG_ERR, "%s: can't create CAN status stream for %s\n", __func__, name);
+	return;
+    }
+    memcpy(reply, frame, CAN_ENCAP_SIZE);
+    if (cs2_core_queue_config_stream(core, stream, CS2_SRC_CAN, -1, reply) < 0)
+	return;
+}
+
 /*
  * Logical processing of a received 13-byte frame, regardless of whether it
  * arrived via UDP, TCP or the CAN bus: answer CAN member pings, handle
- * master-mode MFX/MS2 requests, serve config file
- * requests (loks/mags/gbs/fs and the *stat files) from the local config
- * directory, feed config data streams to the core's stream receiver,
+ * master-mode MFX/MS2 requests, serve config file requests from local config
+ * files and status requests from current runtime state, feed config data
+ * streams to the core's stream receiver,
  * distribute config change broadcasts and apply the MS1 workaround. Config
  * answers go to UDP and, for TCP requests, also to the sending TCP client.
  * The frame may be modified in place (e.g. MS1 workaround).
@@ -1899,7 +2548,18 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
        triggers a config data stream to all TCP clients */
     if (src == CS2_SRC_CAN) {
 	cs2_core_update_loco(core, canid, netframe);
+	cs2_core_update_status(core, canid, netframe);
 	cs2_core_handle_mfx_frame(core, canid, netframe);
+	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL &&
+	    netframe[4] == 8) {
+	    char name[9];
+	    memcpy(name, &netframe[5], 8);
+	    name[8] = '\0';
+	    if (cs2_core_status_filename(name)) {
+		cs2_core_handle_can_status_request(core, canid, netframe);
+		return;
+	    }
+	}
 	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
 	    if ((!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
 		memcmp(&netframe[5], "lokliste", 8) == 0)
