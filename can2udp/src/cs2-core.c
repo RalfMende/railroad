@@ -140,6 +140,10 @@ struct cs2_mfx_state {
     uint8_t blocks[63];
     size_t block_count;
     size_t next_block;
+    unsigned int block_starts[MAX_MFX_BLOCKS];
+    uint8_t block_seen[MAX_MFX_BLOCKS];
+    unsigned int block_map_count;
+    int block_map_valid;
     char name[17];
     size_t name_length;
     size_t function_count;
@@ -1652,6 +1656,13 @@ static int cs2_core_mfx_save_loco(struct cs2_core_t *core) {
     loco.address = core->mfx->active->sid;
     loco.sid = core->mfx->active->sid;
     loco.mfxuid = core->mfx->active->uid;
+    syslog(LOG_WARNING, "%s: MFX decoder type is unknown for UID 0x%08x; .mfxtyp omitted\n",
+	   __func__, loco.mfxuid);
+    if (core->mfx->block_map_valid) {
+	memcpy(loco.mfx_blocks, core->mfx->block_starts, sizeof(loco.mfx_blocks));
+	loco.mfx_block_count = core->mfx->block_map_count;
+    }
+    loco.basic_function_count = 16;
     for (i = 0; i < core->mfx->function_count && i < MAX_LOCO_FUNCTIONS; i++) {
 	loco.function[i].number = (uint8_t)i;
 	/* The core has no MFX-symbol-to-CS2-icon table; use the generic icon. */
@@ -1839,6 +1850,16 @@ static int cs2_core_mfx_parse_byte(struct cs2_core_t *core, uint8_t value) {
 	    return cs2_core_mfx_next_index(core);
 	case 1:
 	    mfx->block_type = value;
+	    if (!value || value >= MAX_MFX_BLOCKS || mfx->block_seen[value]) {
+		syslog(LOG_WARNING, "%s: unsupported or duplicate MFX block type %u at CV %u\n",
+		       __func__, value, mfx->block_start);
+		mfx->block_map_valid = 0;
+	    } else {
+		mfx->block_seen[value] = 1;
+		mfx->block_starts[value] = mfx->block_start;
+		if (mfx->block_map_count <= value)
+		    mfx->block_map_count = value + 1U;
+	    }
 	    return cs2_core_mfx_next_index(core);
 	case 2:
 	case 3:
@@ -2058,6 +2079,10 @@ static void cs2_core_mfx_service(struct cs2_core_t *core) {
     core->mfx->ca_count = 0;
     core->mfx->block_count = 0;
     core->mfx->next_block = 0;
+    memset(core->mfx->block_starts, 0, sizeof(core->mfx->block_starts));
+    memset(core->mfx->block_seen, 0, sizeof(core->mfx->block_seen));
+    core->mfx->block_map_count = 16;
+    core->mfx->block_map_valid = 1;
     core->mfx->name[0] = '\0';
     core->mfx->name_length = 0;
     core->mfx->function_count = 0;
@@ -2278,6 +2303,29 @@ static int cs2_core_finish_info_function(FILE *output, int extended, int has_num
     return 0;
 }
 
+static int cs2_core_write_mfx_addresses(FILE *output, const struct loco_data_t *loco) {
+    const unsigned int *blocks = loco->mfx_blocks;
+    static const unsigned int required[] = { 4, 5, 7, 8 };
+    size_t i;
+
+    if (loco->mfx_block_count <= 8)
+	return -1;
+    for (i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+	unsigned int block = blocks[required[i]];
+	if (!block || block % 4 != 0)
+	    return -1;
+    }
+    if (blocks[4] > 1022 || blocks[5] > 1020 ||
+	blocks[7] > 1011 || blocks[8] > 1022)
+	return -1;
+    return fprintf(output,
+		   " .mfxAdr\n ..target=2\n ..name=3\n ..addr=%u\n"
+		   " ..xcel=%u\n ..speedtable=%u\n ..volume=%u\n"
+		   " ..numfunc=%u\n ..func=%u\n",
+		   blocks[7] + 12, blocks[5] + 2, blocks[5] + 3,
+		   blocks[8] + 1, loco->basic_function_count, blocks[4] + 1) < 0 ? -1 : 0;
+}
+
 static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 	struct cs2_core_t *core, uint32_t canid, const char *name) {
     static const char *fields[] = {
@@ -2292,7 +2340,7 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
     struct cs2_core_loco *loco = NULL;
     size_t i, index = 0, pos, end, length = 0;
     unsigned int mfx_found = 0, fields_found = 0;
-    int in_function = 0, extended = 0, in_mfx = 0, failed = 0;
+    int in_function = 0, extended = 0, in_mfx = 0, saw_mfx = 0, failed = 0;
     int function_number = 0, function_type = 0;
     char *data = NULL;
     FILE *output;
@@ -2352,6 +2400,7 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 	if (cs2_record_line(line, len, " .mfxAdr") && len == strlen(" .mfxAdr")) {
 	    in_function = 0;
 	    in_mfx = 1;
+	    saw_mfx = 1;
 	    if (fprintf(output, " .mfxAdr\n") < 0)
 		failed = 1;
 	    continue;
@@ -2404,6 +2453,9 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
     }
     if (in_function && cs2_core_finish_info_function(output, extended, function_number, function_type) < 0)
 	failed = 1;
+    if (loco->config.type && strncmp(loco->config.type, "mfx", 3) == 0 &&
+	!saw_mfx && cs2_core_write_mfx_addresses(output, &loco->config) == 0)
+	mfx_found = 0xff;
     if (fclose(output) != 0)
 	failed = 1;
     if ((fields_found & 0x1e) != 0x1e) {

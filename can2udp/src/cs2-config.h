@@ -14,6 +14,7 @@
 
 /* must be power of 2 */
 #define MAX_LOCO_FUNCTIONS	32
+#define MAX_MFX_BLOCKS		64
 
 extern char *track_dir;
 extern char *track_name;
@@ -126,6 +127,9 @@ struct loco_data_t {
     unsigned int ft;
     unsigned int mfxtype;
     unsigned int intraction;
+    unsigned int mfx_blocks[MAX_MFX_BLOCKS];
+    unsigned int mfx_block_count;
+    unsigned int basic_function_count;
     struct loco_func function[MAX_LOCO_FUNCTIONS];
     unsigned int loco_func_summary;
     struct mfxAdr_t *mfxAdr;

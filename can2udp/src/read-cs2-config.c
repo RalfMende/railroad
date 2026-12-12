@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
+#include <ctype.h>
 #include <unistd.h>
 
 #include <sys/types.h>
@@ -121,6 +122,31 @@ int get_char_index(const char **list, char *str) {
 	index++;
     }
     return -1;
+}
+
+static int read_mfx_blocks(struct loco_data_t *loco, const char *text) {
+    char *end;
+    unsigned long value;
+    unsigned int count = 0;
+
+    while (*text) {
+	while (*text && isspace((unsigned char)*text))
+	    text++;
+	if (!*text)
+	    break;
+	if (count == MAX_MFX_BLOCKS || !isdigit((unsigned char)*text))
+	    return -1;
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (errno || value > 1023 || (*end && !isspace((unsigned char)*end)))
+	    return -1;
+	loco->mfx_blocks[count++] = (unsigned int)value;
+	text = end;
+    }
+    if (!count)
+	return -1;
+    loco->mfx_block_count = count;
+    return 0;
 }
 
 void delete_all_track_pages(void) {
@@ -390,6 +416,9 @@ int add_loco(struct loco_data_t *loco) {
 	check_modify(loco->intraction, l->intraction);
     }
     memcpy(l->function, loco->function, sizeof(l->function));
+    memcpy(l->mfx_blocks, loco->mfx_blocks, sizeof(l->mfx_blocks));
+    l->mfx_block_count = loco->mfx_block_count;
+    l->basic_function_count = loco->basic_function_count;
 
     memcpy(l->mfxAdr, loco->mfxAdr, sizeof(struct mfxAdr_t));
 
@@ -586,6 +615,12 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
     if (l->spm) fprintf(file, " .spm=%u\n", l->spm);
     if (l->ft) fprintf(file, " .ft=0x%x\n", l->ft);
     if (l->mfxtype) fprintf(file, " .mfxtyp=%u\n", l->mfxtype);
+    if (!(mask & MS2FKT) && l->mfx_block_count) {
+	fprintf(file, " .blocks=");
+	for (i = 0; i < l->mfx_block_count && i < MAX_MFX_BLOCKS; i++)
+	    fprintf(file, "%s%u", i ? " " : "", l->mfx_blocks[i]);
+	fputc('\n', file);
+    }
 
     /* check for extended funktions */
     extended_present = 0;
@@ -879,7 +914,7 @@ void read_track_pages(char *dir) {
 static int read_loco_data_internal(char *config_file, int config_type, FILE *input,
 				   int (*callback)(const struct loco_data_t *, void *), void *arg) {
     int l0_token_n, l1_token_n, l2_token_n, loco_complete;
-    int result = EXIT_SUCCESS;
+    int result = EXIT_SUCCESS, blocks_seen = 0;
     FILE *fp = input;
     char line[MAXSIZE];
     char *name = NULL, *type = NULL, *icon = NULL, *sret = NULL;
@@ -965,6 +1000,7 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		} else {
 		    loco_complete = 1;
 		}
+		blocks_seen = 0;
 		break;
 	    default:
 		printf(">>%s\n", line);
@@ -982,6 +1018,18 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 	    case L1_FUNCTION:
 	    case L1_FUNCTION2:
 		mfx_data = -1;
+		if (strcmp(line, " .funktionen") == 0)
+		    loco->basic_function_count++;
+		break;
+	    case L1_BLOCKS:
+		mfx_data = -1;
+		if (blocks_seen ||
+		    read_mfx_blocks(loco, line + strlen(" .blocks=")) < 0) {
+		    fprintf(stderr, "%s: invalid .blocks for locomotive %s\n",
+			    __func__, loco->name ? loco->name : "(unnamed)");
+		    loco->mfx_block_count = 0;
+		}
+		blocks_seen = 1;
 		break;
 	    case L1_MFXADR:
 		mfx_data = 0;

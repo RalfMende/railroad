@@ -1868,11 +1868,20 @@ class TestNativeLocoNames(unittest.TestCase):
     def test_info_streams_use_startup_snapshot(self):
         loco = ("[lokomotive]\nlokomotive\n .name=lokliste Express\n .uid=0x4005\n"
                 " .adresse=0x5\n .typ=mfx\n .mfxuid=0x1234\n .av=25\n"
+                " .blocks=0 0 12 16 24 100 124 204 196\n"
                 " .funktionen\n ..nr=0\n ..typ=43\n"
                 " .funktionen\n ..nr=1\n"
                 " .funktionen_2\n ..nr=16\n ..typ=12\n .mfxAdr\n"
                 " ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
                 " ..speedtable=179\n ..volume=301\n ..numfunc=16\n ..func=65\n")
+        loco += ("lokomotive\n .name=260 417-1 DB\n .uid=0x4006\n .adresse=6\n .typ=mfx\n"
+                " .blocks=0 0 12 16 64 176 124 312 300 0 0 0 0 0 0 0\n")
+        loco += "".join(f" .funktionen\n ..nr={i}\n ..typ=1\n" for i in range(16))
+        loco += (" .funktionen_2\n ..nr=16\n ..typ=12\n"
+                "lokomotive\n .name=187 004-7\n .uid=0x4007\n .adresse=7\n .typ=mfx\n"
+                " .blocks=0 0 12 16 24 100 124 204 196 0 0 0 0 0 0 0\n"
+                " .funktionen\n ..nr=0\n ..typ=1\n"
+                " .funktionen_2\n ..nr=16\n ..typ=12\n")
         magnets = ("[magnetartikel]\nartikel\n .id=1\n .name=Weiche 1\n"
                    " .typ=rechtsweiche\n .stellung=0\n .schaltzeit=200\n .dectyp=mm2\n"
                    "artikel\n .id=3\n .name=Weiche 3\n .typ=linksweiche\n"
@@ -1923,7 +1932,25 @@ class TestNativeLocoNames(unittest.TestCase):
         self.assertIn(b" .fkt\n ..nr=0\n ..typ=43\n", info)
         self.assertIn(b" .fkt\n ..nr=1\n ..typ=0\n", info)
         self.assertIn(b" .fkt2\n ..nr2=16\n ..typ2=12\n", info)
-        self.assertIn(b" ..addr=324\n", info)
+        self.assertIn(
+            b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
+            b" ..speedtable=179\n ..volume=301\n ..numfunc=16\n ..func=65\n", info)
+
+        request(b"lokinfo\0")
+        request(b"260 417-")
+        request(b"1 DB\0\0\0\0", ack=True)
+        info = stream()
+        self.assertIn(
+            b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
+            b" ..speedtable=179\n ..volume=301\n ..numfunc=16\n ..func=65\n", info)
+
+        request(b"lokinfo\0")
+        request(b"187 004-")
+        request(b"7\0\0\0\0\0\0\0", ack=True)
+        info = stream()
+        self.assertIn(
+            b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=216\n ..xcel=102\n"
+            b" ..speedtable=103\n ..volume=197\n ..numfunc=1\n ..func=25\n", info)
 
         request(b"maginfo\0")
         request(b"1 2\0\0\0\0\0", ack=True)
@@ -1945,20 +1972,28 @@ class TestNativeLocoNames(unittest.TestCase):
     def test_mfx_info_without_address_data_is_not_sent(self):
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n .name=Testlok\n .uid=0x4001\n"
-                     " .adresse=1\n .typ=mfx\n")
+                     " .adresse=1\n .typ=mfx\n"
+                     "lokomotive\n .name=Kurz\n .uid=0x4002\n .adresse=2\n .typ=mfx\n"
+                     " .blocks=0 0 12 16 64\n"
+                     "lokomotive\n .name=Kaputt\n .uid=0x4003\n .adresse=3\n .typ=mfx\n"
+                     " .blocks=0 0 12 16 64 176 124 x 300\n"
+                     "lokomotive\n .name=Grenze\n .uid=0x4004\n .adresse=4\n .typ=mfx\n"
+                     " .blocks=0 0 12 16 64 176 124 1020 300\n")
         self.gw = Gateway(self, config_dir=self.dir)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
         client = self.gw.connect()
-        for data in (b"lokinfo\0", b"Testlok\0", bytes(8)):
-            self.gw.bus_send(0x0040bf0b, data)
-            wire = bytes.fromhex("0040bf0b08") + data
-            self.assertEqual(self.gw.udp_recv(), wire)
-            self.assertEqual(recv_exact(client, 13), wire)
-        self.assertIsNone(self.gw.bus_recv(0.2))
-        self.assertIsNone(self.gw.udp_recv(0.2))
-        client.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            client.recv(1)
+        for name in (b"Testlok", b"Kurz", b"Kaputt", b"Grenze"):
+            with self.subTest(name=name):
+                for data in (b"lokinfo\0", name.ljust(8, b"\0"), bytes(8)):
+                    self.gw.bus_send(0x0040bf0b, data)
+                    wire = bytes.fromhex("0040bf0b08") + data
+                    self.assertEqual(self.gw.udp_recv(), wire)
+                    self.assertEqual(recv_exact(client, 13), wire)
+                self.assertIsNone(self.gw.bus_recv(0.2))
+                self.assertIsNone(self.gw.udp_recv(0.2))
+                client.settimeout(0.2)
+                with self.assertRaises(socket.timeout):
+                    client.recv(1)
 
     def test_maginfo_network_routing_and_requester_isolation(self):
         self.start_gateway(["Zug A"])
@@ -2039,7 +2074,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
             expected = next_request if offset == len(values) - 1 else None
             self.inject_can_frame(response, expected)
 
-    def import_decoder(self, before_finish=None):
+    def import_decoder(self, before_finish=None, full_blocks=False, last_block_type=8):
         uid = 0x12345678
         sid = 2
         uid_bytes = uid.to_bytes(4, "big")
@@ -2072,16 +2107,30 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIsNone(self.gw.bus_recv(0.2))
         self.send_cv_batch(0, 0, [1, 1, 1, 0], self.read_request(0, 4))
         self.send_cv_batch(0, 4, [1, 2, 0, 0], self.read_request(1, 0))
-        self.send_cv_batch(1, 0, [0x17, 1, 0, 0], self.read_request(2, 0))
+        if full_blocks:
+            self.send_cv_batch(1, 0, [0x17, 16, 44, 78], self.read_request(1, 4))
+            self.send_cv_batch(1, 4, [75, 0, 0, 0], self.read_request(2, 0))
+        else:
+            self.send_cv_batch(1, 0, [0x17, 1, 0, 0], self.read_request(2, 0))
         self.send_cv_batch(2, 0, [0x18, ord("E"), ord("n"), ord("g")],
                            self.read_request(2, 4))
+        function_block = 64 if full_blocks else 4
         self.send_cv_batch(2, 4, [ord("i"), ord("n"), ord("e"), 0],
-                           self.read_request(4, 0))
-        self.send_cv_batch(4, 0, [1, 4, 2, 0], self.read_request(4, 4))
-        self.send_cv_batch(4, 4, [1, 1, 0, 0], self.read_request(5, 0))
+                           self.read_request(function_block, 0))
+        self.send_cv_batch(function_block, 0, [1, 4, 2, 0],
+                           self.read_request(function_block, 4))
+        self.send_cv_batch(function_block, 4, [1, 1, 0, 0],
+                           self.read_request(function_block + 1, 0))
         if before_finish:
             before_finish()
-        self.send_cv_batch(5, 0, [0x10, 0x80, 0x03, 0x40])
+        self.send_cv_batch(function_block + 1, 0, [0x10, 0x80, 0x03, 0x40],
+                           self.read_request(176, 0) if full_blocks else None)
+        if full_blocks:
+            for cv, block_type, next_cv in ((176, 5, 312), (312, 7, 300),
+                                            (300, last_block_type, None)):
+                self.send_cv_batch(cv, 0, [1, block_type, 1, 0], self.read_request(cv, 4))
+                self.send_cv_batch(cv, 4, [1, 1, 0, 0],
+                                   self.read_request(next_cv, 0) if next_cv is not None else None)
         return discovery, verify, verify_response
 
     def test_new_decoder_is_bound_read_and_persisted(self):
@@ -2103,6 +2152,7 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIn(".sid=0x2", saved)
         self.assertIn(".mfxuid=0x12345678", saved)
         self.assertIn("..typ=160", saved)
+        self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
 
         self.inject_can_frame(discovery, verify)
         self.inject_can_frame(verify_response)
@@ -2116,6 +2166,44 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
         expected = model_config_stream(saved.encode(), 0x00401234)
         self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_imported_blocks_enable_lokinfo_before_and_after_restart(self):
+        self.start_gateway()
+        self.import_decoder(full_blocks=True)
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertIn(" .blocks=0 0 0 0 64 176 0 312 300 0 0 0 0 0 0 0\n", fp.read())
+
+        def check_lokinfo():
+            for data in (b"lokinfo\0", b"Engine\0\0", bytes(8)):
+                self.gw.bus_send(0x0040bf0b, data)
+                if data == bytes(8):
+                    ack = bytes.fromhex("00414b0f08") + data
+                    self.assertEqual(self.gw.bus_recv(), frame_to_can(ack))
+                    self.assertEqual(self.gw.udp_recv(), ack)
+                self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0040bf0b08") + data)
+            header = self.gw.udp_recv()
+            self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+            length = int.from_bytes(header[5:9], "big")
+            frames = [header] + [self.gw.udp_recv() for _ in range((length + 7) // 8)]
+            self.assertEqual([self.gw.bus_recv(5) for _ in frames],
+                             [frame_to_can(frame) for frame in frames])
+            content = b"".join(frame[5:] for frame in frames[1:])[:length]
+            self.assertIn(
+                b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=324\n ..xcel=178\n"
+                b" ..speedtable=179\n ..volume=301\n ..numfunc=16\n ..func=65\n",
+                content)
+
+        check_lokinfo()
+        self.gw.stop()
+        self.start_gateway()
+        check_lokinfo()
+
+    def test_ambiguous_block_types_are_not_persisted(self):
+        self.start_gateway()
+        self.import_decoder(full_blocks=True, last_block_type=7)
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            imported = fp.read().split(" .name=Engine\n", 1)[1]
+        self.assertNotIn(" .blocks=", imported)
 
     def test_import_adds_separator_when_original_has_no_final_newline(self):
         path = os.path.join(self.dir, "lokomotive.cs2")
