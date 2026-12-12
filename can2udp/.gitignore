@@ -1,8 +1,4 @@
 .github/
-.vscode/*
-!.vscode/deploy-debug.sh
-!.vscode/gdb-in-docker.sh
-!.vscode/launch.json
-!.vscode/tasks.json
+.vscode/
 doc/protocol/
 tmp/
