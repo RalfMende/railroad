@@ -1976,14 +1976,14 @@ class TestNativeMfxRegistration(unittest.TestCase):
         loc_id = 0x4002
         cv_index = (index << 10) | cv
         data = loc_id.to_bytes(4, "big") + cv_index.to_bytes(2, "big") + b"\x04"
-        return self.net_frame(0x000E4711, 7, data)
+        return self.net_frame(0x000E4B0F, 7, data)
 
     def send_cv_batch(self, cv, index, values, next_request=None):
         for offset, value in enumerate(values):
             current_index = index + offset
             cv_index = (current_index << 10) | cv
             data = (0x4002).to_bytes(4, "big") + cv_index.to_bytes(2, "big") + bytes([value])
-            response = self.net_frame(0x000F4711, 7, data)
+            response = self.net_frame(0x000F434D, 7, data)
             expected = next_request if offset == len(values) - 1 else None
             self.inject_can_frame(response, expected)
 
@@ -1995,24 +1995,30 @@ class TestNativeMfxRegistration(unittest.TestCase):
         sid_bytes = sid.to_bytes(2, "big")
         loc_id = (0x4000 + sid).to_bytes(4, "big")
 
-        discovery = self.net_frame(0x00034711, 5, uid_bytes + b"\x20")
-        bind = self.net_frame(0x00044711, 6, uid_bytes + sid_bytes)
+        discovery = self.net_frame(0x00030300, 5, uid_bytes + b"\x20")
+        bind = self.net_frame(0x00044B0F, 6, uid_bytes + sid_bytes)
         self.inject_can_frame(discovery, bind)
 
-        bind_response = self.net_frame(0x00054711, 6, uid_bytes + sid_bytes)
-        verify = self.net_frame(0x00064711, 6, uid_bytes + sid_bytes)
+        bind_response = self.net_frame(0x0005434D, 6, uid_bytes + sid_bytes)
+        verify = self.net_frame(0x00064B0F, 6, uid_bytes + sid_bytes)
         self.inject_can_frame(bind_response, verify)
 
-        verify_response = self.net_frame(0x00074711, 7, uid_bytes + sid_bytes + b"\xd1")
-        write = self.net_frame(0x00104711, 8, loc_id + b"\0\0\x03\x80")
+        verify_response = self.net_frame(0x0007434D, 7, uid_bytes + sid_bytes + b"\xd1")
+        write = self.net_frame(0x00104B0F, 8, loc_id + b"\0\0\x03\x80")
         self.inject_can_frame(verify_response, write)
 
-        write_response = self.net_frame(0x00114711, 8, loc_id + b"\0\0\x03\x80")
+        unrelated_write = self.net_frame(0x0011434D, 8, b"\0\0\x40\x01\0\0\x03\x80")
+        self.inject_can_frame(unrelated_write)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        write_response = self.net_frame(0x0011434D, 8, loc_id + b"\0\0\x03\x80")
         self.inject_can_frame(write_response)
         initial_read = self.read_request(0, 0)
         self.assertEqual(self.gw.bus_recv(3), frame_to_can(initial_read))
         self.assertEqual(self.gw.udp_recv(3), initial_read)
 
+        unrelated_read = self.net_frame(0x000F434D, 7, loc_id + b"\0\x01\x01")
+        self.inject_can_frame(unrelated_read)
+        self.assertIsNone(self.gw.bus_recv(0.2))
         self.send_cv_batch(0, 0, [1, 1, 1, 0], self.read_request(0, 4))
         self.send_cv_batch(0, 4, [1, 2, 0, 0], self.read_request(1, 0))
         self.send_cv_batch(1, 0, [0x17, 1, 0, 0], self.read_request(2, 0))
@@ -2031,12 +2037,59 @@ class TestNativeMfxRegistration(unittest.TestCase):
         self.assertIn(".sid=0x2", saved)
         self.assertIn(".mfxuid=0x12345678", saved)
         self.assertIn("..typ=160", saved)
+
+        self.inject_can_frame(discovery, verify)
+        self.inject_can_frame(verify_response)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertEqual(fp.read(), saved)
+
         client = self.gw.connect()
         request = bytes.fromhex("0040123408") + b"loks\0\0\0\0"
         client.sendall(request)
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
         expected = model_config_stream(saved.encode(), 0x00401234)
         self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_existing_decoder_negative_verify_rebinds(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "a") as fp:
+            fp.write("lokomotive\n .name=260 417-1 DB\n .uid=0x4005\n"
+                     " .mfxuid=0x73f4865b\n .adresse=0x5\n .typ=mfx\n .sid=0x5\n")
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "rb") as fp:
+            original_config = fp.read()
+        self.start_gateway()
+        uid = bytes.fromhex("73f4865b")
+        sid = bytes.fromhex("0005")
+        discovery = self.net_frame(0x00030300, 5, uid + b"\x20")
+        verify = self.net_frame(0x00064B0F, 6, uid + sid)
+        self.inject_can_frame(discovery, verify)
+
+        for data, dlc in ((bytes.fromhex("73f4865c0000"), 6),
+                          (uid + b"\0\x06\xd1", 7),
+                          (uid + b"\0\0\xd1", 7)):
+            self.inject_can_frame(self.net_frame(0x0007434D, dlc, data))
+            self.assertIsNone(self.gw.bus_recv(0.2))
+
+        negative = self.net_frame(0x0007434D, 6, uid + b"\0\0")
+        bind = self.net_frame(0x00044B0F, 6, uid + sid)
+        self.inject_can_frame(negative, bind)
+        self.inject_can_frame(self.net_frame(0x0005434D, 6, uid + b"\0\x06"))
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.inject_can_frame(self.net_frame(0x0005434D, 6, uid + sid), verify)
+        self.inject_can_frame(self.net_frame(0x0007434D, 7, uid + sid + b"\xeb"))
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "rb") as fp:
+            self.assertEqual(fp.read(), original_config)
+
+        self.inject_can_frame(discovery, verify)
+        self.inject_can_frame(negative, bind)
+        self.inject_can_frame(self.net_frame(0x0005434D, 6, uid + sid), verify)
+        self.inject_can_frame(negative)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+
+        next_uid = bytes.fromhex("12345678")
+        next_bind = self.net_frame(0x00044B0F, 6, next_uid + b"\0\x02")
+        self.inject_can_frame(self.net_frame(0x00030300, 5, next_uid + b"\x20"), next_bind)
 
     def test_slave_does_not_start_mfx_registration(self):
         self.start_gateway(slave=True)

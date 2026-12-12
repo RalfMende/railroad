@@ -121,7 +121,6 @@ enum cs2_mfx_stage {
 struct cs2_mfx_registration {
     uint32_t uid;
     uint16_t sid;
-    uint16_t hash;
     int is_new;
     int rebind;
     struct cs2_mfx_registration *next;
@@ -1358,8 +1357,10 @@ static int cs2_core_send_ms2_response(struct cs2_core_t *core, enum cs2_core_sou
 }
 
 static int cs2_core_mfx_send(struct cs2_core_t *core, unsigned int command,
-			     uint16_t hash, unsigned char dlc, const unsigned char *data) {
+			     unsigned char dlc, const unsigned char *data) {
     unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
+    /* Use the same master identity as the CAN member ping. */
+    uint16_t hash = ((uint16_t)M_MASTER_PING_ANSWER[2] << 8) | M_MASTER_PING_ANSWER[3];
     uint32_t canid = htonl(((uint32_t)command << 17) | hash);
     int result;
 
@@ -1414,7 +1415,7 @@ static int cs2_core_mfx_send_verify(struct cs2_core_t *core) {
     memcpy(data, &uid, sizeof(uid));
     data[4] = (unsigned char)(core->mfx->active->sid >> 8);
     data[5] = (unsigned char)core->mfx->active->sid;
-    if (cs2_core_mfx_send(core, 0x03, core->mfx->active->hash, 6, data) < 0)
+    if (cs2_core_mfx_send(core, 0x03, 6, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_VERIFY;
     return 0;
@@ -1427,7 +1428,7 @@ static int cs2_core_mfx_send_bind(struct cs2_core_t *core) {
     memcpy(data, &uid, sizeof(uid));
     data[4] = (unsigned char)(core->mfx->active->sid >> 8);
     data[5] = (unsigned char)core->mfx->active->sid;
-    if (cs2_core_mfx_send(core, 0x02, core->mfx->active->hash, 6, data) < 0)
+    if (cs2_core_mfx_send(core, 0x02, 6, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_BIND;
     return 0;
@@ -1441,7 +1442,7 @@ static int cs2_core_mfx_send_write_config(struct cs2_core_t *core) {
     data[5] = 0;
     data[6] = 0x03;
     data[7] = 0x80;
-    if (cs2_core_mfx_send(core, 0x08, core->mfx->active->hash, 8, data) < 0)
+    if (cs2_core_mfx_send(core, 0x08, 8, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_WRITE;
     return 0;
@@ -1460,7 +1461,7 @@ static int cs2_core_mfx_send_read_config(struct cs2_core_t *core, uint16_t cv, u
     data[4] = (unsigned char)(cv_index >> 8);
     data[5] = (unsigned char)cv_index;
     data[6] = 4;
-    if (cs2_core_mfx_send(core, 0x07, core->mfx->active->hash, 7, data) < 0)
+    if (cs2_core_mfx_send(core, 0x07, 7, data) < 0)
 	return -1;
     core->mfx->read_cv = cv;
     core->mfx->read_index = index;
@@ -1648,7 +1649,7 @@ static void cs2_core_mfx_start_next(struct cs2_core_t *core) {
     }
 }
 
-static void cs2_core_mfx_enqueue(struct cs2_core_t *core, uint32_t uid, uint16_t hash) {
+static void cs2_core_mfx_enqueue(struct cs2_core_t *core, uint32_t uid) {
     struct cs2_mfx_registration *registration, **tail;
     struct cs2_core_loco *loco;
     uint16_t sid;
@@ -1672,7 +1673,6 @@ static void cs2_core_mfx_enqueue(struct cs2_core_t *core, uint32_t uid, uint16_t
     }
     registration->uid = uid;
     registration->sid = sid;
-    registration->hash = hash;
     registration->is_new = loco == NULL;
     tail = core->mfx->pending_tail;
     *tail = registration;
@@ -1806,14 +1806,13 @@ static int cs2_core_mfx_parse_byte(struct cs2_core_t *core, uint8_t value) {
     return cs2_core_mfx_next_ca(core);
 }
 
-static void cs2_core_mfx_handle_read(struct cs2_core_t *core, uint32_t canid,
-				     unsigned char *frame) {
+static void cs2_core_mfx_handle_read(struct cs2_core_t *core, unsigned char *frame) {
     uint32_t loc_id;
     uint16_t cv_index;
     int result;
 
     if (core->mfx->stage != CS2_MFX_READING || !core->mfx->active ||
-	frame[4] < 6 || (canid & 0xFFFF) != core->mfx->active->hash)
+	frame[4] < 6)
 	return;
     memcpy(&loc_id, &frame[5], sizeof(loc_id));
     loc_id = ntohl(loc_id);
@@ -1853,12 +1852,12 @@ static void cs2_core_handle_mfx_frame(struct cs2_core_t *core, uint32_t canid,
     if (command == 0x01 && (canid & 0x10000) && frame[4] == 5 &&
 	(frame[9] == 32 || frame[9] == 96)) {
 	memcpy(&uid, &frame[5], sizeof(uid));
-	cs2_core_mfx_enqueue(core, ntohl(uid), (uint16_t)canid);
+	cs2_core_mfx_enqueue(core, ntohl(uid));
 	return;
     }
     active = core->mfx->active;
-    if (!active || !(canid & 0x10000) ||
-	(canid & 0xFFFF) != active->hash)
+    /* Discovery and programming responses can have different sender hashes. */
+    if (!active || !(canid & 0x10000))
 	return;
     if (command == 0x02 && core->mfx->stage == CS2_MFX_WAIT_BIND &&
 	frame[4] == 6) {
@@ -1876,20 +1875,20 @@ static void cs2_core_handle_mfx_frame(struct cs2_core_t *core, uint32_t canid,
 	sid = ((uint16_t)frame[9] << 8) | frame[10];
 	if (ntohl(uid) != active->uid)
 	    return;
-	if (sid != active->sid) {
-	    if (!active->is_new && !active->rebind && sid == 0) {
+	if (frame[4] == 6 && sid == 0) {
+	    if (!active->is_new && !active->rebind) {
 		active->rebind = 1;
 		if (cs2_core_mfx_send_bind(core) < 0)
 		    cs2_core_mfx_finish(core, 0);
 	    } else {
+		syslog(LOG_WARNING, "%s: MFX verify failed for UID 0x%08x SID %u\n",
+		       __func__, active->uid, active->sid);
 		cs2_core_mfx_finish(core, 0);
 	    }
 	    return;
 	}
-	if (frame[4] != 7) {
-	    cs2_core_mfx_finish(core, 0);
+	if (frame[4] != 7 || sid != active->sid)
 	    return;
-	}
 	if (!active->is_new) {
 	    cs2_core_mfx_finish(core, 1);
 	    return;
@@ -1905,7 +1904,9 @@ static void cs2_core_handle_mfx_frame(struct cs2_core_t *core, uint32_t canid,
 	memcpy(&loc_id, &frame[5], sizeof(loc_id));
 	loc_id = ntohl(loc_id);
 	if (loc_id != core->mfx->loc_id || frame[9] != 0 || frame[10] != 0 ||
-	    !(frame[12] & 0x80)) {
+	    frame[11] != 0x03)
+	    return;
+	if (!(frame[12] & 0x80)) {
 	    cs2_core_mfx_finish(core, 0);
 	    return;
 	}
@@ -1914,7 +1915,7 @@ static void cs2_core_handle_mfx_frame(struct cs2_core_t *core, uint32_t canid,
 	return;
     }
     if (command == 0x07 && (core->mfx->stage == CS2_MFX_READING))
-	cs2_core_mfx_handle_read(core, canid, frame);
+	cs2_core_mfx_handle_read(core, frame);
 }
 
 static void cs2_core_mfx_service(struct cs2_core_t *core) {
