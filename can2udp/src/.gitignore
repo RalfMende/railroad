@@ -19,6 +19,7 @@ cs2ping
 bpi-rs485
 scan2lan
 can2lan
+/cs2-core/cs2-core
 ms2wifi
 ms2-loco-list
 virtual_canbuster

@@ -12,7 +12,7 @@
  * clone state machine.
  *
  * The core contains the CS2 protocol logic: it answers requests (config
- * data streams, CAN member pings). The gateway (can2lan.c) owns the
+ * data streams, CAN member pings). The gateway (gateway.c) owns the
  * transport: it forwards every received frame between CAN, UDP and TCP and
  * additionally passes it to the core for logical processing. All frame I/O
  * is delegated to the gateway through struct cs2_core_io. The legacy
@@ -24,9 +24,9 @@
 #ifndef _CS2_CORE_H_
 #define _CS2_CORE_H_
 
-#include "can2lan.h"
+#include "gateway.h"
 
-/* I/O callbacks implemented by the gateway (can2lan.c) */
+/* I/O callbacks implemented by the gateway (gateway.c) */
 struct cs2_core_io {
     void *arg;
     /* send a 13-byte CAN frame to the UDP broadcast destination */

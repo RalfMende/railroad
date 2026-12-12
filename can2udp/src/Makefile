@@ -1,6 +1,6 @@
 BINS := can-bounce-test can-replay can2eth can2udp can4lnx2udp can2serial clone-cs2-config \
         clone-cs2-trigger clone-ms2-loco read-cs2-ini gb2-update ir-tester cs2ping bpi-rs485 scan2lan\
-        can2lan ms2wifi ms2-loco-list virtual_canbuster virtual_gfp virtual_links88 virtual_ms2 \
+        can2lan cs2-core/cs2-core ms2wifi ms2-loco-list virtual_canbuster virtual_gfp virtual_links88 virtual_ms2 \
         get-cs-data get-cs-config pio-i2c-udp read_lococard s88udp-bpi s88udp-rpi s88test-bpi \
         wake-up-c6020 wake-up-links88 virtual_s88udp gpio-poll lan-schnitte xntcpd s88can spitest
 
@@ -70,8 +70,27 @@ gb2-update: crc-ccitt.o gb2-update.o
 scan2lan: crc-ccitt.o sgio.o scan2lan.o
 	$(CC) $(CFLAGS) -o scan2lan crc-ccitt.o sgio.o scan2lan.o -lz
 
-can2lan: ascii-frame.o crc-ccitt.o gio.o read-cs2-config.o cs2-core.o can2lan.o
-	$(CC) $(CFLAGS) -o can2lan ascii-frame.o crc-ccitt.o gio.o read-cs2-config.o cs2-core.o can2lan.o -lz
+can2lan: ascii-frame.o crc-ccitt.o gio.o read-cs2-config.o can2lan.o
+	$(CC) $(CFLAGS) -o $@ $^ -lz
+
+gio.o can2lan.o: can2lan.h
+can2lan.o ascii-frame.o read-cs2-config.o clone-ms2-loco.o ms2-loco-list.o read_lococard.o read-cs2-ini.o: read-cs2-config.h cs2-config.h Makefile
+read-cs2-config.o: cs2-token.h
+
+cs2-core/%.o: cs2-core/%.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -c -o $@ $<
+
+.PHONY: cs2-core
+cs2-core: cs2-core/cs2-core
+
+cs2-core/cs2-core: cs2-core/ascii-frame.o crc-ccitt.o cs2-core/read-cs2-config.o cs2-core/gio.o cs2-core/cs2-core.o cs2-core/gateway.o
+	$(CC) $(CFLAGS) -o $@ $^ -lz
+
+cs2-core/gio.o cs2-core/gateway.o cs2-core/cs2-core.o: cs2-core/gateway.h
+cs2-core/gateway.o cs2-core/cs2-core.o: cs2-core/cs2-core.h
+cs2-core/cs2-core.o: cs2-core/mfx-symbols.h
+cs2-core/cs2-core.o cs2-core/ascii-frame.o cs2-core/read-cs2-config.o: cs2-core/read-cs2-config.h cs2-core/cs2-config.h Makefile
+cs2-core/read-cs2-config.o: cs2-core/cs2-token.h
 
 ms2wifi: ms2wifi.o
 	$(CC) $(CFLAGS) -o ms2wifi ms2wifi.o
@@ -137,4 +156,4 @@ spitest: spitest.o
 	$(CC) $(CFLAGS) -o spitest spitest.o
 
 clean:
-	$(RM) *.o $(BINS) s88udp
+	$(RM) *.o cs2-core/*.o $(BINS) s88udp

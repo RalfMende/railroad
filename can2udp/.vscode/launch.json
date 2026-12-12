@@ -1,0 +1,38 @@
+
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "cs2-core – SRSEII",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "/work/can2udp-debug-src/cs2-core-debug",
+      "cwd": "/work/can2udp-debug-src",
+      "preLaunchTask": "deploy cs2-core-debug",
+      "MIMode": "gdb",
+      "targetArchitecture": "mips",
+      "pipeTransport": {
+          "pipeProgram": "${workspaceFolder}/.vscode/gdb-in-docker.sh",
+          "pipeArgs": [],
+          "pipeCwd": "${workspaceFolder}",
+          "debuggerPath": "gdb"
+      },
+      "sourceFileMap": {
+        "/work/can2udp-debug-src": "${workspaceFolder}/src"
+      },
+      "stopAtConnect": false,
+      "launchCompleteCommand": "exec-continue",
+      "setupCommands": [
+        {
+          "text": "-file-exec-and-symbols /work/can2udp-debug-src/cs2-core-debug"
+        },
+        {
+          "text": "set substitute-path /work/can2udp-debug-src ${workspaceFolder}/src"
+        },
+        {
+          "text": "-target-select remote 192.168.65.254:2346"
+        }
+      ]
+    }
+  ]
+}

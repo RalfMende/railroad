@@ -51,18 +51,6 @@
 #define MAX_UDP_BCAST_RETRY  	10		/* maximum retries getting UDP socket */
 #define MAX_TRACK_PAGE		64		/* maximum number track pages */
 #define MAX(a,b)		((a) > (b) ? (a) : (b))
-#define MIN(a,b)		((a) < (b) ? (a) : (b))
-
-/*
- * Transmit queues (gio.c). Sized for small embedded targets like the Omega2+
- * (128 MB RAM): the CAN queue is static, TCP client queues are allocated on
- * demand, start small and are released again when idle.
- */
-#define CAN_TX_QUEUE_LEN	256		/* CAN frames waiting to be written to the bus */
-#define CAN_TX_RETRY_US		5000		/* retry delay if the CAN interface TX queue is full */
-#define TCP_TX_QUEUE_MIN	512		/* initial send queue size of a TCP client */
-#define TCP_TX_QUEUE_KEEP	4096		/* bigger queues are released when empty */
-#define TCP_TX_QUEUE_MAX	(96 * 1024)	/* hard limit per client, largest config stream is about 54 KB */
 
 #define	CRC			0x01
 #define COMPRESSED		0x02
@@ -133,7 +121,6 @@ struct cs2_config_data_t {
     uint8_t *deflated_data;
     uint8_t *inflated_data;
     char **page_name;
-    uint16_t stream_hash;
 };
 
 #define MS1_BUFFER_SIZE 8
@@ -146,22 +133,15 @@ struct MS1_Node_Buffer {
 };
 
 /* prototypes */
+uint8_t * read_config_file(char *filename, char *config_dir, uint32_t *nbytes);
 int time_stamp(char *timestamp);
 uint16_t generateHash(uint32_t uid);
+char **read_track_file(char *filename, char **page_name);
+int send_tcp_config_data(char *filename, char *config_dir, uint32_t canid, int *tcp_socket_list, int socket_nmbr, int flags, uint8_t fill);
 void print_can_frame(char *format_string, unsigned char *netframe, int verbose);
 int net_to_net(int net_socket, struct sockaddr *net_addr, unsigned char *netframe, int length);
 int frame_to_can(int can_socket, unsigned char *netframe);
 int frame_to_net(int net_socket, struct sockaddr *net_addr, struct can_frame *frame);
-int tcp_tx_register(int fd);
-void tcp_tx_unregister(int fd);
-void tcp_tx_flush_all(void);
-void tcp_tx_flush_fd(int fd);
-int tcp_tx_fill_wfds(fd_set *wfds);
-int tcp_tx_dead(int fd);
-size_t tcp_tx_pending(int fd);
-int can_tx_enqueue(unsigned char *netframe);
-int can_tx_free(void);
-long can_tx_service(int can_socket);
 void ms1_node_buffer_init(void);
 int ms1_node_buffer_in(uint8_t node);
 int ms1_node_buffer_out(uint8_t *node);
@@ -169,6 +149,7 @@ int ms1_print_handles(struct id_node *node);
 struct id_node *ms1_search_for_id(struct id_node *node, uint32_t id);
 struct id_node *ms1_search_for_slave(struct id_node *node, uint8_t slave_node);
 int ms1_add_id(struct id_node *root_node, uint32_t id, uint8_t slave_node);
+int reassemble_data(struct cs2_config_data_t *config_data, unsigned char *netframe);
 uint16_t CRCCCITT(uint8_t *data, size_t length, uint16_t seed);
 extern int write_pid_file(const char *pid_fn);
 void free_track_file(char **page_name);

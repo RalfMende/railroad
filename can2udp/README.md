@@ -3,12 +3,13 @@
 This Git (OpenWRT feed) contains files to exchange data between CAN and LAN:
 
 - can2udp only transfers CAN frames to UDP and vice versa
-- can2lan does the same as can2udp, but also listen on TCP
+- can2lan is the gateway from the repository's master branch
+- cs2-core contains the separate, actively developed CS2 emulation and gateway
 
 can2udp is working fine with Rocrail and Gleisbox (60113). The can2lan aims
 to emulate the CS2 CAN2LAN protocol more closely.
 
-The can2lan TCP listeners allow an immediate restart after connected clients
+The cs2-core TCP listeners allow an immediate restart after connected clients
 have been disconnected. When upgrading from an older version, the first
 restart may still have to wait for existing TCP connections to leave TIME_WAIT.
 
@@ -34,6 +35,22 @@ The programm ist based on:
 http://streaming.maerklin.de/public-media/cs2/cs2CAN-Protokoll-2_0.pdf
 
 The other files are for testing or pre-alpha state.
+
+### SRSEII builds and debugging
+
+`make -C src can2lan cs2-core` builds both programs. The OpenWrt package
+installs them as `/usr/bin/can2lan` and `/usr/bin/cs2-core`, with separate
+SRSEII init services. Choose one service to enable and run: they use the
+same CAN interface and network ports and must not run simultaneously.
+
+The VS Code launch configuration **cs2-core – SRSEII** cross-compiles with
+the `omega-sdk` Docker container, stops the installed gateway services, and
+starts a debug build through `gdbserver` on `gleisbox`. It requires the
+existing SDK, SSH access, and `gdbserver` on the device. Source paths map
+back to `src/`, including `src/cs2-core/`.
+
+The native integration tests in `test/test_can2lan_native.py` exercise the
+new cs2-core gateway, not the restored master-branch can2lan.
 
 ### Using
 ```

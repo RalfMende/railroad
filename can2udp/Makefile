@@ -41,6 +41,7 @@ endef
 
 define Package/can2udp/conffiles
 /etc/init.d/can2lan
+/etc/init.d/cs2-core
 /www/config/lokomotive.cs2
 /www/config/magnetartikel.cs2
 /www/config/magnetartikel.sr2
@@ -53,6 +54,7 @@ define Package/can2udp/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/can2udp $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/can2lan $(1)/usr/bin/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/cs2-core/cs2-core $(1)/usr/bin/cs2-core
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/can2serial $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/clone-cs2-config $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/clone-cs2-trigger $(1)/usr/bin/
@@ -112,6 +114,7 @@ endif
 ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/can2lan.init_srse2 $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_srse2 $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
 	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/etc/init.d/ms2-loco-list
@@ -123,6 +126,7 @@ endif
 ifneq (,$(findstring onion_omega2p,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 endif
 
 ifneq (,$(findstring tplink_tl-wr902ac-v3,$(CONFIG_TARGET_PROFILE)))

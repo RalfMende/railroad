@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2015 OpenWrt.org
+
+START=99
+
+start() {
+	omega2-ctrl gpiomux set uart1 uart
+	slcand -S 500000 /dev/ttyS1 can0
+	sleep 1
+	ifconfig can0 up
+
+	[ -e /www/config/ ] && {
+		cs2-core -T30 -mc /www/config -b wlan0,br-lan
+	}
+}
+
+stop() {
+	[ -f /var/run/cs2-core.pid ] || return 0
+	pid=$(cat /var/run/cs2-core.pid)
+	case "$pid" in
+		""|*[!0-9]*) echo "Invalid cs2-core PID" >&2; return 1 ;;
+	esac
+	[ "$(readlink "/proc/$pid/exe")" = /usr/bin/cs2-core ] || {
+		echo "PID $pid is not cs2-core" >&2
+		return 1
+	}
+	kill "$pid" || return 1
+	count=0
+	while [ -e /var/run/cs2-core.pid ]; do
+		[ "$count" -lt 5 ] || {
+			echo "cs2-core did not stop" >&2
+			return 1
+		}
+		sleep 1
+		count=$((count + 1))
+	done
+}

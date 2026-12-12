@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Tests of the REAL can2lan C code (no Python models of the C logic).
+Tests of the REAL cs2-core gateway C code (no Python models of the C logic).
 
 test_can2lan.py models the wire format in Python. This file builds the real
 sources with the system gcc and tests them:
@@ -41,7 +41,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-# CAN2LAN_SRC lets the gateway tests run against another source tree (e.g. an older revision)
+# CAN2LAN_SRC may select another source tree with the same cs2-core layout.
 SRC = os.environ.get("CAN2LAN_SRC", os.path.join(ROOT, "src"))
 CONFIG_DIR = os.path.join(ROOT, "files", "maerklin", "config")
 sys.path.insert(0, HERE)
@@ -106,6 +106,22 @@ def _gcc(args):
         raise RuntimeError("gcc failed:\n" + result.stdout)
 
 
+class TestServiceBuilds(unittest.TestCase):
+    def test_can2lan_and_cs2_core_build_separately(self):
+        if not shutil.which("make"):
+            self.skipTest("make is required to test the service builds")
+        src = os.path.join(BUILD, "build-src")
+        shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("*.o", "can2lan"))
+        subprocess.run(["make", "-C", src, "-j2", "can2lan", "cs2-core"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        legacy = subprocess.run([os.path.join(src, "can2lan"), "-h"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+        core = subprocess.run([os.path.join(src, "cs2-core", "cs2-core"), "-h"],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+        self.assertNotIn(b"slave mode", legacy)
+        self.assertIn(b"slave mode", core)
+
+
 def setUpModule():
     global BUILD
     if (platform.system() != "Linux" or not shutil.which("gcc")
@@ -115,8 +131,9 @@ def setUpModule():
                                 "(on macOS run test/run_native_tests.sh)")
     BUILD = tempfile.mkdtemp(prefix="can2lan-test-")
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
-    _gcc(["-o", os.path.join(BUILD, "can2lan"), s("can2lan.c"), s("cs2-core.c"), s("gio.c"), s("ascii-frame.c"),
-          s("crc-ccitt.c"), s("read-cs2-config.c"), "-lz"])
+    _gcc(["-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "can2lan"),
+          s("cs2-core/gateway.c"), s("cs2-core/cs2-core.c"), s("cs2-core/gio.c"), s("cs2-core/ascii-frame.c"),
+          s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"), "-lz"])
     _gcc(["-shared", "-fPIC", "-o", os.path.join(BUILD, "can_shim.so"),
           os.path.join(HERE, "native", "can_shim.c"), "-ldl"])
 
@@ -127,8 +144,8 @@ def load_lib():
     if LIB:
         return
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
-    _gcc(["-shared", "-fPIC", "-I", SRC, "-o", os.path.join(BUILD, "libgio.so"),
-          s("gio.c"), s("crc-ccitt.c"), s("ascii-frame.c"), s("read-cs2-config.c"),
+    _gcc(["-shared", "-fPIC", "-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "libgio.so"),
+          s("cs2-core/gio.c"), s("crc-ccitt.c"), s("cs2-core/ascii-frame.c"), s("cs2-core/read-cs2-config.c"),
           os.path.join(HERE, "native", "core_config_test.c"),
           os.path.join(HERE, "native", "gio_stubs.c"), "-lz"])
     LIB = ctypes.CDLL(os.path.join(BUILD, "libgio.so"))

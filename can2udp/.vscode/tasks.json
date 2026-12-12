@@ -1,0 +1,10 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "deploy cs2-core-debug",
+      "type": "shell",
+      "command": "${workspaceFolder}/.vscode/deploy-debug.sh"
+    }
+  ]
+}

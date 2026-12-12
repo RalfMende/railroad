@@ -109,8 +109,7 @@ enum {
     L1_DECODER_TYPE,
     L1_SWITCHTIME,
     L1_POSITION,
-    L1_ODD,
-    L1_BLOCKS
+    L1_ODD
 };
 
 const char *l1_token [] = {
@@ -168,7 +167,6 @@ const char *l1_token [] = {
     " .schaltzeit=",
     " .stellung=",
     " .ungerade=",
-    " .blocks=",
     "\0"
 };
 
