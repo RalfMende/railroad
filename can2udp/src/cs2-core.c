@@ -29,17 +29,21 @@ static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 /* master mode: interval of the periodic CAN member ping in seconds */
 #define PING_TIME 10
 
-/* command 0x1B "Bootloader CAN gebunden" (service), here with DLC 5 - sent
-   before every CAN member ping (the CS is observed sending it with DLC 0) */
+/* command 0x1B "Bootloader CAN gebunden" (service), sent before every CAN
+   member ping with DLC 0 as observed on the CS2 */
 static unsigned char M_BOOTLOADER_CAN_BOUND[] =
-    { 0x00, 0x36, 0x03, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00 };
+    { 0x00, 0x36, 0x4B, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 /* Gleisbox (60113) start frame: enable all loco protocols */
 static unsigned char M_GLEISBOX_ALL_PROTO_ENABLE[] =
     { 0x00, 0x00, 0x03, 0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00 };
 /* command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0: query all
    CAN bus members (also sent to TCP clients with the periodic master ping) */
 unsigned char M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[] =
-    { 0x00, 0x30, 0x47, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    { 0x00, 0x30, 0x4B, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+/* TODO: Replace the captured CS2 UID, hash and software version with a unique
+   SRSEII identity. Do not use this identity on the same bus as that CS2. */
+static unsigned char M_MASTER_PING_ANSWER[] =
+    { 0x00, 0x31, 0x4B, 0x0F, 0x08, 0x03, 0xCC, 0x8A, 0xC3, 0x02, 0x06, 0xFF, 0xFF };
 /* fake CS2 ping answers of further bus members, sent in slave mode */
 static unsigned char M_CAN_PING_CS2_1[] =
     { 0x00, 0x31, 0x63, 0x4A, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF, 0xF0 };
@@ -1888,6 +1892,19 @@ static int cs2_core_queue_config_stream(struct cs2_core_t *core,
     return 0;
 }
 
+static int cs2_core_is_ms2_version_request(const unsigned char *data) {
+    static const char names[][8] = {
+	"langver", "ldbver", "mfxver", "mfxbver",
+	"ms2ver", "ms2xver", "ms2yver", "gb2ver"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+	if (memcmp(data, names[i], 8) == 0)
+	    return 1;
+    return 0;
+}
+
 static void cs2_core_handle_loknamen(struct cs2_core_t *core, uint32_t canid, unsigned char *frame) {
     struct cs2_loknamen_request **slot = &core->loknamen_requests;
     struct cs2_loknamen_request *request;
@@ -1975,8 +1992,8 @@ void cs2_core_service(struct cs2_core_t *core) {
 
 /*
  * Logical processing of a received 13-byte frame, regardless of whether it
- * arrived via UDP, TCP or the CAN bus: answer CAN member pings (in slave
- * mode, faked as CS2), handle master-mode MFX/MS2 requests, serve config file
+ * arrived via UDP, TCP or the CAN bus: answer CAN member pings, handle
+ * master-mode MFX/MS2 requests, serve config file
  * requests (loks/mags/gbs/fs and the *stat files) from the local config
  * directory, feed config data streams to the core's stream receiver,
  * distribute config change broadcasts and apply the MS1 workaround. Config
@@ -1996,6 +2013,13 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 
     memcpy(&canid, netframe, 4);
     canid = ntohl(canid);
+
+    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8 &&
+	cs2_core_is_ms2_version_request(&netframe[5])) {
+	syslog(LOG_NOTICE, "%s: MS2 version request %.8s is not supported\n",
+	       __func__, (char *)&netframe[5]);
+	return;
+    }
 
     /* frames from the CAN bus: a config change broadcast from a CAN member
        triggers a config data stream to all TCP clients */
@@ -2022,11 +2046,14 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		syslog(LOG_ERR, "%s: failed to send config change stream for %s\n", __func__, config_name);
 	    return;
 	}
-	/* slave mode: answer CAN member pings from the bus */
-	if (core->slave && ((canid & 0xFFFF0000UL) == 0x00300000UL)) {
-	    if (core->cfg.verbose)
-		printf("                received CAN ping\n");
-	    cs2_core_answer_ping(core);
+	if ((canid & 0xFFFF0000UL) == 0x00300000UL) {
+	    if (core->slave) {
+		if (core->cfg.verbose)
+		    printf("                received CAN ping\n");
+		cs2_core_answer_ping(core);
+	    } else if (netframe[4] == 0) {
+		cs2_core_send_can_response(core, M_MASTER_PING_ANSWER);
+	    }
 	}
 	return;
     }

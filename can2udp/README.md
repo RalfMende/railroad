@@ -12,6 +12,15 @@ The can2lan TCP listeners allow an immediate restart after connected clients
 have been disconnected. When upgrading from an older version, the first
 restart may still have to wait for existing TCP connections to leave TIME_WAIT.
 
+MS2 firmware, language and locomotive database updates are not supported;
+in master mode the core does not answer their version requests. CAN requests are still
+forwarded to UDP and TCP clients. Whether an MS2 completes registration
+without those answers has not yet been verified on real hardware.
+
+The master GUI UID, hash and software version are temporary trace values; do
+not connect this master to the same digital system, including via a gateway,
+as the CS2 from which the trace was recorded.
+
 The programm ist based on:
 http://streaming.maerklin.de/public-media/cs2/cs2CAN-Protokoll-2_0.pdf
 

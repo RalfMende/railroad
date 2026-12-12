@@ -61,13 +61,14 @@ CRC, COMPRESSED, BCCHANGE = 0x01, 0x02, 0x04
 CAN_FRAME = struct.Struct("=IB3x8s")  # struct can_frame: 16 bytes
 M_GLEISBOX_ALL_PROTO_ENABLE = bytes.fromhex("00000301060000000008070000")
 # command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0
-M_SOFTWARE_VERSION_REQUEST_MEMBER_PING = bytes([0x00, 0x30, 0x47, 0x11]) + bytes(9)
+M_SOFTWARE_VERSION_REQUEST_MEMBER_PING = bytes.fromhex("00304b0f000000000000000000")
+M_MASTER_PING_ANSWER = bytes.fromhex("00314b0f0803cc8ac30206ffff")
 # ping answer of the slave mode (M_CAN_PING_CS2_3 in src/cs2-core.c):
 # response bit set, DLC 8, SW version 0x0402, device id 0xFFFF (CS2-GUI)
 M_CAN_PING_ANSWER = bytes([0x00, 0x31, 0x03, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF, 0xFF])
 # command 0x1B "Bootloader CAN gebunden" (service), sent with every periodic
 # ping in master mode (M_BOOTLOADER_CAN_BOUND in src/cs2-core.c)
-M_BOOTLOADER_CAN_BOUND = bytes([0x00, 0x36, 0x03, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00])
+M_BOOTLOADER_CAN_BOUND = bytes.fromhex("00364b0f000000000000000000")
 PING_TIME = 10  # master mode ping interval in seconds (src/cs2-core.c)
 
 BUILD = None
@@ -1493,12 +1494,14 @@ class TestNativeGateway(unittest.TestCase):
         self.assertTrue(self.gw.alive())
 
     # ---- master mode (default): periodic CAN member ping
-    def test_master_forwards_ping_requests_without_answering(self):
+    def test_master_answers_can_ping_and_forwards_network_pings(self):
         client = self.gw.connect()
-        request = bytes.fromhex("0030471100") + bytes(8)
-        self.gw.bus_send(0x00304711, b"")
+        request = bytes.fromhex("0030bf0b00") + bytes(8)
+        self.gw.bus_send(0x0030bf0b, b"")
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_MASTER_PING_ANSWER))
+        self.assertEqual(self.gw.udp_recv(), M_MASTER_PING_ANSWER)
         self.assertEqual(self.gw.udp_recv(), request)
-        self.assertEqual(recv_exact(client, 13), request)
+        self.assertEqual(recv_exact(client, 26), M_MASTER_PING_ANSWER + request)
         self.assertIsNone(self.gw.bus_recv(0.2))
 
         self.gw.udp_send(request)
@@ -1511,6 +1514,15 @@ class TestNativeGateway(unittest.TestCase):
         client.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             client.recv(1)
+
+    def test_master_does_not_answer_nonempty_can_ping(self):
+        client = self.gw.connect()
+        request = bytes.fromhex("0030bf0b01") + b"\x01" + bytes(7)
+        self.gw.bus_send(0x0030bf0b, b"\x01")
+        self.assertEqual(self.gw.udp_recv(), request)
+        self.assertEqual(recv_exact(client, 13), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_master_does_not_reply_to_udp_ping_answer(self):
         answer = bytes.fromhex("0031634a08010203040402eeee")
@@ -1636,6 +1648,47 @@ class TestNativeBroadcastGateway(unittest.TestCase):
                 with open(path, "rb") as fp:
                     self.assertEqual(fp.read(), content)
         self.assertIsNone(gw.udp_recv(0.2))
+
+
+class TestNativeMS2Registration(unittest.TestCase):
+    VERSIONS = (b"langver", b"ldbver", b"mfxver", b"mfxbver",
+                b"ms2ver", b"ms2xver", b"ms2yver", b"gb2ver")
+
+    def setUp(self):
+        self.gw = Gateway(self)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        self.clients = [self.gw.connect(), self.gw.connect()]
+
+    def test_can_version_requests_are_forwarded_without_ack_or_stream(self):
+        for name in self.VERSIONS + (b"ffffffff",):
+            with self.subTest(name=name):
+                data = name.ljust(8, b"\0")
+                request = bytes.fromhex("0040bf0b08") + data
+                self.gw.bus_send(0x0040bf0b, data)
+                self.assertEqual(self.gw.udp_recv(), request)
+                for client in self.clients:
+                    self.assertEqual(recv_exact(client, 13), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+        for client in self.clients:
+            client.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                client.recv(1)
+
+    def test_network_version_requests_are_forwarded_to_can_without_ack(self):
+        client = self.clients[0]
+        for name in self.VERSIONS:
+            with self.subTest(name=name):
+                request = bytes.fromhex("0040bf0b08") + name.ljust(8, b"\0")
+                self.gw.udp_send(request)
+                self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+                client.sendall(request)
+                self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+        for client in self.clients:
+            client.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                client.recv(1)
 
 
 class TestNativeLocoNames(unittest.TestCase):
@@ -1861,6 +1914,15 @@ class TestNativeGatewaySlave(unittest.TestCase):
         self.gw = Gateway(self, args=("-S",))
         # slave mode: no 60113 start sequence - the core only answers pings
         self.assertIsNone(self.gw.bus_recv(0.3), "slave must not send the 60113 start sequence")
+
+    def test_slave_does_not_answer_can_ms2_version_request(self):
+        client = self.gw.connect()
+        request = bytes.fromhex("0040bf0b08") + b"langver\0"
+        self.gw.bus_send(0x0040bf0b, b"langver\0")
+        self.assertEqual(self.gw.udp_recv(), request)
+        self.assertEqual(recv_exact(client, 13), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_slave_sends_no_periodic_ping(self):
         self.assertIsNone(self.gw.bus_recv(PING_TIME + 1.0),

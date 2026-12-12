@@ -84,7 +84,7 @@ void cs2_core_service(struct cs2_core_t *core);
 void cs2_core_close(struct cs2_core_t *core);
 int cs2_core_send_start_frames(struct cs2_core_t *core);
 int cs2_core_send_ping(struct cs2_core_t *core);
-/* answer a CAN member ping (slave mode): queued for the CAN bus, sent to UDP and all TCP clients */
+/* answer a CAN member ping in slave mode: queued for CAN, sent to UDP and all TCP clients */
 int cs2_core_answer_ping(struct cs2_core_t *core);
 int cs2_core_copy_config(struct cs2_core_t *core);
 /* logically process a received 13-byte frame: answer requests (config data, pings).
