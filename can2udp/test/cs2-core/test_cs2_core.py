@@ -214,7 +214,7 @@ class TestNativeTrackProtocols(unittest.TestCase):
 
     def test_protocol_selection_on_can_and_udp(self):
         cases = [
-            ((), 7), (("-p", ""), 7), (("-p", "mm2"), 1),
+            ((), 7), (("-t", "0"), 7), (("-p", ""), 7), (("-p", "mm2"), 1),
             (("-p", "MFX"), 2), (("-p", "dcc"), 4),
             (("-p", "mm2,mfx"), 3), (("-p", "mfx,mm2"), 3),
             (("-p", "mm2,dcc"), 5), (("-p", "dcc,mm2"), 5),
@@ -241,7 +241,7 @@ class TestNativeTrackProtocols(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
 
     def test_slave_ignores_protocol_selection(self):
-        gw = Gateway(self, args=("-S", "-p", "mm2"), config_dir=self.dir)
+        gw = Gateway(self, args=("-s", "-p", "mm2"), config_dir=self.dir)
         self.assertIsNone(gw.bus_recv(0.3))
         self.assertIsNone(gw.udp_recv(0.2))
         self.assertIn("warning: -p has no effect in slave mode", gw.output())
@@ -802,7 +802,7 @@ class TestNativeLocoNames(unittest.TestCase):
             fp.write("[lokomotive]\n")
             for i, name in enumerate(names):
                 fp.write("lokomotive\n .name=%s\n .uid=0x%x\n" % (name, 0x4000 + i))
-        self.gw = Gateway(self, args=("-S",) if slave else (), config_dir=self.dir)
+        self.gw = Gateway(self, args=("-s",) if slave else (), config_dir=self.dir)
         if not slave:
             self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
         self.clients = [self.gw.connect(), self.gw.connect()]
@@ -1213,10 +1213,10 @@ class TestNativeLocoNames(unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeGatewaySlave(unittest.TestCase):
-    """The can2lan binary in slave mode (-S): no periodic ping, pings are answered."""
+    """The can2lan binary in slave mode (-s): no periodic ping, pings are answered."""
 
     def setUp(self):
-        self.gw = Gateway(self, args=("-S",))
+        self.gw = Gateway(self, args=("-s",))
         # slave mode: no 60113 start sequence - the core only answers pings
         self.assertIsNone(self.gw.bus_recv(0.3), "slave must not send the 60113 start sequence")
 

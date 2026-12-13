@@ -227,7 +227,7 @@ class TestTcpRx(unittest.TestCase):
 class TestServiceBuilds(unittest.TestCase):
     def test_removed_options_are_rejected(self):
         binary = os.path.join(native_support.BUILD, "can2lan")
-        for option in ("-u", "-t", "-s", "-d", "-g", "-x"):
+        for option in ("-u", "-d", "-g", "-S", "-T", "-F"):
             with self.subTest(option=option):
                 result = subprocess.run([binary, option, "12345"],
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -236,8 +236,17 @@ class TestServiceBuilds(unittest.TestCase):
 
         result = subprocess.run([binary, "-h"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0)
-        for option in (b"-u ", b"-t ", b"-s ", b"-d ", b"-g ", b"-x "):
+        for option in (b"-u ", b"-d ", b"-g ", b"-S ", b"-T ", b"-F "):
             self.assertNotIn(option, result.stderr)
+        for option in (b"-s ", b"-t ", b"-x "):
+            self.assertIn(option, result.stderr)
+
+    def test_timeout_option_controls_interface_retries(self):
+        binary = os.path.join(native_support.BUILD, "can2lan")
+        result = subprocess.run([binary, "-b", "missing-interface", "-t", "0"],
+                                capture_output=True, text=True, timeout=2)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UDP IP address invalid", result.stderr)
 
     def test_core_entrypoint_passes_arguments_and_exit_status_to_gateway(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -246,7 +255,7 @@ class TestServiceBuilds(unittest.TestCase):
             with open(stub, "w") as fp:
                 fp.write('#include <string.h>\n'
                          'int gateway_run(int argc, char **argv) {\n'
-                         '    return argc == 3 && !strcmp(argv[1], "-S") && '
+                         '    return argc == 3 && !strcmp(argv[1], "-s") && '
                          '!strcmp(argv[2], "-v") ? 42 : 43;\n'
                          '}\n')
             subprocess.run(
@@ -255,7 +264,7 @@ class TestServiceBuilds(unittest.TestCase):
                  os.path.join(SRC, "cs2-core", "cs2-core.c"), stub,
                  "-Wl,--gc-sections", "-o", binary],
                 check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            result = subprocess.run([binary, "-S", "-v"], check=False)
+            result = subprocess.run([binary, "-s", "-v"], check=False)
             self.assertEqual(result.returncode, 42)
 
     def test_can2lan_and_cs2_core_build_separately(self):

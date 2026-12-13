@@ -43,7 +43,7 @@ class TestCs2CoreInit(unittest.TestCase):
         self.assertEqual(calls, [
             "ifconfig can0",
             "ifconfig can0 up",
-            "cs2-core -T30 -mc /www/config -b wlan0,br-lan",
+            "cs2-core -t30 -mc /www/config -b wlan0,br-lan",
         ])
 
     def test_missing_can_interface_is_initialized(self):
@@ -55,7 +55,7 @@ class TestCs2CoreInit(unittest.TestCase):
             "slcand -S 500000 /dev/ttyS1 can0",
             "sleep 1",
             "ifconfig can0 up",
-            "cs2-core -T30 -mc /www/config -b wlan0,br-lan",
+            "cs2-core -t30 -mc /www/config -b wlan0,br-lan",
         ])
 
     def test_missing_config_is_reported_without_starting_core(self):

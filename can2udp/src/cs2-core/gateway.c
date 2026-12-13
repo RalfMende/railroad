@@ -237,7 +237,7 @@ int gateway_run(int argc, char **argv) {
     strcpy(udp_dst_address, "255.255.255.255");
     strcpy(bcast_interface, "br-lan");
 
-    while ((opt = getopt(argc, argv, "c:b:i:kT:F:p:Smvhf?")) != -1) {
+    while ((opt = getopt(argc, argv, "c:b:i:kt:x:p:smvhf?")) != -1) {
 	switch (opt) {
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -267,10 +267,10 @@ int gateway_run(int argc, char **argv) {
 	case 'k':
 	    core.cfg.cs2_config_copy = 1;
 	    break;
-	case 'T':
+	case 't':
 	    timeout = strtoul(optarg, (char **)NULL, 10);
 	    break;
-	case 'S':
+	case 's':
 	    core.slave = 1;
 	    break;
 	case 'p':
@@ -280,13 +280,13 @@ int gateway_run(int argc, char **argv) {
 	    }
 	    protocols_set = 1;
 	    break;
-	case 'F':
+	case 'x':
 	    if (strcmp(optarg, "cs2") == 0)
 		core.mfx_symbol_set = CS2_MFX_SYMBOLS_CS2;
 	    else if (strcmp(optarg, "cs3") == 0)
 		core.mfx_symbol_set = CS2_MFX_SYMBOLS_CS3;
 	    else {
-		fprintf(stderr, "invalid -F mfx symbol table: %s (expected cs2 or cs3)\n", optarg);
+		fprintf(stderr, "invalid -x mfx symbol table: %s (expected cs2 or cs3)\n", optarg);
 		exit(EXIT_FAILURE);
 	    }
 	    break;

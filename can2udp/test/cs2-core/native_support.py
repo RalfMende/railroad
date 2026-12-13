@@ -309,7 +309,7 @@ class Gateway:
         child.close()
         test.addCleanup(self.stop)
         self._wait_until_listening()
-        if "-S" not in args:
+        if "-s" not in args:
             test.assertEqual(self.udp_recv(), start_frame)
 
     def _wait_until_listening(self):
@@ -536,7 +536,7 @@ class MfxRegistrationFixture:
         return canid.to_bytes(4, "big") + bytes([dlc]) + data.ljust(8, b"\0")
 
     def start_gateway(self, slave=False, args=()):
-        self.gw = Gateway(self, args=(("-S",) if slave else ()) + args, config_dir=self.dir)
+        self.gw = Gateway(self, args=(("-s",) if slave else ()) + args, config_dir=self.dir)
         if not slave:
             self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
 

@@ -15,7 +15,7 @@ start() {
 		echo "Missing configuration directory /www/config" >&2
 		return 1
 	fi
-	cs2-core -T30 -mc /www/config -b wlan0,br-lan
+	cs2-core -t30 -mc /www/config -b wlan0,br-lan
 }
 
 stop() {

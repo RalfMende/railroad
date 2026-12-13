@@ -10,7 +10,7 @@ start() {
 	ifconfig can0 up
 
 	[ -e /www/config/ ] && {
-		cs2-core -T30 -mc /www/config -b eth0
+		cs2-core -t30 -mc /www/config -b eth0
 	}
 }
 

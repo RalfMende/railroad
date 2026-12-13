@@ -38,7 +38,7 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
         self.inject_can_frame(response, verify)
 
     def test_cs2_symbol_table_preserves_legacy_momentary_icon(self):
-        self.start_gateway(args=("-F", "cs2"))
+        self.start_gateway(args=("-x", "cs2"))
         self.import_decoder()
         with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
             self.assertIn("..typ=187", fp.read())
@@ -65,7 +65,7 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_explicit_cs3_symbol_table_and_unrepresentable_icon(self):
-        self.start_gateway(args=("-F", "cs3"))
+        self.start_gateway(args=("-x", "cs3"))
         path = os.path.join(self.dir, "lokomotive.cs2")
         with open(path) as fp:
             original = fp.read()
@@ -76,7 +76,7 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
         self.assertTrue(self.gw.alive())
 
     def test_cs3_icon_below_limit_preserves_momentary_bit(self):
-        self.start_gateway(args=("-F", "cs3"))
+        self.start_gateway(args=("-x", "cs3"))
         self.import_decoder(function_symbol=(0x84, 0x04, 0x02))
         with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
             self.assertIn("..typ=254", fp.read())
@@ -92,12 +92,12 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
             self.assertEqual(fp.read(), original)
 
     def test_invalid_symbol_table_option(self):
-        for args in (("-F", "other"), ("-F",)):
+        for args in (("-x", "other"), ("-x",)):
             with self.subTest(args=args):
                 result = subprocess.run([os.path.join(native_support.BUILD, "can2lan"), *args],
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(b"-F", result.stderr)
+                self.assertIn(b"-x", result.stderr)
 
     def test_imported_blocks_enable_lokinfo_before_and_after_restart(self):
         self.start_gateway()

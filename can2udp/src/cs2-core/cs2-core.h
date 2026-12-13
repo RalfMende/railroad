@@ -94,9 +94,9 @@ struct cs2_core_t {
     unsigned char bootloader_can_bound[CAN_ENCAP_SIZE];
     unsigned char member_ping[CAN_ENCAP_SIZE];
     unsigned char master_ping_answer[CAN_ENCAP_SIZE];
-    enum cs2_mfx_symbol_set mfx_symbol_set; /* -F: CS3 by default */
+    enum cs2_mfx_symbol_set mfx_symbol_set; /* -x: CS3 by default */
     uint8_t track_protocols;		/* -p: zero selects the default (all protocols) */
-    int slave;				/* -S: slave mode - answer CAN member pings, don't send them */
+    int slave;				/* -s: slave mode - answer CAN member pings, don't send them */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */
     int event_fd;			/* core event descriptor, -1 if none */
 };

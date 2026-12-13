@@ -33,10 +33,10 @@ void print_usage(char *prg) {
     fprintf(stderr, "         -b <bcast_addr/int> broadcast address or interface - default 255.255.255.255/br-lan\n");
     fprintf(stderr, "         -i <can int>        CAN interface - default can0\n");
     fprintf(stderr, "         -k                  use a connected CAN member as config source\n");
-    fprintf(stderr, "         -S                  cs2-core acts like a central station in slave mode (default: master mode)\n");
+    fprintf(stderr, "         -s                  cs2-core acts like a central station in slave mode to Mobile Station (default: master mode)\n");
     fprintf(stderr, "         -p <list>           track protocols in master mode, e.g. mm2,dcc (default if parameter not set: all)\n");
-    fprintf(stderr, "         -F <cs2|cs3>        mfx function symbol table (default: cs3)\n");
-    fprintf(stderr, "         -T                  timeout starting %s in sec - default %d sec\n", prg, MAX_UDP_BCAST_RETRY);
+    fprintf(stderr, "         -x <cs2|cs3>        mfx function symbol table (default: cs3)\n");
+    fprintf(stderr, "         -t <sec>            timeout starting %s in sec - default %d sec\n", prg, MAX_UDP_BCAST_RETRY);
     fprintf(stderr, "         -m                  doing MS1 workaround - default: don't do it\n");
     fprintf(stderr, "         -f                  running in foreground\n");
     fprintf(stderr, "         -v                  verbose output (in foreground)\n\n");

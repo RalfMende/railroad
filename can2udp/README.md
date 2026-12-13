@@ -23,8 +23,8 @@ startup and retained in memory. MS2 `loknamen`, `lokliste`, `lokinfo` and
 `maginfo`, and complete `loks` and `mags` responses use this snapshot.
 Changes made directly to the files become visible after a restart; newly
 registered mfx locomotives are added to the snapshot and persisted.
-For mfx function icons, `cs2-core -F cs2` selects the older CS2 mapping;
-`-F cs3` (the default) selects the CS3 2.61 Patch 2 mapping. In CS3 mode,
+For mfx function icons, `cs2-core -x cs2` selects the older CS2 mapping;
+`-x cs3` (the default) selects the CS3 2.61 Patch 2 mapping. In CS3 mode,
 the locomotive import is aborted with a syslog error if an icon number is 128
 or higher: its encoding alongside the momentary-function bit is not established.
 The selection affects newly imported locomotives, not existing configuration.
