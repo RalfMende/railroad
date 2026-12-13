@@ -84,13 +84,6 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
     if (l->spm) fprintf(file, " .spm=%u\n", l->spm);
     if (l->ft) fprintf(file, " .ft=0x%x\n", l->ft);
     if (l->mfxtype) fprintf(file, " .mfxtyp=%u\n", l->mfxtype);
-    if (!(mask & MS2FKT) && l->mfx_block_count) {
-	fprintf(file, " .blocks=");
-	for (i = 0; i < l->mfx_block_count && i < MAX_MFX_BLOCKS; i++)
-	    fprintf(file, "%s%u", i ? " " : "", l->mfx_blocks[i]);
-	fputc('\n', file);
-    }
-
     /* check for extended funktions */
     extended_present = 0;
     for (i = 16; i < MAX_LOCO_FUNCTIONS; i++)
@@ -126,6 +119,12 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
 	    if (l->function[i].forward) fprintf(file, " ..vorwaerts=0x%x\n", l->function[i].forward);
 	    if (l->function[i].backward) fprintf(file, " ..rueckwaerts=0x%x\n", l->function[i].backward);
 	}
+    }
+    if (!(mask & MS2FKT) && l->mfx_block_count) {
+	fprintf(file, " .blocks=");
+	for (i = 0; i < l->mfx_block_count && i < MAX_MFX_BLOCKS; i++)
+	    fprintf(file, "%s%u", i ? " " : "", l->mfx_blocks[i]);
+	fputc('\n', file);
     }
     if (l->intraction) fprintf(file, " .inTraktion=0x%08x\n", l->intraction);
 }

@@ -137,6 +137,8 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
         self.assertIn(".mfxuid=0x12345678", saved)
         self.assertIn("..typ=138", saved)
         self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
+        imported = saved[len(original):]
+        self.assertGreater(imported.index(" .blocks="), imported.rindex(" .funktionen"))
 
         self.inject_can_frame(discovery, verify)
         self.inject_can_frame(verify_response)
@@ -204,6 +206,28 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoWriting(LocoStateFixture, LibTestCase):
+    def test_blocks_follow_all_functions_when_serializing(self):
+        for extended, sound_block in ((False, 0), (True, 300)):
+            with self.subTest(extended=extended, sound_block=sound_block):
+                blocks = " .blocks=0 0 12 16 64 176 124 312 %d 0 0 0 0 0 0 0\n" % sound_block
+                functions = " .funktionen\n ..nr=0\n ..typ=1\n"
+                if extended:
+                    functions += " .funktionen_2\n ..nr=31\n ..typ=2\n"
+                with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+                    fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=0x4001\n"
+                             " .typ=mfx\n" + blocks + functions)
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+                self.assertTrue(core)
+                try:
+                    path = os.path.join(self.dir, "roundtrip.cs2")
+                    self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
+                    with open(path) as fp:
+                        output = fp.read()
+                    self.assertIn(blocks, output)
+                    self.assertGreater(output.index(blocks), output.rindex(" .funktionen"))
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
     @unittest.expectedFailure
     def test_momentary_function_duration_survives_roundtrip(self):
         # Chapter 8 specifies -1 for a momentary function.
