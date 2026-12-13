@@ -63,12 +63,6 @@ enum {
     CS2_CAN_RESPONSE_BIT = 1U << 16
 };
 
-/* Software versions used for compatibility, not specified by the protocol. */
-enum {
-    CS2_MASTER_SW_VERSION = 0x0206,
-    CS2_SLAVE_SW_VERSION = 0x0402
-};
-
 #define CS2_CAN_HASH_MASK		0x0000FFFFUL
 #define CS2_CAN_ID_HEADER_MASK		0xFFFF0000UL
 #define CS2_CAN_COMMAND_RESPONSE_MASK	((0xFFUL << CS2_CAN_COMMAND_SHIFT) | CS2_CAN_RESPONSE_BIT)
@@ -119,7 +113,7 @@ static void cs2_core_init_identity(struct cs2_core_t *core, uint32_t uid) {
     cs2_frame_init(core->bootloader_can_bound, CS2_CMD_BOOTLOADER_CAN_BOUND, 0, core->device_hash, 0);
     cs2_frame_init(core->member_ping, CS2_CMD_PING, 0, core->device_hash, 0);
     cs2_frame_ping_answer(core->master_ping_answer, core->device_hash, uid,
-			  CS2_MASTER_SW_VERSION, CS2_DEVICE_GUI);
+			  CS2_EMU_SW_VERSION, CS2_DEVICE_GUI);
 }
 /* config request name -> local config file */
 static char *cs2_configs[][2] = {
@@ -1471,7 +1465,7 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     struct itimerspec timer = { { PING_TIME, 0 }, { PING_TIME, 0 } };
 
     core->io = *io;
-    cs2_core_init_identity(core, DEVICE_UID);
+    cs2_core_init_identity(core, CS2_EMU_DEVICE_UID);
     core->config_dir = config_dir;
     core->event_fd = -1;
     core->cfg.state = CS2_STATE_INACTIVE;
@@ -1751,7 +1745,7 @@ int cs2_core_send_ping(struct cs2_core_t *core) {
 
 /*
  * Answer a CAN member ping in slave mode: the answer carries the response
- * bit, DLC 8, SW version 0x0402 and the device id 0xFFFF (CS2-GUI). It is
+ * bit, DLC 8, the emulated SW version and device id 0xFFFF (CS2-GUI). It is
  * queued for the CAN bus (paced, non-blocking) and sent to the UDP broadcast
  * destination and all connected TCP clients. Returns -1 if a frame could
  * not be sent.
@@ -1761,7 +1755,7 @@ int cs2_core_answer_ping(struct cs2_core_t *core) {
     int ret = 0;
 
     cs2_frame_ping_answer(netframe, core->device_hash, core->device_uid,
-			  CS2_SLAVE_SW_VERSION, CS2_DEVICE_GUI);
+			  CS2_EMU_SW_VERSION, CS2_DEVICE_GUI);
     if (core->io.can_enqueue(core->io.arg, netframe) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't queue CAN ping answer");
 	ret = -1;

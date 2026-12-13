@@ -25,7 +25,9 @@
 
 #include "gateway.h"
 
-#define DEVICE_UID 0x03CC8AC3U
+#define CS2_EMU_DEVICE_UID 0x03CC8AC3U
+/* Software version used for compatibility, not specified by the protocol. */
+#define CS2_EMU_SW_VERSION 0x0206
 
 void print_usage(char *prg);
 

@@ -180,7 +180,7 @@ class TestNativeCoreStart(LibTestCase):
             "0030234c000000000000000000",
             "0031234c08123456780206ffff",
             "0004234c068765432100010000",
-            "0031234c08123456780402ffff",
+            "0031234c08123456780206ffff",
         ))
         for _, peer in pairs:
             self.assertEqual(recv_exact(peer, len(expected)), expected)

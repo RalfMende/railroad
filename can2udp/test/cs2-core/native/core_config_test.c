@@ -41,7 +41,7 @@ static int test_start_tcp(void *arg, unsigned char *frame, int length) {
 int test_core_send_start_frames(int can, int udp, int tcp, uint8_t protocols) {
     struct test_start_fds fds = { can, udp, tcp };
     struct cs2_core_t core = { 0 };
-    cs2_core_init_identity(&core, DEVICE_UID);
+    cs2_core_init_identity(&core, CS2_EMU_DEVICE_UID);
     core.track_protocols = protocols;
     core.io.arg = &fds;
     core.io.can_enqueue = test_start_can;
