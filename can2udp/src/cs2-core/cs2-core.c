@@ -18,6 +18,7 @@
 #include "mfx.h"
 #include "read-cs2-config.h"
 #include "write-cs2-config.h"
+#include "cs2-can-protocol.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -58,25 +59,41 @@ static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 #define PING_TIME 10
 
 enum {
-    CS2_CMD_SYSTEM = 0x00,
-    CS2_CMD_PING = 0x18,
-    CS2_CMD_BOOTLOADER_CAN_BOUND = 0x1B,
-    CS2_CMD_CONFIG_REQUEST = 0x20,
-    CS2_CMD_CONFIG_STREAM = 0x21,
-    CS2_SYSTEM_TRACK_PROTOCOLS = 0x08,
-    CS2_TRACK_MM2 = 0x01,
-    CS2_TRACK_MFX = 0x02,
-    CS2_TRACK_DCC = 0x04,
-    CS2_TRACK_ALL = CS2_TRACK_MM2 | CS2_TRACK_MFX | CS2_TRACK_DCC,
-    CS2_DEVICE_GUI = 0xFFFF,
-    /* These software versions are compatibility values, not specification constants. */
+    CS2_CAN_COMMAND_SHIFT = 17,
+    CS2_CAN_RESPONSE_BIT = 1U << 16
+};
+
+/* Software versions used for compatibility, not specified by the protocol. */
+enum {
     CS2_MASTER_SW_VERSION = 0x0206,
     CS2_SLAVE_SW_VERSION = 0x0402
 };
 
+#define CS2_CAN_HASH_MASK		0x0000FFFFUL
+#define CS2_CAN_ID_HEADER_MASK		0xFFFF0000UL
+#define CS2_CAN_COMMAND_RESPONSE_MASK	((0xFFUL << CS2_CAN_COMMAND_SHIFT) | CS2_CAN_RESPONSE_BIT)
+#define CS2_CAN_HASH_HIGH_MASK		0x0000FF00UL
+#define CS2_CAN_COMMAND_ID(command)	((command) << CS2_CAN_COMMAND_SHIFT)
+
+enum {
+    CS2_CAN_SYSTEM_REQUEST = CS2_CAN_COMMAND_ID(CS2_CMD_SYSTEM),
+    CS2_CAN_PING_REQUEST = CS2_CAN_COMMAND_ID(CS2_CMD_PING),
+    CS2_CAN_PING_RESPONSE = CS2_CAN_PING_REQUEST | CS2_CAN_RESPONSE_BIT,
+    CS2_CAN_CONFIG_REQUEST = CS2_CAN_COMMAND_ID(CS2_CMD_CONFIG_REQUEST),
+    CS2_CAN_CONFIG_STREAM = CS2_CAN_COMMAND_ID(CS2_CMD_CONFIG_STREAM)
+};
+
+/* Existing compatibility signatures, not commands defined by the spec. */
+enum {
+    CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX = 0x4700,
+    CS2_LEGACY_COPY_TRIGGER_HASH = 0xAF7E,
+    CS2_LEGACY_MS1_MONITOR_HEADER = 0x0C000000
+};
+
 static void cs2_frame_init(unsigned char *frame, unsigned int command, int response,
 			   uint16_t hash, unsigned char dlc) {
-    uint32_t canid = htonl(((uint32_t)command << 17) | ((uint32_t)response << 16) | hash);
+    uint32_t canid = htonl(CS2_CAN_COMMAND_ID((uint32_t)command) |
+			   (response ? CS2_CAN_RESPONSE_BIT : 0) | hash);
 
     memset(frame, 0, CAN_ENCAP_SIZE);
     memcpy(frame, &canid, sizeof(canid));
@@ -1630,11 +1647,11 @@ int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols) {
 	end = strchr(text, ',');
 	len = end ? (size_t)(end - text) : strlen(text);
 	if (len == 3 && strncasecmp(text, "mm2", len) == 0)
-	    mask |= CS2_TRACK_MM2;
+	    mask |= CS2_PROT_MM2;
 	else if (len == 3 && strncasecmp(text, "mfx", len) == 0)
-	    mask |= CS2_TRACK_MFX;
+	    mask |= CS2_PROT_MFX;
 	else if (len == 3 && strncasecmp(text, "dcc", len) == 0)
-	    mask |= CS2_TRACK_DCC;
+	    mask |= CS2_PROT_DCC;
 	else
 	    return -1;
 	text = end ? end + 1 : NULL;
@@ -1654,8 +1671,8 @@ int cs2_core_send_start_frames(struct cs2_core_t *core) {
 
     cs2_frame_init(frame, CS2_CMD_SYSTEM, 0, core->device_hash, 6);
     /* Target UID 0 addresses all devices. */
-    frame[9] = CS2_SYSTEM_TRACK_PROTOCOLS;
-    frame[10] = core->track_protocols ? core->track_protocols : CS2_TRACK_ALL;
+    frame[9] = CS2_SUBCMD_SET_TRACK_PROTOCOLS;
+    frame[10] = core->track_protocols ? core->track_protocols : CS2_PROT_ALL;
     if (core->io.can_enqueue(core->io.arg, frame) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't enable track protocols");
 	return -1;
@@ -2676,13 +2693,13 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     memcpy(&canid, netframe, 4);
     canid = ntohl(canid);
 
-    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8)
+    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8)
 	for (pending = core->loknamen_requests; pending; pending = pending->next)
-	    if (pending->hash == (canid & 0xffff) && pending->source == src &&
+	    if (pending->hash == (canid & CS2_CAN_HASH_MASK) && pending->source == src &&
 		(src != CS2_SRC_TCP || pending->tcp_socket == tcp_socket))
 		break;
 
-    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8 &&
+    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8 &&
 	(!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
 	cs2_core_is_ms2_version_request(&netframe[5])) {
 	syslog(LOG_NOTICE, "%s: MS2 version request %.8s is not supported\n",
@@ -2693,8 +2710,8 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     /* frames from the CAN bus: a config change broadcast from a CAN member
        triggers a config data stream to all TCP clients */
     if (src == CS2_SRC_CAN) {
-	if (!core->slave && (canid & 0x01FF0000UL) == 0x00000000UL &&
-	    netframe[4] == 7 && netframe[9] == 0x09) {
+	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_SYSTEM_REQUEST &&
+	    netframe[4] == 7 && netframe[9] == CS2_SUBCMD_SET_MFX_REGISTRATION_COUNTER) {
 	    uint16_t session = ((uint16_t)netframe[10] << 8) | netframe[11];
 	    if (cs2_core_store_session(core, session) < 0) {
 		syslog(LOG_ERR, "%s: can't persist MFX session %u\n",
@@ -2702,14 +2719,14 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    } else {
 		core->mfx_session = session;
 		memcpy(reply, netframe, CAN_ENCAP_SIZE);
-		reply[1] |= 1;
+		reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
 		cs2_core_send_can_response(core, reply);
 	    }
 	}
 	cs2_core_update_loco(core, canid, netframe);
 	cs2_core_update_status(core, canid, netframe);
 	mfx_handle_frame(core, canid, netframe);
-	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL &&
+	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST &&
 	    netframe[4] == 8) {
 	    char name[9];
 	    memcpy(name, &netframe[5], 8);
@@ -2719,14 +2736,16 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		return;
 	    }
 	}
-	if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
+	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8) {
 	    if ((!pending || (pending->kind != CS2_INFO_NAME1 && pending->kind != CS2_INFO_NAME2)) &&
 		memcmp(&netframe[5], "lokliste", 8) == 0)
 		cs2_core_handle_lokliste(core, canid, src, tcp_socket, netframe);
 	    else
 		cs2_core_handle_loknamen(core, canid, src, tcp_socket, netframe);
 	}
-	if (((canid & 0x1FFFF00UL) == 0x0434700UL) && (netframe[4] == 8)) {
+	if ((canid & (CS2_CAN_COMMAND_RESPONSE_MASK | CS2_CAN_HASH_HIGH_MASK)) ==
+	    (CS2_CAN_CONFIG_STREAM | CS2_CAN_RESPONSE_BIT | CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX) &&
+	    netframe[4] == 8) {
 	    uint8_t fill = canid & 0xFF;
 	    int *clients;
 	    int count;
@@ -2740,7 +2759,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		syslog(LOG_ERR, "%s: failed to send config change stream for %s\n", __func__, config_name);
 	    return;
 	}
-	if ((canid & 0xFFFF0000UL) == 0x00300000UL) {
+	if ((canid & CS2_CAN_ID_HEADER_MASK) == CS2_CAN_PING_REQUEST) {
 	    if (core->slave && netframe[4] == 0) {
 		if (core->cfg.verbose)
 		    printf("                received CAN ping\n");
@@ -2752,7 +2771,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	return;
     }
 
-    if (!core->slave && (canid & 0x01FF0000UL) == 0x00400000UL && netframe[4] == 8) {
+    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8) {
 	int known = memcmp(&netframe[5], "loknamen", 8) == 0 ||
 	    memcmp(&netframe[5], "lokinfo\0", 8) == 0 ||
 	    memcmp(&netframe[5], "maginfo\0", 8) == 0;
@@ -2767,8 +2786,8 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	}
     }
 
-    switch (canid & 0xFFFF0000UL) {
-    case (0x00300000UL):
+    switch (canid & CS2_CAN_ID_HEADER_MASK) {
+    case CS2_CAN_PING_REQUEST:
 	/* slave mode: answer CAN member pings on CAN, UDP and all TCP clients */
 	if (core->slave && netframe[4] == 0) {
 	    if (core->cfg.verbose)
@@ -2776,7 +2795,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    cs2_core_answer_ping(core);
 	}
 	break;
-    case (0x00310000UL):	/* CAN ping */
+    case CS2_CAN_PING_RESPONSE:
 	if (src == CS2_SRC_TCP) {
 	    /* looking for CAN member ping answer */
 	    print_can_frame(NET_TCP_FORMAT_STRG, netframe, core->cfg.verbose);
@@ -2839,7 +2858,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    }
 	}
 	break;
-    case (0x00400000UL):	/* config data */
+    case CS2_CAN_CONFIG_REQUEST:
 	if (src == CS2_SRC_TCP && core->slave)
 	    break;
 	if (netframe[4] != 8) {
@@ -2848,7 +2867,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	}
 	if (src == CS2_SRC_UDP) {
 	    /* check for initiated config request */
-	    if (canid == 0x0040af7e) {
+	    if (canid == (CS2_CAN_CONFIG_REQUEST | CS2_LEGACY_COPY_TRIGGER_HASH)) {
 		if (core->cfg.verbose)
 		    printf("copy config request\n");
 		syslog(LOG_NOTICE, "%s %d: copy config request\n", __func__, __LINE__);
@@ -2860,9 +2879,9 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		break;
 	}
 	memcpy(reply, netframe, CAN_ENCAP_SIZE);
-	reply[1] |= 1;
+	reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
 	/* check for special copy request */
-	if (canid == 0x0040af7e) {
+	if (canid == (CS2_CAN_CONFIG_REQUEST | CS2_LEGACY_COPY_TRIGGER_HASH)) {
 	    reply[4] = 4;
 	    strcpy((char *)&reply[5], "copy");
 	    if (core->io.tcp_send(core->io.arg, tcp_socket, reply, CAN_ENCAP_SIZE) < 0)
@@ -2946,12 +2965,12 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    break;
 	}
 	break;
-    case (0x00420000UL):
+    case CS2_CAN_CONFIG_STREAM:
 	if (src == CS2_SRC_TCP) {
 	    /* check for bordcast config change: DLC = 7 */
 	    if (netframe[4] == 7 &&
 		(!(core->cfg.start || core->cfg.stream) ||
-		 core->cfg.stream_hash == (canid & 0xFFFF))) {
+		 core->cfg.stream_hash == (canid & CS2_CAN_HASH_MASK))) {
 		/* TODO */
 		syslog(LOG_NOTICE, "%s: broadcast config change", __func__);
 		if (!core->cfg.dir) {
@@ -2968,7 +2987,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	break;
 	/* fake cyclic MS1 slave monitoring response: the modified frame
 	   is forwarded by the gateway */
-    case (0x0C000000UL):
+    case CS2_LEGACY_MS1_MONITOR_HEADER:
 	if (src == CS2_SRC_TCP && core->ms1_workaround)
 	    netframe[5] = 0x03;
 	break;

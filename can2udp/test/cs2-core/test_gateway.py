@@ -271,8 +271,8 @@ class TestServiceBuilds(unittest.TestCase):
         if not shutil.which("make"):
             self.skipTest("make is required to test the service builds")
         src = os.path.join(native_support.BUILD, "build-src")
-        shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("*.o", "can2lan"))
-        subprocess.run(["make", "-C", src, "-j2", "can2lan", "cs2-core"],
+        shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("*.o", "can2lan", "s88can"))
+        subprocess.run(["make", "-C", src, "-j2", "can2lan", "cs2-core", "s88can"],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         legacy = subprocess.run([os.path.join(src, "can2lan"), "-h"],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
@@ -301,6 +301,16 @@ class TestNativeGateway(unittest.TestCase):
         client.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             client.recv(1)
+
+    def test_ms1_workaround_only_changes_matching_tcp_frames(self):
+        gw = Gateway(self, args=("-m",))
+        self.assertEqual(gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        client = gw.connect()
+        for canid, expected_data in ((0x0C001234, b"\x03"), (0x0C011234, b"\x01")):
+            with self.subTest(canid=canid):
+                client.sendall(frame_to_net(canid | CAN_EFF_FLAG, b"\x01", 1))
+                expected = frame_to_net(canid | CAN_EFF_FLAG, expected_data, 1)
+                self.assertEqual(gw.bus_recv(), frame_to_can(expected))
 
     def test_udp_burst_is_paced_without_loss(self):
         count = 40

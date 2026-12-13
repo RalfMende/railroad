@@ -9,6 +9,7 @@
 
 #include "mfx.h"
 #include "cs2-core-internal.h"
+#include "cs2-can-protocol.h"
 #include "mfx-symbols-cs2.h"
 #include "mfx-symbols-cs3.h"
 
@@ -118,7 +119,7 @@ static int mfx_send_verify(struct cs2_core_t *core) {
     memcpy(data, &uid, sizeof(uid));
     data[4] = (unsigned char)(core->mfx->active->sid >> 8);
     data[5] = (unsigned char)core->mfx->active->sid;
-    if (mfx_send(core, 0x03, 6, data) < 0)
+    if (mfx_send(core, CS2_CMD_MFX_VERIFY, 6, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_VERIFY;
     return 0;
@@ -131,7 +132,7 @@ static int mfx_send_bind(struct cs2_core_t *core) {
     memcpy(data, &uid, sizeof(uid));
     data[4] = (unsigned char)(core->mfx->active->sid >> 8);
     data[5] = (unsigned char)core->mfx->active->sid;
-    if (mfx_send(core, 0x02, 6, data) < 0)
+    if (mfx_send(core, CS2_CMD_MFX_BIND, 6, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_BIND;
     return 0;
@@ -145,7 +146,7 @@ static int mfx_send_write_config(struct cs2_core_t *core) {
     data[5] = 0;
     data[6] = 0x03;
     data[7] = 0x80;
-    if (mfx_send(core, 0x08, 8, data) < 0)
+    if (mfx_send(core, CS2_CMD_WRITE_CONFIG, 8, data) < 0)
 	return -1;
     core->mfx->stage = CS2_MFX_WAIT_WRITE;
     return 0;
@@ -164,7 +165,7 @@ static int mfx_send_read_config(struct cs2_core_t *core, uint16_t cv, uint8_t in
     data[4] = (unsigned char)(cv_index >> 8);
     data[5] = (unsigned char)cv_index;
     data[6] = 4;
-    if (mfx_send(core, 0x07, 7, data) < 0)
+    if (mfx_send(core, CS2_CMD_READ_CONFIG, 7, data) < 0)
 	return -1;
     core->mfx->read_cv = cv;
     core->mfx->read_index = index;
@@ -516,7 +517,7 @@ void mfx_handle_frame(struct cs2_core_t *core, uint32_t canid,
 
     if (!core->mfx || core->slave)
 	return;
-    if (command == 0x01 && (canid & 0x10000) && frame[4] == 5 &&
+    if (command == CS2_CMD_LOCO_DISCOVERY && (canid & 0x10000) && frame[4] == 5 &&
 	(frame[9] == 32 || frame[9] == 96)) {
 	memcpy(&uid, &frame[5], sizeof(uid));
 	mfx_enqueue(core, ntohl(uid));
@@ -526,7 +527,7 @@ void mfx_handle_frame(struct cs2_core_t *core, uint32_t canid,
     /* Discovery and programming responses can have different sender hashes. */
     if (!active || !(canid & 0x10000))
 	return;
-    if (command == 0x02 && core->mfx->stage == CS2_MFX_WAIT_BIND &&
+    if (command == CS2_CMD_MFX_BIND && core->mfx->stage == CS2_MFX_WAIT_BIND &&
 	frame[4] == 6) {
 	memcpy(&uid, &frame[5], sizeof(uid));
 	sid = ((uint16_t)frame[9] << 8) | frame[10];
@@ -536,7 +537,7 @@ void mfx_handle_frame(struct cs2_core_t *core, uint32_t canid,
 	}
 	return;
     }
-    if (command == 0x03 && core->mfx->stage == CS2_MFX_WAIT_VERIFY &&
+    if (command == CS2_CMD_MFX_VERIFY && core->mfx->stage == CS2_MFX_WAIT_VERIFY &&
 	(frame[4] == 6 || frame[4] == 7)) {
 	memcpy(&uid, &frame[5], sizeof(uid));
 	sid = ((uint16_t)frame[9] << 8) | frame[10];
@@ -565,7 +566,7 @@ void mfx_handle_frame(struct cs2_core_t *core, uint32_t canid,
 	    mfx_finish(core, 0);
 	return;
     }
-    if (command == 0x08 && core->mfx->stage == CS2_MFX_WAIT_WRITE &&
+    if (command == CS2_CMD_WRITE_CONFIG && core->mfx->stage == CS2_MFX_WAIT_WRITE &&
 	frame[4] == 8) {
 	uint32_t loc_id;
 	memcpy(&loc_id, &frame[5], sizeof(loc_id));
@@ -581,7 +582,7 @@ void mfx_handle_frame(struct cs2_core_t *core, uint32_t canid,
 	core->mfx->read_after_ms = 0;
 	return;
     }
-    if (command == 0x07 && (core->mfx->stage == CS2_MFX_READING))
+    if (command == CS2_CMD_READ_CONFIG && (core->mfx->stage == CS2_MFX_READING))
 	mfx_handle_read(core, frame);
 }
 
