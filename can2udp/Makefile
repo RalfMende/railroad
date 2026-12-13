@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=can2udp
-PKG_RELEASE:=2.62.3
+PKG_RELEASE:=2.62.4
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -156,33 +156,32 @@ endef
 
 define Package/can2udp/preinst
 #!/bin/sh
-	old_list="$${IPKG_INSTROOT}/usr/lib/opkg/info/can2udp.list"
-	config_dir="$${IPKG_INSTROOT}/www/config"
-	backup_dir="$${IPKG_INSTROOT}/var/lib/can2udp/config-upgrade"
-	if [ -f "$$old_list" ] && [ -d "$$config_dir" ]; then
-		umask 077
-		mkdir -p "$${IPKG_INSTROOT}/var/lib/can2udp" || exit 1
-		if ! mkdir "$$backup_dir"; then
-			echo "Cannot create configuration upgrade backup: $$backup_dir" >&2
-			exit 1
-		fi
-		: > "$$backup_dir/manifest" || exit 1
-		while IFS= read -r path || [ -n "$$path" ]; do
-			case "$$path" in
-				/www/config/*) relative=$${path#/www/config/} ;;
-				*) continue ;;
-			esac
-			case "$$relative" in
-				""|.|..|../*|*/..|*/../*) echo "Invalid configuration path: $$path" >&2; exit 1 ;;
-			esac
-			source="$$config_dir/$$relative"
-			if [ -f "$$source" ] || [ -L "$$source" ]; then
-				mkdir -p "$$backup_dir/files/$$(dirname "$$relative")" || exit 1
-				cp -a "$$source" "$$backup_dir/files/$$relative" || exit 1
-				printf '%s\n' "$$relative" >> "$$backup_dir/manifest" || exit 1
+	install_root="$${IPKG_INSTROOT:-$${PKG_ROOT%/}}"
+	old_list="$$install_root/usr/lib/opkg/info/can2udp.list"
+	config_dir="$$install_root/www/config"
+	if [ -f "$$old_list" ]; then
+		if grep -Eq '^/www/config(/|$$)' "$$old_list"; then
+			# opkg otherwise removes obsolete package files before postinst.
+			if [ -d "$$config_dir" ]; then
+				backups=$$(find "$$config_dir" \( -type f -o -type l \) -name '*-opkg.backup' -print) || exit 1
+				if [ -n "$$backups" ]; then
+					echo "Existing opkg configuration backup; refusing to overwrite: $$backups" >&2
+					exit 1
+				fi
 			fi
-		done < "$$old_list"
-		: > "$$backup_dir/ready" || exit 1
+			if [ -L "$$old_list" ]; then
+				echo "Cannot update symbolic-link package file list: $$old_list" >&2
+				exit 1
+			fi
+			temp=$$(mktemp "$$old_list.XXXXXX") || exit 1
+			trap 'rm -f "$$temp"' EXIT
+			cp -p "$$old_list" "$$temp" || exit 1
+			sed -e '/^\/www\/config\//d' -e '/^\/www\/config$$/d' "$$old_list" > "$$temp" || exit 1
+			mv "$$temp" "$$old_list" || exit 1
+		else
+			status=$$?
+			[ "$$status" -eq 1 ] || exit "$$status"
+		fi
 	fi
 endef
 
@@ -244,8 +243,8 @@ define Package/can2udp/postinst
 			rm -f "$$config_dir/config" || exit 1; \
 		fi; \
 	fi; \
-	failed=$$(find "$$config_dir" \( -type d ! -exec chmod a+x {} \; -o \
-		-type f ! -exec chmod a+r {} \; \) -print) || exit 1; \
+	failed=$$(find "$$config_dir" \( -type d ! -perm -111 ! -exec chmod a+x {} \; -o \
+		-type f ! -perm -444 ! -exec chmod a+r {} \; \) -print) || exit 1; \
 	if [ -n "$$failed" ]; then \
 		echo "Could not update configuration permissions: $$failed" >&2; exit 1; \
 	fi

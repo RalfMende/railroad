@@ -121,15 +121,20 @@ class TestPackageServices(unittest.TestCase):
                 (info / "can2udp.list").write_text(
                     "/www/config/lokomotive.cs2\n/www/config/status.sr2\n"
                     "/www/config/gleisbilder/seite mit leerzeichen.cs2\n"
-                    "/www/config/missing.cs2\n/etc/init.d/can2lan\n")
+                    "/www/config/missing.cs2\n/etc/init.d/can2lan\n"
+                    "/www/config-other/keep.cs2\n")
                 preinst = root / "preinst"
                 preinst.write_text(self.emit_hook(root, "preinst"))
+                originals = {name: (root / "www/config" / name).stat().st_ino
+                             for name in ("lokomotive.cs2", "status.sr2",
+                                          "gleisbilder/seite mit leerzeichen.cs2")}
                 result = subprocess.run(["sh", str(preinst), "upgrade", "2.62.2"],
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for name in ("lokomotive.cs2", "status.sr2",
-                             "gleisbilder/seite mit leerzeichen.cs2"):
-                    (root / "www/config" / name).unlink()
+                self.assertEqual((info / "can2udp.list").read_text(),
+                                 "/etc/init.d/can2lan\n/www/config-other/keep.cs2\n")
+                for name, inode in originals.items():
+                    self.assertEqual((root / "www/config" / name).stat().st_ino, inode)
             for attempt in range(repeat):
                 result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
                 if attempt < repeat - 1:
@@ -163,7 +168,7 @@ class TestPackageServices(unittest.TestCase):
         result, _, _, _ = self.run_postinst(repeat=2, verify=verify)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_upgrade_restores_previous_package_files_before_installing_defaults(self):
+    def test_upgrade_retains_previous_package_files_before_installing_defaults(self):
         def verify(root):
             config = root / "www/config"
             for name in ("lokomotive.cs2", "status.sr2",
@@ -174,28 +179,45 @@ class TestPackageServices(unittest.TestCase):
         result, _, _, _ = self.run_postinst(upgrade=True, verify=verify)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_preinst_refuses_to_overwrite_an_unfinished_upgrade_backup(self):
+    def test_preinst_refuses_to_overwrite_existing_opkg_backup(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
             (root / "rules.mk").touch()
             (root / "include/package.mk").touch()
             (root / "www/config").mkdir(parents=True)
-            (root / "www/config/lokomotive.cs2").write_text("first configuration\n")
+            (root / "www/config/lokomotive.cs2").write_text("configuration\n")
+            backup = root / "www/config/lokomotive.cs2-opkg.backup"
+            backup.write_text("existing backup\n")
             info = root / "usr/lib/opkg/info"
             info.mkdir(parents=True)
             (info / "can2udp.list").write_text("/www/config/lokomotive.cs2\n")
             hook = root / "preinst"
             hook.write_text(self.emit_hook(root, "preinst"))
             env = dict(os.environ, IPKG_INSTROOT=str(root))
-            first = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
-            self.assertEqual(first.returncode, 0, first.stderr)
-            (root / "www/config/lokomotive.cs2").write_text("later configuration\n")
-            second = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
-            self.assertNotEqual(second.returncode, 0)
-            self.assertIn("Cannot create configuration upgrade backup", second.stderr)
-            backup = root / "var/lib/can2udp/config-upgrade/files/lokomotive.cs2"
-            self.assertEqual(backup.read_text(), "first configuration\n")
+            result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Existing opkg configuration backup", result.stderr)
+            self.assertEqual(backup.read_text(), "existing backup\n")
+            self.assertEqual((info / "can2udp.list").read_text(), "/www/config/lokomotive.cs2\n")
+            self.assertEqual((root / "www/config/lokomotive.cs2").read_text(), "configuration\n")
+
+    def test_preinst_uses_opkg_root_when_instroot_is_unset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "include").mkdir()
+            (root / "rules.mk").touch()
+            (root / "include/package.mk").touch()
+            info = root / "usr/lib/opkg/info"
+            info.mkdir(parents=True)
+            (info / "can2udp.list").write_text("/www/config/lokomotive.cs2\n/etc/init.d/cs2-core\n")
+            hook = root / "preinst"
+            hook.write_text(self.emit_hook(root, "preinst"))
+            env = dict(os.environ, PKG_ROOT=str(root) + "/")
+            env.pop("IPKG_INSTROOT", None)
+            result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((info / "can2udp.list").read_text(), "/etc/init.d/cs2-core\n")
 
     def test_copy_does_not_replace_a_broken_symlink(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -252,7 +274,7 @@ class TestPackageServices(unittest.TestCase):
         self.assertIn("lokomotive.cs2", result.stderr)
         self.assertEqual(calls, [])
 
-    def test_repeated_install_repairs_self_link_without_recreating_it(self):
+    def test_repeated_install_removes_self_link_without_recreating_it(self):
         def verify(root):
             for name in ("www/betatest/cs2", "betatest/cs2"):
                 self.assertTrue((root / name).is_symlink())
