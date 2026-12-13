@@ -99,7 +99,7 @@ struct cs2_core_t {
     unsigned char master_ping_answer[CAN_ENCAP_SIZE];
     enum cs2_mfx_symbol_set mfx_symbol_set; /* -x: CS3 by default */
     uint8_t track_protocols;		/* -p: zero selects the default (all protocols) */
-    int slave;				/* -s: slave mode - answer CAN member pings, don't send them */
+    int slave;				/* -s: slave mode */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */
     int event_fd;			/* core event descriptor, -1 if none */
 };
@@ -121,8 +121,6 @@ void cs2_core_close(struct cs2_core_t *core);
 int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols);
 int cs2_core_send_start_frames(struct cs2_core_t *core);
 int cs2_core_send_ping(struct cs2_core_t *core);
-/* answer a CAN member ping in slave mode: queued for CAN, sent to UDP and all TCP clients */
-int cs2_core_answer_ping(struct cs2_core_t *core);
 int cs2_core_copy_config(struct cs2_core_t *core);
 /* logically process a received 13-byte frame: answer requests (config data, pings).
    Forwarding the frame is the gateway's job. */

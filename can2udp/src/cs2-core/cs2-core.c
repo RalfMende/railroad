@@ -114,7 +114,7 @@ static void cs2_core_init_identity(struct cs2_core_t *core, uint32_t uid) {
     cs2_frame_init(core->bootloader_can_bound, CS2_CMD_BOOTLOADER_CAN_BOUND, 0, core->device_hash, 0);
     cs2_frame_init(core->member_ping, CS2_CMD_PING, 0, core->device_hash, 0);
     cs2_frame_ping_answer(core->master_ping_answer, core->device_hash, uid,
-			  CS2_EMU_SW_VERSION, CS2_DEVICE_GUI);
+			  CS2_EMU_SW_VERSION, CS2_DEVICE_GUI_MASTER);
 }
 /* config request name -> local config file */
 static char *cs2_configs[][2] = {
@@ -949,7 +949,7 @@ static void cs2_core_update_loco(struct cs2_core_t *core, uint32_t canid, unsign
  * preserved. The config clone state machine starts inactive.
  * Master mode: the 60113 start frame is sent to CAN, UDP and TCP first and
  * the periodic CAN member ping timer (PING_TIME seconds) is armed. Slave
- * mode: neither happens - the core only answers pings. Returns -1 if paths
+ * mode: neither happens. Returns -1 if paths
  * are too long, start frames could not be sent, or the timer could not start.
  */
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir) {
@@ -1231,42 +1231,6 @@ int cs2_core_send_ping(struct cs2_core_t *core) {
 }
 
 /*
- * Answer a CAN member ping in slave mode: the answer carries the response
- * bit, DLC 8, the emulated SW version and device id 0xFFFF (CS2-GUI). It is
- * queued for the CAN bus (paced, non-blocking) and sent to the UDP broadcast
- * destination and all connected TCP clients. Returns -1 if a frame could
- * not be sent.
- */
-int cs2_core_answer_ping(struct cs2_core_t *core) {
-    unsigned char netframe[CAN_ENCAP_SIZE];
-    int ret = 0;
-
-    cs2_frame_ping_answer(netframe, core->device_hash, core->device_uid,
-			  CS2_EMU_SW_VERSION, CS2_DEVICE_GUI);
-    if (core->io.can_enqueue(core->io.arg, netframe) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't queue CAN ping answer");
-	ret = -1;
-    } else {
-	print_can_frame(CAN_FORMAT_STRG, netframe, core->cfg.verbose);
-    }
-    if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
-	fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN ping answer) error:", strerror(errno));
-	ret = -1;
-    } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, netframe, core->cfg.verbose);
-    }
-    if (core->io.tcp_send_all(core->io.arg, netframe, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send TCP ping answer");
-	ret = -1;
-    } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, netframe, core->cfg.verbose);
-    }
-    if (core->cfg.verbose)
-	printf("                replied CAN ping (slave)\n");
-    return ret;
-}
-
-/*
  * Start cloning the config from a connected CAN member: request the first
  * config file (lokomotive.cs2) via its TCP connection; the answer is
  * received as config data stream by the core, which then
@@ -1524,15 +1488,9 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    free(data);
 	    return;
 	}
-	if ((canid & CS2_CAN_ID_HEADER_MASK) == CS2_CAN_PING_REQUEST) {
-	    if (core->slave && netframe[4] == 0) {
-		if (core->cfg.verbose)
-		    printf("                received CAN ping\n");
-		cs2_core_answer_ping(core);
-	    } else if (netframe[4] == 0) {
-		cs2_response_can(core, core->master_ping_answer);
-	    }
-	}
+	if (!core->slave && (canid & CS2_CAN_ID_HEADER_MASK) == CS2_CAN_PING_REQUEST &&
+	    netframe[4] == 0)
+	    cs2_response_can(core, core->master_ping_answer);
 	return;
     }
 
@@ -1552,14 +1510,6 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     }
 
     switch (canid & CS2_CAN_ID_HEADER_MASK) {
-    case CS2_CAN_PING_REQUEST:
-	/* slave mode: answer CAN member pings on CAN, UDP and all TCP clients */
-	if (core->slave && netframe[4] == 0) {
-	    if (core->cfg.verbose)
-		printf("                received CAN ping\n");
-	    cs2_core_answer_ping(core);
-	}
-	break;
     case CS2_CAN_PING_RESPONSE:
 	if (src == CS2_SRC_TCP) {
 	    /* looking for CAN member ping answer */
@@ -1594,7 +1544,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		enum {
 		    EMULATED_MEMBER_HASH = 0x634A,
 		    EMULATED_MEMBER_VERSION = 0x0402,
-		    EMULATED_MEMBER_TYPE = 0xFFF0,
+		    EMULATED_MEMBER_TYPE = CS2_DEVICE_GUI_SLAVE,
 		    EMULATED_GFP_HASH = 0x634B,
 		    EMULATED_GFP_VERSION = 0x0344,
 		    EMULATED_GFP_TYPE = 0x0000,

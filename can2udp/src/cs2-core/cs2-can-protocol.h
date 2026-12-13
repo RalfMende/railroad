@@ -60,7 +60,8 @@ enum cs2_device_type {
     CS2_DEVICE_CONNECT_6021 = 0x0020,
     CS2_DEVICE_MS2 = 0x0030,
     CS2_DEVICE_WIRELESS = 0xFFE0,
-    CS2_DEVICE_GUI = 0xFFFF
+    CS2_DEVICE_GUI_SLAVE = 0xFFF0, /* observed CS2 slave; not in chapter 6 */
+    CS2_DEVICE_GUI_MASTER = 0xFFFF
 };
 
 #endif

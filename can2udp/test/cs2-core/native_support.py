@@ -39,9 +39,6 @@ M_GLEISBOX_ALL_PROTO_ENABLE = bytes.fromhex("00004b0f060000000008070000")
 # command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0
 M_SOFTWARE_VERSION_REQUEST_MEMBER_PING = bytes.fromhex("00304b0f000000000000000000")
 M_MASTER_PING_ANSWER = bytes.fromhex("00314b0f0803cc8ac30206ffff")
-# ping answer of the slave mode:
-# response bit set, DLC 8, core UID, SW version 0x0206, device id 0xFFFF (CS2-GUI)
-M_CAN_PING_ANSWER = bytes.fromhex("00314b0f0803cc8ac30206ffff")
 # command 0x1B "Bootloader CAN gebunden" (service), sent with every periodic
 # ping in master mode
 M_BOOTLOADER_CAN_BOUND = bytes.fromhex("00364b0f000000000000000000")

@@ -125,8 +125,6 @@ int test_core_identity_frames(uint32_t uid, int can, int udp, int tcp) {
 	return -1;
     cs2_core_handle_frame(&core, CS2_SRC_CAN, -1, discovery);
     mfx_close(&core);
-    if (cs2_core_answer_ping(&core) < 0)
-	return -1;
     return 0;
 }
 

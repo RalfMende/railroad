@@ -542,9 +542,9 @@ class TestNativeBroadcastGateway(unittest.TestCase):
         gw = Gateway(self, args=("-k",), config_dir=config_dir)
         self.assertIsNotNone(gw.bus_recv())
         client = gw.connect()
-        client.sendall(M_CAN_PING_ANSWER)
+        client.sendall(M_MASTER_PING_ANSWER)
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("00404b0f08") + b"loks\0\0\0\0")
-        self.assertEqual(gw.bus_recv(), frame_to_can(M_CAN_PING_ANSWER))
+        self.assertEqual(gw.bus_recv(), frame_to_can(M_MASTER_PING_ANSWER))
 
         content = b"[lokomotive]\n .name=copied\n"
         frames = model_config_stream(content, 0x00424B0F)
