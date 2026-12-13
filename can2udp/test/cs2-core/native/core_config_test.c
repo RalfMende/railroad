@@ -14,7 +14,8 @@ int test_config_send_stream(char *filename, char *dir, uint32_t canid, int *sock
 }
 
 int test_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *frame) {
-    return cs2_config_reassemble(config_data, frame, test_tcp_send, NULL);
+    return cs2_config_reassemble(config_data, frame, test_tcp_send, NULL,
+				 cs2_core_config_copy_next);
 }
 
 struct test_start_fds {

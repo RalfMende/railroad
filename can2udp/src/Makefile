@@ -83,18 +83,20 @@ cs2-core/%.o: cs2-core/%.c
 .PHONY: cs2-core
 cs2-core: cs2-core/cs2-core
 
-cs2-core/cs2-core: crc-ccitt.o cs2-core/read-cs2-config.o cs2-core/write-cs2-config.o cs2-core/gio.o cs2-core/cs2-core.o cs2-core/mfx.o cs2-core/gateway.o
+cs2-core/cs2-core: crc-ccitt.o cs2-core/read-cs2-config.o cs2-core/write-cs2-config.o cs2-core/gio.o cs2-core/cs2-core.o cs2-core/cs2-config-stream.o cs2-core/mfx.o cs2-core/gateway.o
 	$(CC) $(CFLAGS) -o $@ $^ -lz
 
 cs2-core/gio.o cs2-core/gateway.o cs2-core/cs2-core.o cs2-core/mfx.o: cs2-core/gateway.h
 cs2-core/gateway.o cs2-core/cs2-core.o cs2-core/mfx.o: cs2-core/cs2-core.h
 cs2-core/cs2-core.o cs2-core/mfx.o: cs2-core/cs2-core-internal.h cs2-core/mfx.h
 cs2-core/cs2-core.o cs2-core/mfx.o: cs2-core/cs2-can-protocol.h
+cs2-core/cs2-core.o cs2-core/cs2-config-stream.o: cs2-core/cs2-config-stream.h
+cs2-core/cs2-config-stream.o: cs2-core/cs2-core-internal.h cs2-core/cs2-can-protocol.h cs2-core/read-cs2-config.h cs2-core/cs2-config.h cs2-core/gateway.h cs2-core/cs2-core.h
 cs2-core/mfx.o: cs2-core/mfx-symbols-cs2.h cs2-core/mfx-symbols-cs3.h
 cs2-core/cs2-core.o cs2-core/mfx.o cs2-core/read-cs2-config.o: cs2-core/read-cs2-config.h cs2-core/cs2-config.h Makefile
 cs2-core/cs2-core.o cs2-core/write-cs2-config.o: cs2-core/write-cs2-config.h cs2-core/cs2-config.h Makefile
 cs2-core/write-cs2-config.o: cs2-core/cs2-core-internal.h cs2-core/cs2-core.h cs2-core/gateway.h
-cs2-core/read-cs2-config.o: cs2-core/cs2-token.h
+cs2-core/read-cs2-config.o: cs2-core/cs2-token.h cs2-core/gateway.h
 
 ms2wifi: ms2wifi.o
 	$(CC) $(CFLAGS) -o ms2wifi ms2wifi.o

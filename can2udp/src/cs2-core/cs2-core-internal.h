@@ -32,4 +32,6 @@ struct cs2_config_document {
 
 int cs2_core_persist_loco(struct cs2_core_t *core, struct loco_data_t *loco);
 struct cs2_config_document *cs2_config_document_create(char *data, size_t length, const char *entry);
+int cs2_core_send_config_response(struct cs2_core_t *core, enum cs2_core_source source,
+			       int tcp_socket, unsigned char *frame);
 #endif

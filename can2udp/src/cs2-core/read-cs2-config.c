@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <libgen.h>
 
+#include "gateway.h"
 #include "read-cs2-config.h"
 #include "cs2-token.h"
 
@@ -1410,4 +1411,96 @@ int read_magnet_data(char *config_file, int config_type) {
     if (magnet)
 	free(magnet);
     return (EXIT_SUCCESS);
+}
+
+char **cs2_config_read_track_file(char *filename, char **page_name) {
+    FILE *fp;
+    int id = 0;
+    int page = 0;
+    char line[MAXLINE];
+
+    syslog(LOG_NOTICE, "%s: read %s", __func__, filename);
+
+    if ((fp = fopen(filename, "r")) != NULL) {
+	while (fgets(line, MAXLINE, fp) != NULL) {
+	    if (strstr(line, "seite") == line) {
+		page = 1;
+	    } else if (strstr(line, " .id=") == line) {
+		id = strtoul(&line[5], NULL, 0);
+	    } else if (strstr(line, " .name=") == line) {
+		size_t len = strlen(line);
+		while (len && (line[len - 1] == '\r' || line[len - 1] == '\n'))
+		    line[--len] = '\0';
+		if (page) {
+		    page_name[id] = calloc(strlen(&line[7]) + 5, 1);
+		    if (page_name[id] == NULL) {
+			fprint_syslog_wc(stderr, LOG_ERR, "error calloc failed creating config buffer for", filename);
+			return NULL;
+		    }
+		    strcpy(page_name[id], &line[7]);
+		    strcat(page_name[id], ".cs2");
+		}
+	    }
+	}
+	fclose(fp);
+	/* EOF found, normal exit */
+	return page_name;
+    } else {
+	fprintf(stderr, "%s: error reading file %s: %s\n", __func__, filename, strerror(errno));
+	syslog(LOG_ERR, "%s: error reading file %s: %s\n", __func__, filename, strerror(errno));
+	return NULL;
+    }
+}
+
+uint8_t *cs2_config_read_file(char *filename, char *config_dir, uint32_t * nbytes) {
+    int rc;
+    struct stat st;
+    FILE *fp;
+    uint8_t *config;
+    char *file_name;
+
+    file_name = calloc(MAXLINE, 1);
+    if (!file_name)
+	return NULL;
+
+    strncat(file_name, config_dir, MAXLINE - 1);
+    strcat(file_name, filename);
+
+    /* printf("%s: try reading file %s\n", __func__, file_name); */
+
+    rc = stat(file_name, &st);
+    if (rc < 0) {
+	fprintf(stderr, "%s: error stat failed for file %s\n", __func__, filename);
+	syslog(LOG_ERR, "%s: error stat failed for file %s\n", __func__, filename);
+	goto read_error1;
+    }
+    fp = fopen(file_name, "rb");
+    if (fp == NULL) {
+	fprintf(stderr, "%s: error fopen failed for file %s\n", __func__, filename);
+	syslog(LOG_ERR, "%s: error fopen failed for file %s\n", __func__, filename);
+	goto read_error1;
+    }
+    *nbytes = st.st_size;
+    config = (uint8_t *) calloc(*nbytes, 1);
+    if (config == NULL) {
+	fprintf(stderr, "%s: error calloc failed creating config buffer for %s\n", __func__, filename);
+	syslog(LOG_ERR, "%s: error calloc failed creating config buffer for %s\n", __func__, filename);
+	goto read_error2;
+    }
+    rc = fread((void *)config, 1, *nbytes, fp);
+    if (((unsigned int)rc != *nbytes)) {
+	fprintf(stderr, "%s: error fread failed reading %s\n", __func__, filename);
+	syslog(LOG_ERR, "%s: error fread failed reading %s\n", __func__, filename);
+	free(config);
+	goto read_error2;
+    }
+    fclose(fp);
+    free(file_name);
+    return config;
+
+read_error2:
+    fclose(fp);
+read_error1:
+    free(file_name);
+    return NULL;
 }

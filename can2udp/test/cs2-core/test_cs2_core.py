@@ -471,7 +471,7 @@ class TestNativeStatusStreams(unittest.TestCase):
 
         self.gw = Gateway(self, config_dir=self.config_dir)
         start = self.gw.bus_recv()
-        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+        self.assertEqual(start, frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
 
     def _write_status(self, filename, content):
         with open(os.path.join(self.config_dir, filename), "w", encoding="utf-8") as file:
@@ -597,7 +597,7 @@ class TestNativeEmptyStatusStreams(unittest.TestCase):
 
         gw = Gateway(self, config_dir=config_dir)
         start = gw.bus_recv()
-        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+        self.assertEqual(start, frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
         self.assertIn(b"artikel\n .id=2\n .stellung=3\n",
                       request_udp_config_content(self, gw, "magstat"))
         self.assertEqual(request_udp_config_content(self, gw, "gbsstat"),
@@ -626,7 +626,7 @@ class TestNativeEmptyStatusStreams(unittest.TestCase):
 
                 gw = Gateway(self, config_dir=config_dir)
                 start = gw.bus_recv()
-                self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+                self.assertEqual(start, frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
                 self.assertIn(f"lokomotive\n .name={name}\n".encode(),
                               request_udp_config_content(self, gw, "lokstat"))
                 for request, section in (("magstat", "magnetartikel"),
@@ -674,7 +674,7 @@ class TestNativeLargeStatusStream(unittest.TestCase):
 
         gw = Gateway(self, config_dir=config_dir)
         start = gw.bus_recv()
-        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+        self.assertEqual(start, frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
 
         client = gw.connect()
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"magstat\0"

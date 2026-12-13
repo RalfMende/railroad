@@ -52,4 +52,6 @@ int get_loco_max(void);
 int get_loco_uid(char *name);
 
 int strip_ms2_spaces(uint8_t *data, int len);
+char **cs2_config_read_track_file(char *filename, char **page_name);
+uint8_t *cs2_config_read_file(char *filename, char *config_dir, uint32_t *nbytes);
 #endif /* _READ_CS2_CONFIG_H */
