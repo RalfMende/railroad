@@ -71,6 +71,21 @@ char *fgets_buffer(char *dest, int max, char *src) {
     return ++src;
 }
 
+static void normalize_config_line(char *line) {
+    char *content = line;
+
+    while (isspace((unsigned char)*content))
+	content++;
+    if (content == line)
+	return;
+    if (*content == '.') {
+	memmove(line + 1, content, strlen(content) + 1);
+	line[0] = ' ';
+    } else {
+	memmove(line, content, strlen(content) + 1);
+    }
+}
+
 int strip_ms2_spaces(uint8_t *st, int len) {
     int i, index, nl;
     index = 0;
@@ -103,6 +118,7 @@ int get_value(char *st, char *search) {
     sret = fgets_buffer(line, MAXSIZE, config);
     while (sret != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (strncmp(search, line, strlen(search)) == 0)
 	    return strtoul(&line[strlen(search)], NULL, 10);
 	sret = fgets_buffer(line, MAXSIZE, config);
@@ -580,6 +596,7 @@ int read_track_data(char *config_file) {
 
     while (fgets(line, MAXSIZE, fp) != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (line[0] != ' ') {
 	    l0_token_n = get_char_index(l0_token, line);
 	    switch (l0_token_n) {
@@ -688,6 +705,7 @@ int read_track_config(char *config_file) {
 
     while (fgets(line, MAXSIZE, fp) != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (line[0] != ' ') {
 	    l0_token_n = get_char_index(l0_token, line);
 	    if (l0_token_n == L0_PAGE) {
@@ -810,6 +828,7 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 
     while (sret != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (line[strspn(line, " \t\v\f")] == '\0')
 	    goto next_loco_line;
 	if (line[0] != ' ') {
@@ -1228,6 +1247,7 @@ int read_loco_names(char *config_file) {
     sret = fgets_buffer(line, MAXSIZE, config);
     while (sret != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (line[0] != ' ') {
 	    l0_token_n = get_char_index(l0_token, line);
 	    switch (l0_token_n) {
@@ -1304,6 +1324,7 @@ int read_magnet_data(char *config_file, int config_type) {
 
     while (sret != NULL) {
 	line[strcspn(line, "\r\n")] = 0;
+	normalize_config_line(line);
 	if (line[0] != ' ') {
 	    l0_token_n = get_char_index(l0_token, line);
 	    switch (l0_token_n) {

@@ -88,6 +88,21 @@ class TestNativeLocoState(LocoStateFixture, LibTestCase):
         finally:
             native_support.LIB.test_loco_destroy(core)
 
+    def test_leading_whitespace_before_sections_and_fields_is_ignored(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n\t .name=First\n\t .uid=0x4001\n"
+                     "   lokomotive\n  .name=Second\n\t\t.uid=0x4002\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_count(core), 2)
+            self.assertEqual([native_support.LIB.test_loco_name(core, i) for i in range(2)],
+                             [b"First", b"Second"])
+            self.assertEqual([native_support.LIB.test_loco_uid(core, i) for i in range(2)],
+                             [0x4001, 0x4002])
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
     def test_specification_fields_and_first_and_last_functions(self):
         # CS2 CAN protocol 2.0, chapter 8: locomotive fields and functions 0..15.
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
