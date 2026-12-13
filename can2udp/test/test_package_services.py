@@ -7,10 +7,21 @@ import tempfile
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestPackageServices(unittest.TestCase):
+    def emit_hook(self, root, name):
+        makefile = root / ("emit-" + name + ".mk")
+        makefile.write_text(
+            f"TOPDIR := {root}\nINCLUDE_DIR := {root}/include\n"
+            "CONFIG_TARGET_SUBTARGET := mt76x8\n"
+            f"include {ROOT / 'Makefile'}\n"
+            f"emit:\n\t$(info $(Package/can2udp/{name}))\n\t@:\n"
+        )
+        return subprocess.run(["make", "-s", "-f", str(makefile), "emit"], check=True,
+                              capture_output=True, text=True).stdout
+
     def test_srseii_package_does_not_install_legacy_services_as_init_scripts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -33,25 +44,36 @@ class TestPackageServices(unittest.TestCase):
             self.assertNotIn("/package/etc/init.d/can2lan", result.stdout)
             self.assertNotIn("/package/etc/init.d/ms2-loco-list", result.stdout)
             self.assertNotIn("/etc/init.d/can2lan", result.stdout.splitlines())
+            self.assertNotIn("/etc/init.d/cs2-core", result.stdout.splitlines())
+            self.assertNotIn("/www/config/lokomotive.cs2", result.stdout.splitlines())
             self.assertIn("/package/usr/share/can2udp/can2lan.init", result.stdout)
             self.assertIn("/package/usr/share/can2udp/ms2-loco-list.init", result.stdout)
+            self.assertIn("/package/usr/share/can2udp/config/", result.stdout)
+            self.assertNotIn("./files/maerklin/* /package/www/", result.stdout)
 
     def run_postinst(self, old_can2lan=False, live=False, running=(), pidof_error=None,
                      stop_error=None, chmod_error=False, existing_links=False, nested=None,
-                     conflict=False, repeat=1, verify=None):
+                     conflict=False, repeat=1, verify=None, upgrade=False):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
             (root / "rules.mk").touch()
             (root / "include" / "package.mk").touch()
-            for directory in ("etc/init.d", "etc/rc.d", "usr/bin", "www/betatest",
-                              "www/config/gleisbilder", "betatest"):
+            for directory in ("etc/init.d", "etc/rc.d", "usr/bin", "usr/share/can2udp/config",
+                              "www/betatest", "www/config/gleisbilder", "betatest"):
                 (root / directory).mkdir(parents=True, exist_ok=True)
             for name in ("lokomotive.cs2", "gleisbilder/seite mit leerzeichen.cs2", "status.sr2"):
                 config = root / "www/config" / name
                 config.write_text("existing configuration\n")
                 config.chmod(0o600)
             (root / "www/config/gleisbilder").chmod(0o700)
+            defaults = root / "usr/share/can2udp/config"
+            (defaults.parent / "copy-config-if-missing.sh").write_text(
+                (ROOT / "files/copy-config-if-missing.sh").read_text())
+            (defaults / "lokomotive.cs2").write_text("new default\n")
+            (defaults / "new.sr2").write_text("new default sr2\n")
+            (defaults / "gleisbilder").mkdir()
+            (defaults / "gleisbilder/new.cs2").write_text("new default page\n")
             if existing_links:
                 for name in ("www/betatest/cs2", "betatest/cs2"):
                     (root / name).symlink_to(root / "www/config")
@@ -82,16 +104,7 @@ class TestPackageServices(unittest.TestCase):
                                  'exec /bin/chmod "$@"\n')
                 chmod.chmod(0o755)
             hook = root / "postinst-pkg"
-            makefile = root / "test.mk"
-            makefile.write_text(
-                f"TOPDIR := {root}\nINCLUDE_DIR := {root}/include\n"
-                "CONFIG_TARGET_SUBTARGET := mt76x8\n"
-                f"include {ROOT / 'Makefile'}\n"
-                "emit:\n\t$(info $(Package/can2udp/postinst))\n\t@:\n"
-            )
-            generated = subprocess.run(["make", "-s", "-f", str(makefile), "emit"], check=True,
-                                       capture_output=True, text=True)
-            script = generated.stdout
+            script = self.emit_hook(root, "postinst")
             if live:
                 script = script.replace("${IPKG_INSTROOT}", str(root))
                 script = script.replace(f'[ -z "{root}" ]', '[ -z "${IPKG_INSTROOT}" ]')
@@ -101,6 +114,22 @@ class TestPackageServices(unittest.TestCase):
                        PATH=str(commands) + os.pathsep + os.environ["PATH"],
                        STOP_ERROR=stop_error or "", PIDOF_ERROR=pidof_error or "",
                        RUNNING=" ".join(running))
+            if upgrade:
+                self.assertFalse(live)
+                info = root / "usr/lib/opkg/info"
+                info.mkdir(parents=True)
+                (info / "can2udp.list").write_text(
+                    "/www/config/lokomotive.cs2\n/www/config/status.sr2\n"
+                    "/www/config/gleisbilder/seite mit leerzeichen.cs2\n"
+                    "/www/config/missing.cs2\n/etc/init.d/can2lan\n")
+                preinst = root / "preinst"
+                preinst.write_text(self.emit_hook(root, "preinst"))
+                result = subprocess.run(["sh", str(preinst), "upgrade", "2.62.2"],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("lokomotive.cs2", "status.sr2",
+                             "gleisbilder/seite mit leerzeichen.cs2"):
+                    (root / "www/config" / name).unlink()
             for attempt in range(repeat):
                 result = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
                 if attempt < repeat - 1:
@@ -122,7 +151,64 @@ class TestPackageServices(unittest.TestCase):
         self.assertEqual(links, [])
         self.assertEqual(modes, {"lokomotive.cs2": 0o644,
                                  "gleisbilder/seite mit leerzeichen.cs2": 0o644,
-                                 "gleisbilder": 0o711, "status.sr2": 0o600})
+                                 "gleisbilder": 0o711, "status.sr2": 0o644})
+
+    def test_existing_config_is_preserved_and_missing_defaults_are_installed(self):
+        def verify(root):
+            config = root / "www/config"
+            self.assertEqual((config / "lokomotive.cs2").read_text(), "existing configuration\n")
+            self.assertEqual((config / "new.sr2").read_text(), "new default sr2\n")
+            self.assertEqual((config / "gleisbilder/new.cs2").read_text(), "new default page\n")
+
+        result, _, _, _ = self.run_postinst(repeat=2, verify=verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_upgrade_restores_previous_package_files_before_installing_defaults(self):
+        def verify(root):
+            config = root / "www/config"
+            for name in ("lokomotive.cs2", "status.sr2",
+                         "gleisbilder/seite mit leerzeichen.cs2"):
+                self.assertEqual((config / name).read_text(), "existing configuration\n")
+            self.assertFalse((root / "var/lib/can2udp/config-upgrade").exists())
+
+        result, _, _, _ = self.run_postinst(upgrade=True, verify=verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preinst_refuses_to_overwrite_an_unfinished_upgrade_backup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "include").mkdir()
+            (root / "rules.mk").touch()
+            (root / "include/package.mk").touch()
+            (root / "www/config").mkdir(parents=True)
+            (root / "www/config/lokomotive.cs2").write_text("first configuration\n")
+            info = root / "usr/lib/opkg/info"
+            info.mkdir(parents=True)
+            (info / "can2udp.list").write_text("/www/config/lokomotive.cs2\n")
+            hook = root / "preinst"
+            hook.write_text(self.emit_hook(root, "preinst"))
+            env = dict(os.environ, IPKG_INSTROOT=str(root))
+            first = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            (root / "www/config/lokomotive.cs2").write_text("later configuration\n")
+            second = subprocess.run(["sh", str(hook)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("Cannot create configuration upgrade backup", second.stderr)
+            backup = root / "var/lib/can2udp/config-upgrade/files/lokomotive.cs2"
+            self.assertEqual(backup.read_text(), "first configuration\n")
+
+    def test_copy_does_not_replace_a_broken_symlink(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "default.cs2"
+            source.write_text("default\n")
+            target = root / "lokomotive.cs2"
+            target.symlink_to("missing.cs2")
+            result = subprocess.run(
+                ["sh", str(ROOT / "files/copy-config-if-missing.sh"), str(source), str(target)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.readlink(target), "missing.cs2")
 
     def test_cs2_core_is_enabled_without_an_existing_can2lan_service(self):
         result, calls, links, _ = self.run_postinst()

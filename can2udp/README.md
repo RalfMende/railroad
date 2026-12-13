@@ -51,15 +51,20 @@ legacy init scripts are provided under `/usr/share/can2udp/`, not automatically
 installed as services. can2lan and cs2-core use the same CAN interface and
 network ports and must not run simultaneously.
 
-Installation makes existing `.cs2` files under `/www/config` readable by
-everyone and makes their directories traversable, including in subdirectories.
-It preserves the `/betatest/cs2` links on repeated installation and removes
-the accidental `/www/config/config` self-link created by older packages.
+Installation replaces package-provided init scripts. Configuration defaults
+are stored separately and copied to `/www/config` only when missing; existing
+files are retained. Regular files under `/www/config` are made readable by
+everyone and directories traversable, including in subdirectories. Symbolic
+links are not followed when changing permissions. Installation preserves the
+`/betatest/cs2` links and removes the accidental `/www/config/config` self-link
+created by older packages.
 
-OpenWrt preserves modified init scripts listed as conffiles during upgrades,
-placing a replacement beside them with an `-opkg` suffix. After upgrading,
-check that `/etc/init.d/cs2-core` uses `wlan0,br-lan`; merge any local changes
-before adopting a replacement.
+An upgrade from an older package backs up its installed configuration files
+before opkg removes them and restores them afterwards. OpenWrt 21.02's opkg
+can still report missing obsolete conffiles during this one-time transition.
+If the upgrade is interrupted, the backup remains under
+`/var/lib/can2udp/config-upgrade` for recovery; a subsequent upgrade refuses
+to overwrite it.
 
 The VS Code launch configuration **cs2-core – SRSEII** cross-compiles with
 the `omega-sdk` Docker container, stops the installed gateway services, and

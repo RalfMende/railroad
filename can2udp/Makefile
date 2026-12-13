@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=can2udp
-PKG_RELEASE:=2.62.2
+PKG_RELEASE:=2.62.3
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -38,17 +38,6 @@ define Build/Compile
 		$(TARGET_CONFIGURE_OPTS) \
 		CFLAGS="$(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=gnu99 -g"
 endef
-
-define Package/can2udp/conffiles
-$(if $(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),,/etc/init.d/can2lan)
-/etc/init.d/cs2-core
-/www/config/lokomotive.cs2
-/www/config/magnetartikel.cs2
-/www/config/magnetartikel.sr2
-/www/config/gleisbild.cs2
-/www/config/gleisbild.sr2
-endef
-
 
 define Package/can2udp/install
 	$(INSTALL_DIR) $(1)/usr/bin
@@ -158,9 +147,43 @@ endif
 	$(INSTALL_DIR) $(1)/sbin
 	$(INSTALL_BIN) ./files/usb-schnitte.sh $(1)/sbin
 	$(INSTALL_DIR) $(1)/www/
-	$(CP) ./files/maerklin/* $(1)/www/
+	$(INSTALL_DIR) $(1)/usr/share/can2udp/config
+	$(CP) ./files/maerklin/config/. $(1)/usr/share/can2udp/config/
+	$(INSTALL_BIN) ./files/copy-config-if-missing.sh $(1)/usr/share/can2udp/
 	$(INSTALL_DIR) $(1)/www/betatest
 	$(INSTALL_DIR) $(1)/betatest
+endef
+
+define Package/can2udp/preinst
+#!/bin/sh
+	old_list="$${IPKG_INSTROOT}/usr/lib/opkg/info/can2udp.list"
+	config_dir="$${IPKG_INSTROOT}/www/config"
+	backup_dir="$${IPKG_INSTROOT}/var/lib/can2udp/config-upgrade"
+	if [ -f "$$old_list" ] && [ -d "$$config_dir" ]; then
+		umask 077
+		mkdir -p "$${IPKG_INSTROOT}/var/lib/can2udp" || exit 1
+		if ! mkdir "$$backup_dir"; then
+			echo "Cannot create configuration upgrade backup: $$backup_dir" >&2
+			exit 1
+		fi
+		: > "$$backup_dir/manifest" || exit 1
+		while IFS= read -r path || [ -n "$$path" ]; do
+			case "$$path" in
+				/www/config/*) relative=$${path#/www/config/} ;;
+				*) continue ;;
+			esac
+			case "$$relative" in
+				""|.|..|../*|*/..|*/../*) echo "Invalid configuration path: $$path" >&2; exit 1 ;;
+			esac
+			source="$$config_dir/$$relative"
+			if [ -f "$$source" ] || [ -L "$$source" ]; then
+				mkdir -p "$$backup_dir/files/$$(dirname "$$relative")" || exit 1
+				cp -a "$$source" "$$backup_dir/files/$$relative" || exit 1
+				printf '%s\n' "$$relative" >> "$$backup_dir/manifest" || exit 1
+			fi
+		done < "$$old_list"
+		: > "$$backup_dir/ready" || exit 1
+	fi
 endef
 
 ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
@@ -182,10 +205,32 @@ endef
 endif
 
 define Package/can2udp/postinst
-        ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update
+	ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update || exit 1
 	config_dir="$${IPKG_INSTROOT}/www/config"; \
-	if [ ! -d "$$config_dir" ]; then \
-		echo "Missing configuration directory: $$config_dir" >&2; exit 1; \
+	backup_dir="$${IPKG_INSTROOT}/var/lib/can2udp/config-upgrade"; \
+	defaults="$${IPKG_INSTROOT}/usr/share/can2udp/config"; \
+	copy_config="$${IPKG_INSTROOT}/usr/share/can2udp/copy-config-if-missing.sh"; \
+	mkdir -p "$$config_dir" || exit 1; \
+	if [ -d "$$backup_dir" ]; then \
+		if [ ! -f "$$backup_dir/manifest" ] || [ ! -f "$$backup_dir/ready" ]; then \
+			echo "Incomplete configuration upgrade backup: $$backup_dir" >&2; exit 1; \
+		fi; \
+		while IFS= read -r relative || [ -n "$$relative" ]; do \
+			source="$$backup_dir/files/$$relative"; \
+			target="$$config_dir/$$relative"; \
+			/bin/sh "$$copy_config" "$$source" "$$target" || exit 1; \
+		done < "$$backup_dir/manifest"; \
+		rm -rf "$$backup_dir" || exit 1; \
+	fi; \
+	if [ ! -d "$$defaults" ]; then \
+		echo "Missing default configuration directory: $$defaults" >&2; exit 1; \
+	fi; \
+	failed=$$(find "$$defaults" \( -type f -o -type l \) ! -exec sh -c ' \
+		source=$$1; target="$$3/$${source#"$$2"/}"; \
+		exec /bin/sh "$$4" "$$source" "$$target" \
+	' sh {} "$$defaults" "$$config_dir" "$$copy_config" \; -print) || exit 1; \
+	if [ -n "$$failed" ]; then \
+		echo "Could not install default configuration: $$failed" >&2; exit 1; \
 	fi; \
 	for link in "$${IPKG_INSTROOT}/www/betatest/cs2" "$${IPKG_INSTROOT}/betatest/cs2"; do \
 		if [ -d "$$link" ] && [ ! -L "$$link" ]; then \
@@ -200,7 +245,7 @@ define Package/can2udp/postinst
 		fi; \
 	fi; \
 	failed=$$(find "$$config_dir" \( -type d ! -exec chmod a+x {} \; -o \
-		-type f -name '*.cs2' ! -exec chmod a+r {} \; \) -print) || exit 1; \
+		-type f ! -exec chmod a+r {} \; \) -print) || exit 1; \
 	if [ -n "$$failed" ]; then \
 		echo "Could not update configuration permissions: $$failed" >&2; exit 1; \
 	fi
