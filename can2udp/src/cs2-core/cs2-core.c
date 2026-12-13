@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <strings.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -33,6 +34,7 @@ void print_usage(char *prg) {
     fprintf(stderr, "         -i <can int>        CAN interface - default can0\n");
     fprintf(stderr, "         -k                  use a connected CAN member as config source\n");
     fprintf(stderr, "         -S                  cs2-core acts like a central station in slave mode (default: master mode)\n");
+    fprintf(stderr, "         -p <list>           track protocols in master mode, e.g. mm2,dcc (default if parameter not set: all)\n");
     fprintf(stderr, "         -F <cs2|cs3>        mfx function symbol table (default: cs3)\n");
     fprintf(stderr, "         -T                  timeout starting %s in sec - default %d sec\n", prg, MAX_UDP_BCAST_RETRY);
     fprintf(stderr, "         -m                  doing MS1 workaround - default: don't do it\n");
@@ -59,8 +61,8 @@ static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
    member ping with DLC 0 as observed on the CS2 */
 static const unsigned char M_BOOTLOADER_CAN_BOUND[] =
     { 0x00, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-/* Gleisbox (60113) start frame: enable all loco protocols */
-static unsigned char M_GLEISBOX_ALL_PROTO_ENABLE[] =
+/* Gleisbox (60113) start frame: enable selected track protocols */
+static const unsigned char M_GLEISBOX_PROTO_ENABLE[] =
     { 0x00, 0x00, 0x03, 0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00 };
 /* command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0: query all
    CAN bus members (also sent to TCP clients with the periodic master ping) */
@@ -1616,6 +1618,32 @@ void cs2_core_close(struct cs2_core_t *core) {
     }
 }
 
+int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols) {
+    uint8_t mask = 0;
+    const char *end;
+    size_t len;
+
+    if (!*text) {
+	*protocols = 0;
+	return 0;
+    }
+    do {
+	end = strchr(text, ',');
+	len = end ? (size_t)(end - text) : strlen(text);
+	if (len == 3 && strncasecmp(text, "mm2", len) == 0)
+	    mask |= 0x01;
+	else if (len == 3 && strncasecmp(text, "mfx", len) == 0)
+	    mask |= 0x02;
+	else if (len == 3 && strncasecmp(text, "dcc", len) == 0)
+	    mask |= 0x04;
+	else
+	    return -1;
+	text = end ? end + 1 : NULL;
+    } while (text);
+    *protocols = mask;
+    return 0;
+}
+
 /*
  * Queue the Gleisbox (60113) start frame for CAN and send it to UDP and
  * connected TCP clients. Called before the gateway main loop runs.
@@ -1623,27 +1651,31 @@ void cs2_core_close(struct cs2_core_t *core) {
  */
 int cs2_core_send_start_frames(struct cs2_core_t *core) {
     int ret = 0;
+    unsigned char frame[CAN_ENCAP_SIZE];
 
-    if (core->io.can_enqueue(core->io.arg, M_GLEISBOX_ALL_PROTO_ENABLE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't enable all loco protos");
+    memcpy(frame, M_GLEISBOX_PROTO_ENABLE, sizeof(frame));
+    if (core->track_protocols)
+	frame[10] = core->track_protocols;
+    if (core->io.can_enqueue(core->io.arg, frame) < 0) {
+	fprint_syslog(stderr, LOG_ERR, "can't enable track protocols");
 	return -1;
     } else {
 	if (core->cfg.verbose) {
-	    printf("                CAN enabled all loco protos\n");
-	    print_can_frame(CAN_FORMAT_STRG, M_GLEISBOX_ALL_PROTO_ENABLE, core->cfg.verbose);
+	    printf("                CAN enabled track protocols: 0x%02X\n", frame[10]);
+	    print_can_frame(CAN_FORMAT_STRG, frame, core->cfg.verbose);
 	}
     }
-    if (core->io.udp_send(core->io.arg, M_GLEISBOX_ALL_PROTO_ENABLE, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.udp_send(core->io.arg, frame, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send UDP start frame");
 	ret = -1;
     } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, M_GLEISBOX_ALL_PROTO_ENABLE, core->cfg.verbose);
+	print_can_frame(NET_UDP_FORMAT_STRG, frame, core->cfg.verbose);
     }
-    if (core->io.tcp_send_all(core->io.arg, M_GLEISBOX_ALL_PROTO_ENABLE, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.tcp_send_all(core->io.arg, frame, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send TCP start frame");
 	ret = -1;
     } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, M_GLEISBOX_ALL_PROTO_ENABLE, core->cfg.verbose);
+	print_can_frame(NET_TCP_FORMAT_STRG, frame, core->cfg.verbose);
     }
     return ret;
 }

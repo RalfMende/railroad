@@ -189,9 +189,10 @@ class TestNativeCoreStart(LibTestCase):
         for pair in pairs:
             for sock in pair:
                 self.addCleanup(sock.close)
-        self.assertEqual(native_support.LIB.test_core_send_start_frames(*[pair[0].fileno() for pair in pairs]), 0)
+        self.assertEqual(native_support.LIB.test_core_send_start_frames(
+            *[pair[0].fileno() for pair in pairs], 5), 0)
         for _, peer in pairs:
-            self.assertEqual(recv_exact(peer, 13), M_GLEISBOX_ALL_PROTO_ENABLE)
+            self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00000301060000000008050000"))
 
     def test_start_frame_reports_udp_failure_and_still_sends_tcp(self):
         can, can_peer = socket.socketpair()
@@ -199,9 +200,51 @@ class TestNativeCoreStart(LibTestCase):
         for sock in (can, can_peer, tcp, tcp_peer):
             self.addCleanup(sock.close)
         with quiet_stderr():
-            self.assertEqual(native_support.LIB.test_core_send_start_frames(can.fileno(), -1, tcp.fileno()), -1)
+            self.assertEqual(native_support.LIB.test_core_send_start_frames(can.fileno(), -1, tcp.fileno(), 0), -1)
         self.assertEqual(recv_exact(can_peer, 13), M_GLEISBOX_ALL_PROTO_ENABLE)
         self.assertEqual(recv_exact(tcp_peer, 13), M_GLEISBOX_ALL_PROTO_ENABLE)
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeTrackProtocols(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-protocols-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
+
+    def test_protocol_selection_on_can_and_udp(self):
+        cases = [
+            ((), 7), (("-p", ""), 7), (("-p", "mm2"), 1),
+            (("-p", "MFX"), 2), (("-p", "dcc"), 4),
+            (("-p", "mm2,mfx"), 3), (("-p", "mfx,mm2"), 3),
+            (("-p", "mm2,dcc"), 5), (("-p", "dcc,mm2"), 5),
+            (("-p", "mfx,dcc"), 6), (("-p", "dcc,mfx"), 6),
+            (("-p", "mm2,mfx,dcc"), 7), (("-p", "dcc,mfx,mm2"), 7),
+            (("-p", "mfx", "-p", ""), 7),
+        ]
+        for args, mask in cases:
+            with self.subTest(args=args):
+                frame = bytearray(M_GLEISBOX_ALL_PROTO_ENABLE)
+                frame[10] = mask
+                gw = Gateway(self, args=args, config_dir=self.dir, start_frame=bytes(frame))
+                self.assertEqual(gw.bus_recv(), frame_to_can(bytes(frame)))
+                gw.stop()
+
+    def test_invalid_lists_fail_before_startup(self):
+        binary = os.path.join(native_support.BUILD, "can2lan")
+        for value in ("unknown", "mm2,", ",mfx", "mm2,,dcc", "mm2,mfx2"):
+            with self.subTest(value=value):
+                result = subprocess.run([binary, "-p", value], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid -p track protocols", result.stderr)
+        result = subprocess.run([binary, "-p"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_slave_ignores_protocol_selection(self):
+        gw = Gateway(self, args=("-S", "-p", "mm2"), config_dir=self.dir)
+        self.assertIsNone(gw.bus_recv(0.3))
+        self.assertIsNone(gw.udp_recv(0.2))
+        self.assertIn("warning: -p has no effect in slave mode", gw.output())
 
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")

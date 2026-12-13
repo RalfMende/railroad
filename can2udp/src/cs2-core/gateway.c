@@ -196,6 +196,7 @@ int gateway_run(int argc, char **argv) {
     struct gw_io_ctx gw_io;
     pidfd = 0;
     int background = 1;
+    int protocols_set = 0;
     /* const int off = 0; */
     const int on = 1;
     char buffer[64];
@@ -236,7 +237,7 @@ int gateway_run(int argc, char **argv) {
     strcpy(udp_dst_address, "255.255.255.255");
     strcpy(bcast_interface, "br-lan");
 
-    while ((opt = getopt(argc, argv, "c:b:i:kT:F:Smvhf?")) != -1) {
+    while ((opt = getopt(argc, argv, "c:b:i:kT:F:p:Smvhf?")) != -1) {
 	switch (opt) {
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -272,6 +273,13 @@ int gateway_run(int argc, char **argv) {
 	case 'S':
 	    core.slave = 1;
 	    break;
+	case 'p':
+	    if (cs2_core_parse_track_protocols(optarg, &core.track_protocols) < 0) {
+		fprintf(stderr, "invalid -p track protocols: %s (expected comma-separated mm2,mfx,dcc)\n", optarg);
+		exit(EXIT_FAILURE);
+	    }
+	    protocols_set = 1;
+	    break;
 	case 'F':
 	    if (strcmp(optarg, "cs2") == 0)
 		core.mfx_symbol_set = CS2_MFX_SYMBOLS_CS2;
@@ -303,6 +311,9 @@ int gateway_run(int argc, char **argv) {
 	    exit(EXIT_FAILURE);
 	}
     }
+
+    if (core.slave && protocols_set)
+	fprintf(stderr, "warning: -p has no effect in slave mode\n");
 
     /* we are trying to setup a UDP socket */
     if (udp_dst_address[0]) {

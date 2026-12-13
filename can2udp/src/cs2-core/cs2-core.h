@@ -95,6 +95,7 @@ struct cs2_core_t {
     unsigned char member_ping[CAN_ENCAP_SIZE];
     unsigned char master_ping_answer[CAN_ENCAP_SIZE];
     enum cs2_mfx_symbol_set mfx_symbol_set; /* -F: CS3 by default */
+    uint8_t track_protocols;		/* -p: zero selects the default (all protocols) */
     int slave;				/* -S: slave mode - answer CAN member pings, don't send them */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */
     int event_fd;			/* core event descriptor, -1 if none */
@@ -113,6 +114,8 @@ void cs2_core_service(struct cs2_core_t *core);
 void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket);
 /* release core state and event resources */
 void cs2_core_close(struct cs2_core_t *core);
+/* Parse a comma-separated protocol list; an empty list selects the default. */
+int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols);
 int cs2_core_send_start_frames(struct cs2_core_t *core);
 int cs2_core_send_ping(struct cs2_core_t *core);
 /* answer a CAN member ping in slave mode: queued for CAN, sent to UDP and all TCP clients */

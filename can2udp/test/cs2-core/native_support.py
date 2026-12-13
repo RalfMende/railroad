@@ -129,7 +129,7 @@ def load_lib():
         ("test_config_send_stream", [c_char_p, c_char_p, ctypes.c_uint32, ctypes.POINTER(c_int),
                                      c_int, c_int, ctypes.c_uint8], c_int),
         ("test_config_reassemble", [ctypes.POINTER(ConfigData), c_char_p], c_int),
-        ("test_core_send_start_frames", [c_int, c_int, c_int], c_int),
+        ("test_core_send_start_frames", [c_int, c_int, c_int, ctypes.c_uint8], c_int),
         ("test_core_identity_frames", [ctypes.c_uint32, c_int, c_int, c_int], c_int),
         ("test_loco_create", [c_char_p, c_int], c_void_p),
         ("test_loco_destroy", [c_void_p], None),
@@ -280,7 +280,8 @@ def pump(clients, wanted, timeout=10.0):
 class Gateway:
     """The real can2lan binary, with the test acting as CAN bus, UDP peer and TCP client."""
 
-    def __init__(self, test, args=(), sndbuf=4096, config_dir=CONFIG_DIR, ports=None):
+    def __init__(self, test, args=(), sndbuf=4096, config_dir=CONFIG_DIR, ports=None,
+                 start_frame=M_GLEISBOX_ALL_PROTO_ENABLE):
         self.test = test
         self.ports = dict(ports) if ports is not None else {}
         if ports is None:
@@ -309,7 +310,7 @@ class Gateway:
         test.addCleanup(self.stop)
         self._wait_until_listening()
         if "-S" not in args:
-            test.assertEqual(self.udp_recv(), M_GLEISBOX_ALL_PROTO_ENABLE)
+            test.assertEqual(self.udp_recv(), start_frame)
 
     def _wait_until_listening(self):
         deadline = time.monotonic() + 5
