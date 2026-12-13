@@ -117,15 +117,15 @@ class TestTcpToCan(unittest.TestCase):
         self.assertEqual(out, request)
 
     def test_config_stream_copy_hash_handled_and_forwarded(self):
-        # hash 0x0300 (GETCONFIG_RESPONSE) is forwarded and received
-        packet = bytes([0x00, 0x42, 0x03, 0x00, 0x06]) + bytes(8)
+        # A response addressed to this core's hash is forwarded and received.
+        packet = bytes([0x00, 0x42, 0x4B, 0x0F, 0x06]) + bytes(8)
         answered, out = check_data(packet)
         self.assertTrue(answered)
         self.assertEqual(out, packet)
 
     def test_config_stream_other_hash_forwarded_to_can(self):
         # a response start with another hash is not handled locally
-        for hash_bytes in ((0x03, 0x01), (0x12, 0x34), (0x00, 0x01)):
+        for hash_bytes in ((0x03, 0x00), (0x03, 0x01), (0x12, 0x34), (0x00, 0x01)):
             packet = bytes([0x00, 0x42]) + bytes(hash_bytes) + bytes([6]) + bytes(8)
             answered, out = check_data(packet)
             self.assertFalse(answered, hash_bytes)
@@ -290,7 +290,7 @@ class TestNativeGateway(unittest.TestCase):
         self.gw = Gateway(self)
         # master mode: the gateway starts the 60113 box (enable all loco protocols)
         start = self.gw.bus_recv()
-        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00000301)
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00004B0F)
 
     # ---- UDP -> CAN
     def test_udp_frame_reaches_the_bus(self):

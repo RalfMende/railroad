@@ -41,6 +41,7 @@ static int test_start_tcp(void *arg, unsigned char *frame, int length) {
 int test_core_send_start_frames(int can, int udp, int tcp, uint8_t protocols) {
     struct test_start_fds fds = { can, udp, tcp };
     struct cs2_core_t core = { 0 };
+    cs2_core_init_identity(&core, DEVICE_UID);
     core.track_protocols = protocols;
     core.io.arg = &fds;
     core.io.can_enqueue = test_start_can;
@@ -70,6 +71,8 @@ int test_core_identity_frames(uint32_t uid, int can, int udp, int tcp) {
 	return -1;
     cs2_core_handle_frame(&core, CS2_SRC_CAN, -1, discovery);
     mfx_close(&core);
+    if (cs2_core_answer_ping(&core) < 0)
+	return -1;
     return 0;
 }
 

@@ -122,7 +122,7 @@ def udp_receive_path(packet):
     return ("can", frame_to_can(packet))
 
 
-def check_data(frame):
+def check_data(frame, guihash=0x4B0F):
     """Model of the logical processing of cs2_core_handle_frame() in
     src/cs2-core/cs2-core.c (formerly check_data() in src/can2lan.c).
 
@@ -139,7 +139,7 @@ def check_data(frame):
       and the copy request 0x0040af7e are answered locally, every other
       name is only acknowledged. The original request is forwarded to CAN.
     - 0x42 config data stream: a broadcast start (DLC 7) accepts the sender
-      hash; the copy response uses 0x0300. This stateless model cannot
+      hash; the copy response uses the recipient's hash. This stateless model cannot
       determine whether a data frame belongs to an active broadcast.
     - everything else (including 0x30/0x31 pings): forwarded unchanged.
     """
@@ -156,7 +156,7 @@ def check_data(frame):
             return True, bytes(out)
         return False, bytes(out)
     if cmd == 0x00420000:
-        return frame[4] == 7 or (canid & 0xFFFF) == 0x0300, bytes(out)
+        return frame[4] == 7 or (canid & 0xFFFF) == guihash, bytes(out)
     return False, bytes(out)
 
 
@@ -172,7 +172,8 @@ class ReassembleData:
     class StreamAborted(Exception):
         pass
 
-    def __init__(self):
+    def __init__(self, recipient_hash=0x4B0F):
+        self.recipient_hash = recipient_hash
         self.active = False
         self.deflated_size = 0
         self.crc = 0
@@ -187,7 +188,7 @@ class ReassembleData:
         hash_value = can_id & 0xFFFF
         if self.active and hash_value != self.stream_hash:
             return None
-        if (dlc == 6 and hash_value == 0x0300) or dlc == 7:
+        if (dlc == 6 and hash_value == self.recipient_hash) or dlc == 7:
             # stream start: announced deflated size and CRC
             self.deflated_size = int.from_bytes(packet[5:9], "big")
             self.crc = int.from_bytes(packet[9:11], "big")

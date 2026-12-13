@@ -57,51 +57,53 @@ static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 /* master mode: interval of the periodic CAN member ping in seconds */
 #define PING_TIME 10
 
-/* command 0x1B "Bootloader CAN gebunden" (service), sent before every CAN
-   member ping with DLC 0 as observed on the CS2 */
-static const unsigned char M_BOOTLOADER_CAN_BOUND[] =
-    { 0x00, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-/* Gleisbox (60113) start frame: enable selected track protocols */
-static const unsigned char M_GLEISBOX_PROTO_ENABLE[] =
-    { 0x00, 0x00, 0x03, 0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00 };
-/* command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0: query all
-   CAN bus members (also sent to TCP clients with the periodic master ping) */
-static const unsigned char M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[] =
-    { 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-/* The UID and software version are captured values, not a unique SRSEII identity. */
-static const unsigned char M_MASTER_PING_ANSWER[] =
-    { 0x00, 0x31, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x06, 0xFF, 0xFF };
+enum {
+    CS2_CMD_SYSTEM = 0x00,
+    CS2_CMD_PING = 0x18,
+    CS2_CMD_BOOTLOADER_CAN_BOUND = 0x1B,
+    CS2_CMD_CONFIG_REQUEST = 0x20,
+    CS2_CMD_CONFIG_STREAM = 0x21,
+    CS2_SYSTEM_TRACK_PROTOCOLS = 0x08,
+    CS2_TRACK_MM2 = 0x01,
+    CS2_TRACK_MFX = 0x02,
+    CS2_TRACK_DCC = 0x04,
+    CS2_TRACK_ALL = CS2_TRACK_MM2 | CS2_TRACK_MFX | CS2_TRACK_DCC,
+    CS2_DEVICE_GUI = 0xFFFF,
+    /* These software versions are compatibility values, not specification constants. */
+    CS2_MASTER_SW_VERSION = 0x0206,
+    CS2_SLAVE_SW_VERSION = 0x0402
+};
+
+static void cs2_frame_init(unsigned char *frame, unsigned int command, int response,
+			   uint16_t hash, unsigned char dlc) {
+    uint32_t canid = htonl(((uint32_t)command << 17) | ((uint32_t)response << 16) | hash);
+
+    memset(frame, 0, CAN_ENCAP_SIZE);
+    memcpy(frame, &canid, sizeof(canid));
+    frame[4] = dlc;
+}
+
+static void cs2_frame_ping_answer(unsigned char *frame, uint16_t hash, uint32_t uid,
+				  uint16_t version, uint16_t device_type) {
+    uint32_t uid_be = htonl(uid);
+    uint16_t version_be = htons(version);
+    uint16_t type_be = htons(device_type);
+
+    cs2_frame_init(frame, CS2_CMD_PING, 1, hash, 8);
+    memcpy(&frame[5], &uid_be, sizeof(uid_be));
+    memcpy(&frame[9], &version_be, sizeof(version_be));
+    memcpy(&frame[11], &type_be, sizeof(type_be));
+}
 
 static void cs2_core_init_identity(struct cs2_core_t *core, uint32_t uid) {
-    uint32_t network_uid = htonl(uid);
-    uint16_t network_hash;
-
+    core->device_uid = uid;
     core->device_hash = generateHash(uid);
-    network_hash = htons(core->device_hash);
-    memcpy(core->bootloader_can_bound, M_BOOTLOADER_CAN_BOUND, CAN_ENCAP_SIZE);
-    memcpy(core->member_ping, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, CAN_ENCAP_SIZE);
-    memcpy(core->master_ping_answer, M_MASTER_PING_ANSWER, CAN_ENCAP_SIZE);
-    memcpy(&core->bootloader_can_bound[2], &network_hash, sizeof(network_hash));
-    memcpy(&core->member_ping[2], &network_hash, sizeof(network_hash));
-    memcpy(&core->master_ping_answer[2], &network_hash, sizeof(network_hash));
-    memcpy(&core->master_ping_answer[5], &network_uid, sizeof(network_uid));
+    core->cfg.guihash = core->device_hash;
+    cs2_frame_init(core->bootloader_can_bound, CS2_CMD_BOOTLOADER_CAN_BOUND, 0, core->device_hash, 0);
+    cs2_frame_init(core->member_ping, CS2_CMD_PING, 0, core->device_hash, 0);
+    cs2_frame_ping_answer(core->master_ping_answer, core->device_hash, uid,
+			  CS2_MASTER_SW_VERSION, CS2_DEVICE_GUI);
 }
-/* fake CS2 ping answers of further bus members, sent in slave mode */
-static unsigned char M_CAN_PING_CS2_1[] =
-    { 0x00, 0x31, 0x63, 0x4A, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF, 0xF0 };
-static unsigned char M_CAN_PING_CS2_2[] =
-    { 0x00, 0x31, 0x63, 0x4B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x03, 0x44, 0x00, 0x00 };
-/* our CAN member ping answer (slave mode): response bit set, DLC 8,
-   SW version 0x0402, device id 0xFFFF (CS2-GUI) */
-static unsigned char M_CAN_PING_CS2_3[] =
-    { 0x00, 0x31, 0x03, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF, 0xFF };
-static unsigned char M_PING_RESPONSE[] =
-    { 0x00, 0x30, 0x00, 0x00, 0x00 };
-
-/* config data stream commands */
-static unsigned char GETCONFIG[]      = { 0x00, 0x40, 0xaf, 0x7e, 0x08 };
-static unsigned char GETCONFIG_DATA[] = { 0x00, 0x42, 0x03, 0x00, 0x08 };
-
 /* config request name -> local config file */
 static char *cs2_configs[][2] = {
     { "loks", "lokomotive.cs2" },
@@ -959,7 +961,6 @@ typedef int (*cs2_config_send_fn)(void *arg, int destination, unsigned char *dat
 #define windowBits 15
 #define MAX_CONFIG_STREAM_SIZE (4 * 1024 * 1024)
 
-static unsigned char GETCONFIG_RESPONSE[] = { 0x00, 0x42, 0x03, 0x00, 0x06 };
 char *rmcrlf(char *s, int slen);
 void print_pages(char **page_name);
 
@@ -1016,7 +1017,7 @@ static int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned
     char *filename;
     char *ptr;
 
-    if (memcmp(netframe, GETCONFIG_DATA, 2) != 0)
+    if (netframe[0] != 0 || netframe[1] != (CS2_CMD_CONFIG_STREAM << 1))
 	return 1;
     memcpy(&hash, &netframe[2], sizeof(hash));
     hash = ntohs(hash);
@@ -1025,7 +1026,7 @@ static int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned
 	return 1;
     }
 
-    if ((memcmp(netframe, GETCONFIG_RESPONSE, 5) == 0) || netframe[4] == 7) {
+    if ((netframe[4] == 6 && hash == config_data->guihash) || netframe[4] == 7) {
 	memcpy(&temp, &netframe[5], 4);
 	temp = ntohl(temp);
 	if (temp > MAX_CONFIG_STREAM_SIZE) {
@@ -1117,8 +1118,7 @@ static int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned
 		    break;
 		case CS2_STATE_NORMAL_CONFIG:
 		    if (cs2_configs[config_data->next][0]) {
-			memset(newframe, 0, CAN_ENCAP_SIZE);
-			memcpy(newframe, GETCONFIG, 5);
+			cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, config_data->guihash, 8);
 			if (config_data->verbose)
 			    printf("getting %s filename %s\n", cs2_configs[config_data->next][0], cs2_configs[config_data->next][1]);
 			config_data->name = cs2_configs[config_data->next][1];
@@ -1169,8 +1169,7 @@ static int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned
 		    /* falls through */
 		case CS2_STATE_GET_TRACKS:
 		    if (config_data->page_name[config_data->track_index]) {
-			memset(newframe, 0, CAN_ENCAP_SIZE);
-			memcpy(newframe, GETCONFIG, 5);
+			cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, config_data->guihash, 8);
 			config_data->name = config_data->page_name[config_data->track_index];
 			sprintf((char *)&newframe[5], "gbs-%d", config_data->track_index);
 			if (config_data->verbose)
@@ -1631,11 +1630,11 @@ int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols) {
 	end = strchr(text, ',');
 	len = end ? (size_t)(end - text) : strlen(text);
 	if (len == 3 && strncasecmp(text, "mm2", len) == 0)
-	    mask |= 0x01;
+	    mask |= CS2_TRACK_MM2;
 	else if (len == 3 && strncasecmp(text, "mfx", len) == 0)
-	    mask |= 0x02;
+	    mask |= CS2_TRACK_MFX;
 	else if (len == 3 && strncasecmp(text, "dcc", len) == 0)
-	    mask |= 0x04;
+	    mask |= CS2_TRACK_DCC;
 	else
 	    return -1;
 	text = end ? end + 1 : NULL;
@@ -1653,9 +1652,10 @@ int cs2_core_send_start_frames(struct cs2_core_t *core) {
     int ret = 0;
     unsigned char frame[CAN_ENCAP_SIZE];
 
-    memcpy(frame, M_GLEISBOX_PROTO_ENABLE, sizeof(frame));
-    if (core->track_protocols)
-	frame[10] = core->track_protocols;
+    cs2_frame_init(frame, CS2_CMD_SYSTEM, 0, core->device_hash, 6);
+    /* Target UID 0 addresses all devices. */
+    frame[9] = CS2_SYSTEM_TRACK_PROTOCOLS;
+    frame[10] = core->track_protocols ? core->track_protocols : CS2_TRACK_ALL;
     if (core->io.can_enqueue(core->io.arg, frame) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't enable track protocols");
 	return -1;
@@ -1743,7 +1743,8 @@ int cs2_core_answer_ping(struct cs2_core_t *core) {
     unsigned char netframe[CAN_ENCAP_SIZE];
     int ret = 0;
 
-    memcpy(netframe, M_CAN_PING_CS2_3, CAN_ENCAP_SIZE);
+    cs2_frame_ping_answer(netframe, core->device_hash, core->device_uid,
+			  CS2_SLAVE_SW_VERSION, CS2_DEVICE_GUI);
     if (core->io.can_enqueue(core->io.arg, netframe) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't queue CAN ping answer");
 	ret = -1;
@@ -1784,8 +1785,7 @@ int cs2_core_copy_config(struct cs2_core_t *core) {
 	ptr = strstr(core->cfg.dir, "gleisbilder/");
 	if (ptr)
 	    *ptr = 0;
-	memset(newframe, 0, CAN_ENCAP_SIZE);
-	memcpy(newframe, GETCONFIG, 5);
+	cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, core->device_hash, 8);
 	/* TODO */
 
 	if (core->cfg.verbose)
@@ -2741,7 +2741,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 	    return;
 	}
 	if ((canid & 0xFFFF0000UL) == 0x00300000UL) {
-	    if (core->slave) {
+	    if (core->slave && netframe[4] == 0) {
 		if (core->cfg.verbose)
 		    printf("                received CAN ping\n");
 		cs2_core_answer_ping(core);
@@ -2770,7 +2770,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     switch (canid & 0xFFFF0000UL) {
     case (0x00300000UL):
 	/* slave mode: answer CAN member pings on CAN, UDP and all TCP clients */
-	if (core->slave) {
+	if (core->slave && netframe[4] == 0) {
 	    if (core->cfg.verbose)
 		printf("                received CAN ping\n");
 	    cs2_core_answer_ping(core);
@@ -2793,7 +2793,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		if (core->slave) {
 		    if (core->cfg.verbose)
 			printf("                received CAN ping\n");
-		    memcpy(netframe, M_PING_RESPONSE, 5);
+		    cs2_frame_init(netframe, CS2_CMD_PING, 0, core->device_hash, 0);
 		    if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
 			fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping) error:", strerror(errno));
 		    } else {
@@ -2806,9 +2806,20 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		    cs2_core_copy_config(core);
 	    }
 	    if (core->slave) {
+		/* Legacy simulation, not real device identities: UID 0 is the broadcast address. */
+		enum {
+		    EMULATED_MEMBER_HASH = 0x634A,
+		    EMULATED_MEMBER_VERSION = 0x0402,
+		    EMULATED_MEMBER_TYPE = 0xFFF0,
+		    EMULATED_GFP_HASH = 0x634B,
+		    EMULATED_GFP_VERSION = 0x0344,
+		    EMULATED_GFP_TYPE = 0x0000,
+		    EMULATED_DEVICE_UID = 0
+		};
 		if (core->cfg.verbose)
 		    printf("                received CAN ping\n");
-		memcpy(netframe, M_CAN_PING_CS2_1, 13);
+		cs2_frame_ping_answer(netframe, EMULATED_MEMBER_HASH, EMULATED_DEVICE_UID,
+				      EMULATED_MEMBER_VERSION, EMULATED_MEMBER_TYPE);
 		if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
 		    fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping fake memeber) error:", strerror(errno));
 		} else {
@@ -2816,7 +2827,8 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		    if (core->cfg.verbose)
 			printf("                replied CAN ping (fake member)\n");
 		}
-		memcpy(netframe, M_CAN_PING_CS2_2, 13);
+		cs2_frame_ping_answer(netframe, EMULATED_GFP_HASH, EMULATED_DEVICE_UID,
+				      EMULATED_GFP_VERSION, EMULATED_GFP_TYPE);
 		if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
 		    fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping fake member) error:", strerror(errno));
 		} else {

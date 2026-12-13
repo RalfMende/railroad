@@ -35,15 +35,15 @@ MAX_CONFIG_STREAM_SIZE = 4 * 1024 * 1024  # implementation limit in cs2-core.c
 CRC, COMPRESSED, BCCHANGE = 0x01, 0x02, 0x04
 
 CAN_FRAME = struct.Struct("=IB3x8s")  # struct can_frame: 16 bytes
-M_GLEISBOX_ALL_PROTO_ENABLE = bytes.fromhex("00000301060000000008070000")
+M_GLEISBOX_ALL_PROTO_ENABLE = bytes.fromhex("00004b0f060000000008070000")
 # command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0
 M_SOFTWARE_VERSION_REQUEST_MEMBER_PING = bytes.fromhex("00304b0f000000000000000000")
 M_MASTER_PING_ANSWER = bytes.fromhex("00314b0f0803cc8ac30206ffff")
-# ping answer of the slave mode (M_CAN_PING_CS2_3 in src/cs2-core/cs2-core.c):
-# response bit set, DLC 8, SW version 0x0402, device id 0xFFFF (CS2-GUI)
-M_CAN_PING_ANSWER = bytes([0x00, 0x31, 0x03, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF, 0xFF])
+# ping answer of the slave mode:
+# response bit set, DLC 8, core UID, SW version 0x0402, device id 0xFFFF (CS2-GUI)
+M_CAN_PING_ANSWER = bytes.fromhex("00314b0f0803cc8ac30402ffff")
 # command 0x1B "Bootloader CAN gebunden" (service), sent with every periodic
-# ping in master mode (M_BOOTLOADER_CAN_BOUND in src/cs2-core/cs2-core.c)
+# ping in master mode
 M_BOOTLOADER_CAN_BOUND = bytes.fromhex("00364b0f000000000000000000")
 PING_TIME = 10  # master mode ping interval in seconds (src/cs2-core/cs2-core.c)
 
@@ -470,7 +470,7 @@ class StreamReceptionFixture:
         self.path = os.path.join(self.dir, "lokomotive.cs2")
         with open(self.path, "wb") as fp:
             fp.write(self.ORIGINAL)
-        self.cfg = ConfigData(dir=os.fsencode(self.dir + "/"), name=b"lokomotive.cs2")
+        self.cfg = ConfigData(dir=os.fsencode(self.dir + "/"), name=b"lokomotive.cs2", guihash=0x4B0F)
         self.addCleanup(self.free_buffers)
 
     def free_buffers(self):
@@ -489,14 +489,14 @@ class StreamReceptionFixture:
             return fp.read()
 
     def frames(self):
-        return model_config_stream(self.CONTENT, 0x00420300)
+        return model_config_stream(self.CONTENT, 0x00424B0F)
 
     def compressed_frames(self, compressed, inflated_size):
         payload = inflated_size.to_bytes(4, "big") + compressed
         padded = payload.ljust((len(payload) + 7) // 8 * 8, b"\0")
-        header = (bytes.fromhex("00420300") + b"\x06" + len(payload).to_bytes(4, "big")
+        header = (bytes.fromhex("00424b0f") + b"\x06" + len(payload).to_bytes(4, "big")
                   + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
-        return [header] + [bytes.fromhex("0042030008") + padded[i:i + 8]
+        return [header] + [bytes.fromhex("00424b0f08") + padded[i:i + 8]
                            for i in range(0, len(padded), 8)]
 
     def start_copy(self):

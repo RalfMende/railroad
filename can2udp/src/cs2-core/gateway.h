@@ -112,7 +112,7 @@ struct cs2_config_data_t {
     int deflated_size_counter;
     int inflated_size;
     uint16_t crc;
-    uint16_t guihash;
+    uint16_t guihash;		/* recipient hash for config copy requests */
     char *dir;
     char *name;
     int next;

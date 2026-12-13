@@ -16,7 +16,7 @@ class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
         self.assertFalse(self.cfg.start or self.cfg.stream)
 
     def test_empty_config_stream_writes_empty_file(self):
-        self.feed(model_config_stream(b"", 0x00420300))
+        self.feed(model_config_stream(b"", 0x00424B0F))
         self.assertEqual(self.content(), b"")
         self.assertFalse(self.cfg.start or self.cfg.stream)
 
@@ -24,7 +24,7 @@ class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
         for size in (1, 7, 8, 9, 256, 4096):
             with self.subTest(size=size):
                 content = bytes(i % 251 for i in range(size))
-                self.feed(model_config_stream(content, 0x00420300))
+                self.feed(model_config_stream(content, 0x00424B0F))
                 self.assertEqual(self.content(), content)
 
     def test_crc_error_does_not_replace_config_and_receiver_recovers(self):

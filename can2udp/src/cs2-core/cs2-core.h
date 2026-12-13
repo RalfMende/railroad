@@ -89,6 +89,7 @@ struct cs2_core_t {
     struct cs2_loknamen_request *loknamen_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
+    uint32_t device_uid;
     uint16_t device_hash;
     uint16_t mfx_session;		/* master session.id; not sent to GFP at startup */
     unsigned char bootloader_can_bound[CAN_ENCAP_SIZE];

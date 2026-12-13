@@ -103,7 +103,7 @@ class TestStreamReception(unittest.TestCase):
 
     CONTENT = b"[lokomotive]\nname\n .name=BR 140\n"
 
-    def _stream_frames(self, content=CONTENT, canid=0x00420300):
+    def _stream_frames(self, content=CONTENT, canid=0x00424B0F):
         return send_tcp_config_data(content, canid)
 
     def test_valid_stream_roundtrip(self):
@@ -153,7 +153,7 @@ class TestStreamReception(unittest.TestCase):
     def test_oversized_announcement_aborts(self):
         rx = ReassembleData()
         header = bytearray(CAN_ENCAP_SIZE)
-        header[0:4] = (0x00420300).to_bytes(4, "big")
+        header[0:4] = (0x00424B0F).to_bytes(4, "big")
         header[4] = 6
         header[5:9] = (MAX_CONFIG_STREAM_SIZE + 1).to_bytes(4, "big")
         with self.assertRaises(ReassembleData.StreamAborted):
@@ -180,6 +180,7 @@ class TestNativeCoreStart(LibTestCase):
             "0030234c000000000000000000",
             "0031234c08123456780206ffff",
             "0004234c068765432100010000",
+            "0031234c08123456780402ffff",
         ))
         for _, peer in pairs:
             self.assertEqual(recv_exact(peer, len(expected)), expected)
@@ -192,7 +193,7 @@ class TestNativeCoreStart(LibTestCase):
         self.assertEqual(native_support.LIB.test_core_send_start_frames(
             *[pair[0].fileno() for pair in pairs], 5), 0)
         for _, peer in pairs:
-            self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00000301060000000008050000"))
+            self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00004b0f060000000008050000"))
 
     def test_start_frame_reports_udp_failure_and_still_sends_tcp(self):
         can, can_peer = socket.socketpair()
@@ -357,9 +358,17 @@ class TestNativeStreamReception(StreamReceptionFixture, LibTestCase):
         self.assertEqual(self.feed(self.frames())[-1], 1)
         self.assertEqual(self.content(), self.CONTENT)
         self.assertEqual(recv_exact(peer, 13),
-                         bytes([0x00, 0x40, 0xAF, 0x7E, 0x08]) + b"mags\0\0\0\0")
+                         bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
         self.assertEqual(self.cfg.state, 1)
         self.assertEqual(self.cfg.next, 2)
+
+    def test_copy_uses_its_own_hash_for_requests_and_responses(self):
+        self.cfg.guihash = 0x634A
+        peer = self.start_copy()
+        frames = model_config_stream(self.CONTENT, 0x0042634A)
+        self.assertEqual(self.feed(frames)[-1], 1)
+        self.assertEqual(self.content(), self.CONTENT)
+        self.assertEqual(recv_exact(peer, 13), bytes.fromhex("0040634a08") + b"mags\0\0\0\0")
 
     def test_copy_stops_if_next_request_cannot_be_sent(self):
         peer = self.start_copy()
@@ -717,13 +726,13 @@ class TestNativeBroadcastGateway(unittest.TestCase):
         self.assertIsNotNone(gw.bus_recv())
         client = gw.connect()
         client.sendall(M_CAN_PING_ANSWER)
-        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0040af7e08") + b"loks\0\0\0\0")
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("00404b0f08") + b"loks\0\0\0\0")
         self.assertEqual(gw.bus_recv(), frame_to_can(M_CAN_PING_ANSWER))
 
         content = b"[lokomotive]\n .name=copied\n"
-        frames = model_config_stream(content, 0x00420300)
+        frames = model_config_stream(content, 0x00424B0F)
         client.sendall(b"".join(frames))
-        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0040af7e08") + b"mags\0\0\0\0")
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
         self.assertEqual([gw.bus_recv() for _ in frames], [frame_to_can(f) for f in frames])
         with open(os.path.join(config_dir, "lokomotive.cs2"), "rb") as fp:
             self.assertEqual(fp.read(), content)
@@ -1234,11 +1243,18 @@ class TestNativeGatewaySlave(unittest.TestCase):
                           "slave must not send the periodic CAN member ping")
         self.assertIsNone(self.gw.udp_recv(0.2), "slave must not broadcast the bootloader frame")
 
+    def test_slave_ignores_ping_request_with_data(self):
+        request = bytes.fromhex("00304711010100000000000000")
+        self.gw.bus_send(0x00304711, b"\x01")
+        self.assertEqual(self.gw.udp_recv(), request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+
     def test_slave_udp_ping_answer_is_forwarded_unchanged(self):
         answer = bytes.fromhex("0031634a08010203040402eeee")
         self.gw.udp_send(answer)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(answer))
-        self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0030000000") + answer[5:])
+        self.assertEqual(self.gw.udp_recv(), bytes.fromhex("00304b0f000000000000000000"))
         self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0031634a08000000000402fff0"))
         self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0031634b080000000003440000"))
 
