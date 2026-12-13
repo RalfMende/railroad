@@ -157,6 +157,18 @@ class TestNativeGatewaySlave(unittest.TestCase):
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertIsNone(self.gw.udp_recv(0.2))
 
+    def test_slave_legacy_hash_does_not_start_config_copy(self):
+        client = self.gw.connect()
+        client.sendall(M_MASTER_PING_ANSWER)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_MASTER_PING_ANSWER))
+        request = bytes.fromhex("0040af7e08") + b"loks\0\0\0\0"
+        self.gw.udp_send(request)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        self.assertIsNone(self.gw.udp_recv(0.2))
+        client.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
+
     def test_slave_does_not_answer_tcp_config_requests(self):
         client = self.gw.connect()
         requests = [

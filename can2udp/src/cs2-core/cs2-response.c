@@ -65,13 +65,6 @@ int cs2_response_config_ack(struct cs2_core_t *core, enum cs2_core_source source
     return sent;
 }
 
-void cs2_response_copy_ack(struct cs2_core_t *core, int tcp_socket, unsigned char *frame) {
-    if (cs2_response_tcp_frame(core, tcp_socket, frame, CAN_ENCAP_SIZE) < 0)
-	syslog(LOG_ERR, "%s: failed to send TCP copy acknowledgement\n", __func__);
-    if (cs2_response_udp_frame(core, -1, frame, CAN_ENCAP_SIZE) < 0)
-	syslog(LOG_ERR, "%s: failed to send UDP copy acknowledgement\n", __func__);
-}
-
 void cs2_response_config_stream(struct cs2_core_t *core, int tcp_socket, uint32_t canid,
 				const char *name, const uint8_t *data, size_t length,
 				int udp_ready, int tcp_ready) {

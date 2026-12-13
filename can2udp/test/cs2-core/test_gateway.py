@@ -104,10 +104,10 @@ class TestTcpToCan(unittest.TestCase):
             self.assertTrue(answered, name)
             self.assertEqual(out, request, name)
 
-    def test_copy_request_answered_and_forwarded(self):
-        request = self._request(b"", can_id=0x0040AF7E)
+    def test_config_request_hash_does_not_change_name_handling(self):
+        request = self._request(b"unknown", can_id=0x0040AF7E)
         answered, out = check_data(request)
-        self.assertTrue(answered)
+        self.assertFalse(answered)
         self.assertEqual(out, request)
 
     def test_unknown_config_request_forwarded_unchanged(self):
@@ -600,6 +600,15 @@ class TestNativeGateway(unittest.TestCase):
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertIsNone(self.gw.udp_recv(0.2))
 
+    def test_udp_config_request_with_legacy_hash_is_answered_normally(self):
+        request = bytes.fromhex("0040af7e08") + b"loks\0\0\0\0"
+        self.gw.udp_send(request)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+        with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
+            expected = model_config_stream(fp.read(), 0x0040AF7E)
+        self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+
     def test_udp_config_request_with_invalid_dlc_is_not_answered(self):
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x07]) + b"loks\0\0\0\0"
         self.gw.udp_send(request)
@@ -662,15 +671,18 @@ class TestNativeGateway(unittest.TestCase):
         self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
         self.assertIsNone(self.gw.udp_recv(0.2))
 
-    def test_tcp_copy_request_is_forwarded_unchanged(self):
+    def test_tcp_config_request_with_legacy_hash_is_answered_normally(self):
         client = self.gw.connect()
-        request = bytes([0x00, 0x40, 0xAF, 0x7E, 0x08]) + b"1234\0\0\0\0"
+        request = bytes([0x00, 0x40, 0xAF, 0x7E, 0x08]) + b"loks\0\0\0\0"
         client.sendall(request)
-        self.assertEqual(recv_exact(client, 13),
-                         bytes([0x00, 0x41, 0xAF, 0x7E, 0x04]) + b"copy\0\0\0\0")
+        ack = bytes([0x00, 0x41]) + request[2:]
+        self.assertEqual(recv_exact(client, 13), ack)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertEqual(self.gw.udp_recv(),
-                         bytes([0x00, 0x41, 0xAF, 0x7E, 0x04]) + b"copy\0\0\0\0")
+        self.assertEqual(self.gw.udp_recv(), ack)
+        with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
+            expected = model_config_stream(fp.read(), 0x0040AF7E)
+        self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+        self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
         self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_invalid_page_request_is_survived(self):

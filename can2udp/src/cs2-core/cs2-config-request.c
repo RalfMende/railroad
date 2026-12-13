@@ -694,13 +694,11 @@ int cs2_config_is_status_request(const char *name) {
 
 void cs2_config_handle_network_request(struct cs2_core_t *core,
 	enum cs2_core_source source, int tcp_socket, uint32_t canid, unsigned char *frame) {
-    enum { CS2_LEGACY_COPY_TRIGGER_HASH = 0xAF7E,
-	   CS2_CAN_CONFIG_REQUEST = CS2_CMD_CONFIG_REQUEST << 17,
-	   CS2_CAN_RESPONSE_BIT = 1U << 16 };
+    enum { CS2_CAN_RESPONSE_BIT = 1U << 16 };
     unsigned char reply[CAN_ENCAP_SIZE];
     char config_name[9];
     char gbs_name[MAXLINE];
-    int udp_ready, tcp_ready;
+    int sent, udp_ready, tcp_ready;
 
     if (source == CS2_SRC_TCP && core->slave)
 	return;
@@ -708,97 +706,73 @@ void cs2_config_handle_network_request(struct cs2_core_t *core,
 	syslog(LOG_WARNING, "%s: ignoring config request with DLC %u\n", __func__, frame[4]);
 	return;
     }
-    if (source == CS2_SRC_UDP) {
-	/* check for initiated config request */
-	if (canid == (CS2_CAN_CONFIG_REQUEST | CS2_LEGACY_COPY_TRIGGER_HASH)) {
-	    if (core->cfg.verbose)
-		printf("copy config request\n");
-	    syslog(LOG_NOTICE, "%s %d: copy config request\n", __func__, __LINE__);
-	    core->cfg.cs2_config_copy = 1;
-	    cs2_core_copy_config(core);
-	    return;
-	}
-	if (core->slave)
-	    return;
-    }
+    if (source == CS2_SRC_UDP && core->slave)
+	return;
     memcpy(reply, frame, CAN_ENCAP_SIZE);
     reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
-    /* check for special copy request */
-    if (canid == (CS2_CAN_CONFIG_REQUEST | CS2_LEGACY_COPY_TRIGGER_HASH)) {
-	reply[4] = 4;
-	strcpy((char *)&reply[5], "copy");
-	cs2_response_copy_ack(core, tcp_socket, reply);
-	if (core->cfg.verbose)
-	    printf("CAN member copy request\n");
-	syslog(LOG_NOTICE, "%s: CAN member copy request\n", __func__);
-	core->cfg.cs2_config_copy = 1;
-    } else {
-	strncpy(config_name, (char *)&frame[5], 8);
-	config_name[8] = '\0';
-	syslog(LOG_NOTICE, "%s: config request >%s<\n", __func__, config_name);
-	if (core->cfg.verbose)
-	    printf("%s ID 0x%08x %s\n", __func__, canid, config_name);
-	int sent = cs2_response_config_ack(core, source, tcp_socket, reply);
-	udp_ready = (sent & CS2_RESPONSE_UDP_SENT) != 0;
-	tcp_ready = (sent & CS2_RESPONSE_TCP_SENT) != 0;
-	if (strcmp("loks", config_name) == 0) {
-	    syslog(LOG_NOTICE, "%s: sending lokomotive.cs2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "lokomotive.cs2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strcmp("mags", config_name) == 0) {
-	    syslog(LOG_NOTICE, "%s: sending magnetartikel.cs2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "magnetartikel.cs2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strncmp("gbs-", config_name, 4) == 0) {
-	    char *end;
-	    long page_number = strtol(&config_name[4], &end, 10);
-	    if (isdigit((unsigned char)config_name[4]) && *end == '\0' &&
-		page_number < MAX_TRACK_PAGE && page_name && page_name[page_number]) {
-		int path_len = snprintf(gbs_name, sizeof(gbs_name), "gleisbilder/%s", page_name[page_number]);
-		if (path_len < 0 || (size_t)path_len >= sizeof(gbs_name)) {
-		    syslog(LOG_ERR, "%s: track page path is too long\n", __func__);
-		    return;
-		}
-		syslog(LOG_NOTICE, "%s: sending %s\n", __func__, gbs_name);
-		cs2_core_send_config(core, tcp_socket, gbs_name, canid, udp_ready, tcp_ready);
+    strncpy(config_name, (char *)&frame[5], 8);
+    config_name[8] = '\0';
+    syslog(LOG_NOTICE, "%s: config request >%s<\n", __func__, config_name);
+    if (core->cfg.verbose)
+	printf("%s ID 0x%08x %s\n", __func__, canid, config_name);
+    sent = cs2_response_config_ack(core, source, tcp_socket, reply);
+    udp_ready = (sent & CS2_RESPONSE_UDP_SENT) != 0;
+    tcp_ready = (sent & CS2_RESPONSE_TCP_SENT) != 0;
+    if (strcmp("loks", config_name) == 0) {
+	syslog(LOG_NOTICE, "%s: sending lokomotive.cs2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "lokomotive.cs2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strcmp("mags", config_name) == 0) {
+	syslog(LOG_NOTICE, "%s: sending magnetartikel.cs2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "magnetartikel.cs2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strncmp("gbs-", config_name, 4) == 0) {
+	char *end;
+	long page_number = strtol(&config_name[4], &end, 10);
+	if (isdigit((unsigned char)config_name[4]) && *end == '\0' &&
+	    page_number < MAX_TRACK_PAGE && page_name && page_name[page_number]) {
+	    int path_len = snprintf(gbs_name, sizeof(gbs_name), "gleisbilder/%s", page_name[page_number]);
+	    if (path_len < 0 || (size_t)path_len >= sizeof(gbs_name)) {
+		syslog(LOG_ERR, "%s: track page path is too long\n", __func__);
 		return;
 	    }
-	    syslog(LOG_NOTICE, "%s: can't send config page %s\n", __func__, config_name);
-	    return;
-	} else if (strcmp("gbs", config_name) == 0) {
-	    syslog(LOG_NOTICE, "%s: sending gleisbild.cs2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "gleisbild.cs2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strcmp("fs", config_name) == 0) {
-	    syslog(LOG_NOTICE, "%s: sending fahrstrassen.cs2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "fahrstrassen.cs2", canid, udp_ready, tcp_ready);
+	    syslog(LOG_NOTICE, "%s: sending %s\n", __func__, gbs_name);
+	    cs2_core_send_config(core, tcp_socket, gbs_name, canid, udp_ready, tcp_ready);
 	    return;
 	}
-	/* TODO : these files depends on different internal states */
-	else if (strcmp("lokstat", config_name) == 0) {
-	    /* fprintf(stderr, "%s: lokstat (lokomotive.sr2) not implemented yet\n", __func__); */
-	    syslog(LOG_NOTICE, "%s: sending lokomotive.sr2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "lokomotive.sr2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strcmp("magstat", config_name) == 0) {
-	    /* fprintf(stderr, "%s: magstat (magnetartikel.sr2) not implemented yet\n\n", __func__); */
-	    syslog(LOG_NOTICE, "%s: sending magnetartikel.sr2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "magnetartikel.sr2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strcmp("gbsstat", config_name) == 0) {
-	    /* fprintf(stderr, "%s: gbsstat (gleisbild.sr2) not implemented yet\n\n", __func__); */
-	    syslog(LOG_NOTICE, "%s: sending gleisbild.sr2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "gleisbild.sr2", canid, udp_ready, tcp_ready);
-	    return;
-	} else if (strcmp("fsstat", config_name) == 0) {
-	    /* fprintf(stderr, "%s: fsstat (fahrstrassen.sr2) not implemented yet\n\n", __func__); */
-	    syslog(LOG_NOTICE, "%s: sending fahrstrassen.sr2\n", __func__);
-	    cs2_core_send_config(core, tcp_socket, "fahrstrassen.sr2", canid, udp_ready, tcp_ready);
-	    return;
-	}
+	syslog(LOG_NOTICE, "%s: can't send config page %s\n", __func__, config_name);
+	return;
+    } else if (strcmp("gbs", config_name) == 0) {
+	syslog(LOG_NOTICE, "%s: sending gleisbild.cs2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "gleisbild.cs2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strcmp("fs", config_name) == 0) {
+	syslog(LOG_NOTICE, "%s: sending fahrstrassen.cs2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "fahrstrassen.cs2", canid, udp_ready, tcp_ready);
 	return;
     }
-    return;
+    /* TODO : these files depends on different internal states */
+    else if (strcmp("lokstat", config_name) == 0) {
+	/* fprintf(stderr, "%s: lokstat (lokomotive.sr2) not implemented yet\n", __func__); */
+	syslog(LOG_NOTICE, "%s: sending lokomotive.sr2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "lokomotive.sr2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strcmp("magstat", config_name) == 0) {
+	/* fprintf(stderr, "%s: magstat (magnetartikel.sr2) not implemented yet\n\n", __func__); */
+	syslog(LOG_NOTICE, "%s: sending magnetartikel.sr2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "magnetartikel.sr2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strcmp("gbsstat", config_name) == 0) {
+	/* fprintf(stderr, "%s: gbsstat (gleisbild.sr2) not implemented yet\n\n", __func__); */
+	syslog(LOG_NOTICE, "%s: sending gleisbild.sr2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "gleisbild.sr2", canid, udp_ready, tcp_ready);
+	return;
+    } else if (strcmp("fsstat", config_name) == 0) {
+	/* fprintf(stderr, "%s: fsstat (fahrstrassen.sr2) not implemented yet\n\n", __func__); */
+	syslog(LOG_NOTICE, "%s: sending fahrstrassen.sr2\n", __func__);
+	cs2_core_send_config(core, tcp_socket, "fahrstrassen.sr2", canid, udp_ready, tcp_ready);
+	return;
+    }
 }
 
 void cs2_config_request_close(struct cs2_core_t *core) {

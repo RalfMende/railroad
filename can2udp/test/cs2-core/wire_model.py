@@ -129,15 +129,15 @@ def check_data(frame, guihash=0x4B0F):
     The gateway forwards every received frame; the core additionally answers
     requests. Takes a 13-byte TCP frame and returns (answered, frame_out):
     answered is True if the core handles the frame locally (config data
-    request for a name served by can2lan, copy request, config stream of an
+    request for a name served by cs2-core, config stream of an
     initiated copy request), frame_out is the frame as forwarded by the
     gateway afterwards.
 
     Modelled branches (verified against the C code):
     - 0x40 config data request: ack with response bit set in a copy; the
       names loks, mags, gbs, gbs-N, fs, lokstat, magstat, gbsstat, fsstat
-      and the copy request 0x0040af7e are answered locally, every other
-      name is only acknowledged. The original request is forwarded to CAN.
+      are answered locally, every other name is only acknowledged. The
+      original request is forwarded to CAN.
     - 0x42 config data stream: a broadcast start (DLC 7) accepts the sender
       hash; the copy response uses the recipient's hash. This stateless model cannot
       determine whether a data frame belongs to an active broadcast.
@@ -149,8 +149,6 @@ def check_data(frame, guihash=0x4B0F):
     if cmd == 0x00400000:
         if frame[4] != 8:
             return False, bytes(out)
-        if canid == 0x0040AF7E:
-            return True, bytes(out)
         name = bytes(frame[5:13]).split(b"\x00")[0]
         if name in LOCAL_CONFIG_NAMES or name.startswith(b"gbs-"):
             return True, bytes(out)

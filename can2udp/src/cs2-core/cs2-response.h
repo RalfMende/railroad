@@ -15,7 +15,6 @@ int cs2_core_send_config_response(struct cs2_core_t *core, enum cs2_core_source 
 				  int tcp_socket, unsigned char *frame);
 int cs2_response_config_ack(struct cs2_core_t *core, enum cs2_core_source source,
 			    int tcp_socket, unsigned char *frame);
-void cs2_response_copy_ack(struct cs2_core_t *core, int tcp_socket, unsigned char *frame);
 void cs2_response_config_stream(struct cs2_core_t *core, int tcp_socket, uint32_t canid,
 				const char *name, const uint8_t *data, size_t length,
 				int udp_ready, int tcp_ready);
