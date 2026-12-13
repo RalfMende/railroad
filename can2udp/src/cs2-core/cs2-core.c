@@ -333,6 +333,159 @@ static int cs2_core_load_locos(struct cs2_core_t *core, char *filename) {
     return 0;
 }
 
+struct cs2_session_location {
+    size_t section_end;
+    size_t value_start;
+    size_t value_end;
+    uint16_t value;
+    int has_section;
+    int has_value;
+    int out_of_range;
+};
+
+static int cs2_core_find_session(const struct cs2_config_document *document,
+				 struct cs2_session_location *session) {
+    size_t pos = 0;
+    int in_session = 0;
+
+    memset(session, 0, sizeof(*session));
+    session->section_end = document->count ? document->records[0].start : document->length;
+    while (pos < document->length) {
+	size_t line = pos, start, end;
+	while (pos < document->length && document->data[pos] != '\n')
+	    pos++;
+	end = pos;
+	if (pos < document->length)
+	    pos++;
+	start = line;
+	while (start < end && (document->data[start] == ' ' || document->data[start] == '\t'))
+	    start++;
+	while (end > start && (document->data[end - 1] == '\r' ||
+			       document->data[end - 1] == ' ' || document->data[end - 1] == '\t'))
+	    end--;
+	if (start == end)
+	    continue;
+	if (document->data[start] != '.') {
+	    if (in_session) {
+		session->section_end = line;
+		in_session = 0;
+	    }
+	    if (end - start == 7 && memcmp(document->data + start, "session", 7) == 0) {
+		if (session->has_section) {
+		    syslog(LOG_ERR, "%s: duplicate session section\n", __func__);
+		    return -1;
+		}
+		session->has_section = 1;
+		session->section_end = document->length;
+		in_session = 1;
+	    }
+	    continue;
+	}
+	if (in_session && end - start >= 4 &&
+	    memcmp(document->data + start, ".id=", 4) == 0) {
+	    size_t value_start = start + 4, i;
+	    unsigned int value = 0;
+	    if (session->has_value) {
+		syslog(LOG_ERR, "%s: duplicate session.id\n", __func__);
+		return -1;
+	    }
+	    while (value_start < end &&
+		   (document->data[value_start] == ' ' || document->data[value_start] == '\t'))
+		value_start++;
+	    if (value_start == end) {
+		syslog(LOG_ERR, "%s: empty session.id\n", __func__);
+		return -1;
+	    }
+	    for (i = value_start; i < end; i++) {
+		unsigned char digit = document->data[i];
+		if (digit < '0' || digit > '9') {
+		    syslog(LOG_ERR, "%s: invalid session.id\n", __func__);
+		    return -1;
+		}
+		if (value <= UINT16_MAX)
+		    value = value * 10U + (digit - '0');
+	    }
+	    if (value > UINT16_MAX) {
+		session->out_of_range = 1;
+		value = 0;
+	    }
+	    session->value = (uint16_t)value;
+	    session->value_start = value_start;
+	    session->value_end = end;
+	    session->has_value = 1;
+	}
+    }
+    return 0;
+}
+
+static int cs2_core_store_session(struct cs2_core_t *core, uint16_t value) {
+    struct cs2_session_location session;
+    struct cs2_config_document *document;
+    FILE *output;
+    char *data = NULL;
+    size_t length = 0, start, end;
+    int failed;
+
+    if (cs2_core_find_session(core->loco_document, &session) < 0)
+	return -1;
+    start = session.has_value ? session.value_start : session.section_end;
+    end = session.has_value ? session.value_end : start;
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't build session configuration:", strerror(errno));
+	return -1;
+    }
+    failed = fwrite(core->loco_document->data, 1, start, output) != start;
+    if (!failed && !session.has_value && start &&
+	core->loco_document->data[start - 1] != '\n' && fputc('\n', output) == EOF)
+	failed = 1;
+    if (!failed && !session.has_section && fputs("session\n", output) == EOF)
+	failed = 1;
+    if (!failed && fprintf(output, session.has_value ? "%u" : " .id=%u\n", value) < 0)
+	failed = 1;
+    if (!failed && fwrite(core->loco_document->data + end, 1,
+			  core->loco_document->length - end, output) != core->loco_document->length - end)
+	failed = 1;
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	free(data);
+	syslog(LOG_ERR, "%s: can't build session configuration\n", __func__);
+	return -1;
+    }
+    document = cs2_config_document_create(data, length, "lokomotive");
+    if (!document)
+	return -1;
+    if (cs2_config_write_loco_file(core, document) < 0) {
+	cs2_config_document_free(document);
+	return -1;
+    }
+    cs2_config_document_free(core->loco_document);
+    core->loco_document = document;
+    return 0;
+}
+
+static int cs2_core_load_session(struct cs2_core_t *core) {
+    struct cs2_session_location session;
+
+    if (cs2_core_find_session(core->loco_document, &session) < 0)
+	return -1;
+    if (session.has_value && !session.out_of_range) {
+	core->mfx_session = session.value;
+	return 0;
+    }
+    if (session.out_of_range)
+	syslog(LOG_WARNING, "%s: session.id exceeds 65535; initializing to 1\n", __func__);
+    else
+	syslog(LOG_NOTICE, "%s: session.id missing; initializing to 1\n", __func__);
+    if (cs2_core_store_session(core, 1) < 0)
+	return -1;
+    core->mfx_session = 1;
+    return 0;
+}
+
 static int cs2_core_status_path(char *path, size_t path_size,
 				const char *config_dir, const char *name) {
     int length = snprintf(path, path_size, "%s%s", config_dir, name);
@@ -1346,6 +1499,10 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     if (!core->loco_document || !core->magnet_document ||
 	core->loco_document->count != core->loco_count) {
 	syslog(LOG_ERR, "%s: inconsistent locomotive or magnet configuration\n", __func__);
+	cs2_core_close(core);
+	return -1;
+    }
+    if (cs2_core_load_session(core) < 0) {
 	cs2_core_close(core);
 	return -1;
     }
@@ -2504,6 +2661,19 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     /* frames from the CAN bus: a config change broadcast from a CAN member
        triggers a config data stream to all TCP clients */
     if (src == CS2_SRC_CAN) {
+	if (!core->slave && (canid & 0x01FF0000UL) == 0x00000000UL &&
+	    netframe[4] == 7 && netframe[9] == 0x09) {
+	    uint16_t session = ((uint16_t)netframe[10] << 8) | netframe[11];
+	    if (cs2_core_store_session(core, session) < 0) {
+		syslog(LOG_ERR, "%s: can't persist MFX session %u\n",
+		       __func__, session);
+	    } else {
+		core->mfx_session = session;
+		memcpy(reply, netframe, CAN_ENCAP_SIZE);
+		reply[1] |= 1;
+		cs2_core_send_can_response(core, reply);
+	    }
+	}
 	cs2_core_update_loco(core, canid, netframe);
 	cs2_core_update_status(core, canid, netframe);
 	mfx_handle_frame(core, canid, netframe);

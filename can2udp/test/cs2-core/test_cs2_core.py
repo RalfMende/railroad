@@ -1036,7 +1036,8 @@ class TestNativeLocoNames(unittest.TestCase):
         self.assertNotIn(b" .name=Weiche 3\n", info)
 
         client = self.clients[0]
-        for name, content in ((b"loks", loco.encode()), (b"mags", magnets.encode())):
+        saved_loco = loco.replace("[lokomotive]\n", "[lokomotive]\nsession\n .id=1\n", 1)
+        for name, content in ((b"loks", saved_loco.encode()), (b"mags", magnets.encode())):
             wire = bytes.fromhex("0040123408") + name.ljust(8, b"\0")
             client.sendall(wire)
             self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + wire[5:])

@@ -90,6 +90,7 @@ struct cs2_core_t {
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
     uint16_t device_hash;
+    uint16_t mfx_session;		/* master session.id; not sent to GFP at startup */
     unsigned char bootloader_can_bound[CAN_ENCAP_SIZE];
     unsigned char member_ping[CAN_ENCAP_SIZE];
     unsigned char master_ping_answer[CAN_ENCAP_SIZE];

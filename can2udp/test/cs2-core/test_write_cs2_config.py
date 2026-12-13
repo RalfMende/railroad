@@ -89,6 +89,34 @@ class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
+    def test_session_request_is_acknowledged_and_in_file_and_config_stream(self):
+        self.start_gateway()
+        client = self.gw.connect()
+        request = self.net_frame(0x00000300, 7, bytes.fromhex("4353320809002a"))
+        response = self.net_frame(0x00010300, 7, bytes.fromhex("4353320809002a"))
+        self.inject_can_frame(request, response)
+        self.assertEqual(recv_exact(client, 26), response + request)
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "rb") as fp:
+            saved = fp.read()
+        self.assertIn(b"session\n .id=42\n", saved)
+        request = bytes.fromhex("0040123408") + b"loks\0\0\0\0"
+        client.sendall(request)
+        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + request[5:])
+        expected = model_config_stream(saved, 0x00401234)
+        self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
+
+    def test_session_request_is_not_acknowledged_if_persistence_fails(self):
+        self.start_gateway()
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "ab") as fp:
+            fp.write(b" .external=keep\n")
+        request = self.net_frame(0x00000300, 7, bytes.fromhex("4353320809002a"))
+        self.inject_can_frame(request)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        with open(path, "rb") as fp:
+            self.assertIn(b"session\n .id=1\n", fp.read())
+
     def test_new_decoder_is_bound_read_and_persisted(self):
         path = os.path.join(self.dir, "lokomotive.cs2")
         os.chmod(path, 0o640)

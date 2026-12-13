@@ -174,6 +174,14 @@ unsigned int test_loco_direction(struct test_loco_core *test, size_t index) {
     return test->core.locos[index].direction;
 }
 
+unsigned int test_loco_session(struct test_loco_core *test) {
+    return test->core.mfx_session;
+}
+
 void test_loco_handle_can(struct test_loco_core *test, unsigned char *frame) {
     cs2_core_handle_frame(&test->core, CS2_SRC_CAN, -1, frame);
+}
+
+void test_loco_handle_udp(struct test_loco_core *test, unsigned char *frame) {
+    cs2_core_handle_frame(&test->core, CS2_SRC_UDP, -1, frame);
 }

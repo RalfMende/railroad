@@ -142,7 +142,9 @@ def load_lib():
         ("test_loco_print", [c_void_p, ctypes.c_size_t, c_char_p], c_int),
         ("test_loco_velocity", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_direction", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
+        ("test_loco_session", [c_void_p], ctypes.c_uint),
         ("test_loco_handle_can", [c_void_p, c_char_p], None),
+        ("test_loco_handle_udp", [c_void_p, c_char_p], None),
     ]:
         func = getattr(LIB, name)
         func.argtypes = argtypes
@@ -523,7 +525,7 @@ class MfxRegistrationFixture:
         self.addCleanup(shutil.rmtree, self.dir, True)
         shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
-            fp.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4001\n"
+            fp.write("[lokomotive]\nsession\n .id=1\nlokomotive\n .name=Existing\n .uid=0x4001\n"
                      " .typ=mfx\n .adresse=1\n .sid=1\n .mfxuid=0xabcdef01\n"
                      " .dv=46481\n .blocks=0 0 12 16 24\n .futureField=retained\n"
                      " .prg\n ..unknown=retained\n")

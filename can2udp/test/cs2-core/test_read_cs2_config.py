@@ -8,6 +8,116 @@ setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeMfxSession(LocoStateFixture, LibTestCase):
+    def set_config(self, content):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(path, "wb") as fp:
+            fp.write(content)
+        return path
+
+    def create_core(self, slave=0):
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+        self.assertTrue(core)
+        self.addCleanup(native_support.LIB.test_loco_destroy, core)
+        return core
+
+    def test_loads_existing_values_and_handles_overflow(self):
+        for value, expected in ((b"0", 0), (b"32", 32), (b"65535", 65535),
+                                (b"65536", 1), (b"99999999999999999999999", 1)):
+            with self.subTest(value=value):
+                content = b"[lokomotive]\nsession\n .id=" + value + b"\nlokomotive\n .name=Test\n"
+                path = self.set_config(content)
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 0)
+                self.assertTrue(core)
+                try:
+                    self.assertEqual(native_support.LIB.test_loco_session(core), expected)
+                    with open(path, "rb") as fp:
+                        saved = content if int(value) <= 65535 else content.replace(b".id=" + value, b".id=1")
+                        self.assertEqual(fp.read(), saved)
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
+    def test_missing_session_or_id_is_created_without_changing_other_data(self):
+        for original, expected in (
+                (b"[lokomotive]\nlokomotive\n .name=Test\n",
+                 b"[lokomotive]\nsession\n .id=1\nlokomotive\n .name=Test\n"),
+                (b"[lokomotive]\nsession\n .other=keep\nlokomotive\n .name=Test\n",
+                 b"[lokomotive]\nsession\n .other=keep\n .id=1\nlokomotive\n .name=Test\n"),
+                (b"[lokomotive]\nsession",
+                 b"[lokomotive]\nsession\n .id=1\n")):
+            with self.subTest(original=original):
+                path = self.set_config(original)
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 0)
+                self.assertTrue(core)
+                try:
+                    self.assertEqual(native_support.LIB.test_loco_session(core), 1)
+                    with open(path, "rb") as fp:
+                        self.assertEqual(fp.read(), expected)
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
+    def test_invalid_or_duplicate_session_fails_startup_without_writing(self):
+        for section in (b"session\n .id=abc\n", b"session\n .id=-1\n",
+                        b"session\n .id=1\n .id=2\n",
+                        b"session\n .id=1\nsession\n .id=2\n"):
+            with self.subTest(section=section):
+                original = b"[lokomotive]\n" + section + b"lokomotive\n .name=Test\n"
+                path = self.set_config(original)
+                with quiet_stderr():
+                    self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 0))
+                with open(path, "rb") as fp:
+                    self.assertEqual(fp.read(), original)
+
+    def test_only_can_request_updates_file_and_survives_restart(self):
+        original = (b"[lokomotive]\r\nsession\r\n .id=32  \r\n .other=keep\r\n"
+                    b"lokomotive\r\n .name=Test\r\n .id=99\r\n")
+        path = self.set_config(original)
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 0)
+        self.assertTrue(core)
+        try:
+            request = bytes.fromhex("00000300074353320809123400")
+            for frame in (bytes.fromhex("00010300074353320809123400"),
+                          bytes.fromhex("00000300064353320809123400"),
+                          bytes.fromhex("00000300074353320808123400")):
+                native_support.LIB.test_loco_handle_can(core, frame)
+            native_support.LIB.test_loco_handle_udp(core, request)
+            self.assertEqual(native_support.LIB.test_loco_session(core), 32)
+            with open(path, "rb") as fp:
+                self.assertEqual(fp.read(), original)
+            native_support.LIB.test_loco_handle_can(core, request)
+            self.assertEqual(native_support.LIB.test_loco_session(core), 0x1234)
+            with open(path, "rb") as fp:
+                self.assertEqual(fp.read(), original.replace(b".id=32  ", b".id=4660  "))
+            native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00000300074353320809ffff00"))
+            self.assertEqual(native_support.LIB.test_loco_session(core), 65535)
+            native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00000300074353320809000000"))
+            self.assertEqual(native_support.LIB.test_loco_session(core), 0)
+            native_support.LIB.test_loco_handle_can(core, request)
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+        restarted = self.create_core()
+        self.assertEqual(native_support.LIB.test_loco_session(restarted), 0x1234)
+
+    def test_external_change_is_not_overwritten(self):
+        path = self.set_config(b"[lokomotive]\nsession\n .id=5\nlokomotive\n .name=Test\n")
+        core = self.create_core()
+        with open(path, "ab") as fp:
+            fp.write(b" .external=keep\n")
+        native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00000300074353320809000600"))
+        self.assertEqual(native_support.LIB.test_loco_session(core), 5)
+        with open(path, "rb") as fp:
+            self.assertEqual(fp.read(), b"[lokomotive]\nsession\n .id=5\n"
+                             b"lokomotive\n .name=Test\n .external=keep\n")
+
+    def test_slave_does_not_change_session(self):
+        original = b"[lokomotive]\nsession\n .id=5\nlokomotive\n .name=Test\n"
+        path = self.set_config(original)
+        core = self.create_core(slave=1)
+        native_support.LIB.test_loco_handle_can(core, bytes.fromhex("00000300074353320809000600"))
+        with open(path, "rb") as fp:
+            self.assertEqual(fp.read(), original)
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoState(LocoStateFixture, LibTestCase):
     def test_initial_state_and_confirmed_can_updates(self):
         for slave in (0, 1):
