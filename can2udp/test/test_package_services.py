@@ -11,11 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestPackageServices(unittest.TestCase):
-    def emit_hook(self, root, name):
+    def emit_hook(self, root, name, subtarget="mt76x8", profile=""):
         makefile = root / ("emit-" + name + ".mk")
         makefile.write_text(
             f"TOPDIR := {root}\nINCLUDE_DIR := {root}/include\n"
-            "CONFIG_TARGET_SUBTARGET := mt76x8\n"
+            f"CONFIG_TARGET_SUBTARGET := {subtarget}\n"
+            f"CONFIG_TARGET_PROFILE := {profile}\n"
             f"include {ROOT / 'Makefile'}\n"
             f"emit:\n\t$(info $(Package/can2udp/{name}))\n\t@:\n"
         )
@@ -43,17 +44,43 @@ class TestPackageServices(unittest.TestCase):
                                     check=True, capture_output=True, text=True)
             self.assertNotIn("/package/etc/init.d/can2lan", result.stdout)
             self.assertNotIn("/package/etc/init.d/ms2-loco-list", result.stdout)
+            self.assertNotIn("/package/etc/init.d/clone-ms2-loco", result.stdout)
             self.assertNotIn("/etc/init.d/can2lan", result.stdout.splitlines())
             self.assertNotIn("/etc/init.d/cs2-core", result.stdout.splitlines())
             self.assertNotIn("/www/config/lokomotive.cs2", result.stdout.splitlines())
             self.assertIn("/package/usr/share/can2udp/can2lan.init", result.stdout)
             self.assertIn("/package/usr/share/can2udp/ms2-loco-list.init", result.stdout)
+            self.assertIn("/package/usr/share/can2udp/clone-ms2-loco.init", result.stdout)
             self.assertIn("/package/usr/share/can2udp/config/", result.stdout)
             self.assertNotIn("./files/maerklin/* /package/www/", result.stdout)
 
+    def test_banana_package_installs_clone_script_outside_init_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "include").mkdir()
+            (root / "rules.mk").touch()
+            (root / "include" / "package.mk").touch()
+            for profile in ("banana", "bananapro"):
+                with self.subTest(profile=profile):
+                    makefile = root / "test.mk"
+                    makefile.write_text(
+                        f"TOPDIR := {root}\nINCLUDE_DIR := {root}/include\n"
+                        f"CONFIG_TARGET_PROFILE := {profile}\n"
+                        "INSTALL_DIR := install -d\nINSTALL_BIN := install\nCP := cp -a\n"
+                        f"include {ROOT / 'Makefile'}\n"
+                        "define test_install_rule\n.PHONY: package-test\npackage-test:\n"
+                        "$(call Package/can2udp/install,/package)\nendef\n"
+                        "$(eval $(test_install_rule))\n"
+                    )
+                    result = subprocess.run(["make", "-n", "-f", str(makefile), "package-test"],
+                                            check=True, capture_output=True, text=True)
+                    self.assertNotIn("/package/etc/init.d/clone-ms2-loco", result.stdout)
+                    self.assertIn("/package/usr/share/can2udp/clone-ms2-loco.init", result.stdout)
+
     def run_postinst(self, old_can2lan=False, live=False, running=(), pidof_error=None,
                      stop_error=None, chmod_error=False, existing_links=False, nested=None,
-                     conflict=False, repeat=1, verify=None, upgrade=False):
+                     conflict=False, repeat=1, verify=None, upgrade=False,
+                     subtarget="mt76x8", profile=""):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
@@ -85,7 +112,7 @@ class TestPackageServices(unittest.TestCase):
             old_script = root / "etc/init.d/can2lan"
             if old_can2lan:
                 old_script.write_text("existing custom service\n")
-            for service in ("can2lan", "ms2-loco-list"):
+            for service in ("can2lan", "ms2-loco-list", "clone-ms2-loco"):
                 for prefix in ("S99", "K10"):
                     (root / "etc/rc.d" / (prefix + service)).symlink_to("../init.d/" + service)
             rc = root / "etc/rc.common"
@@ -104,7 +131,7 @@ class TestPackageServices(unittest.TestCase):
                                  'exec /bin/chmod "$@"\n')
                 chmod.chmod(0o755)
             hook = root / "postinst-pkg"
-            script = self.emit_hook(root, "postinst")
+            script = self.emit_hook(root, "postinst", subtarget, profile)
             if live:
                 script = script.replace("${IPKG_INSTROOT}", str(root))
                 script = script.replace(f'[ -z "{root}" ]', '[ -z "${IPKG_INSTROOT}" ]')
@@ -238,12 +265,35 @@ class TestPackageServices(unittest.TestCase):
         self.assertEqual(calls, ["cs2-core enable"])
         self.assertEqual(links, [])
 
-    def test_live_install_stops_both_running_services_before_enabling_core(self):
+    def test_banana_install_removes_only_clone_autostart(self):
+        for profile in ("banana", "bananapro"):
+            with self.subTest(profile=profile):
+                result, calls, links, _ = self.run_postinst(subtarget="", profile=profile)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [])
+                self.assertEqual({link.name for link in links},
+                                 {"S99can2lan", "K10can2lan",
+                                  "S99ms2-loco-list", "K10ms2-loco-list"})
+
+    def test_live_install_stops_running_services_before_enabling_core(self):
         result, calls, links, _ = self.run_postinst(
-            live=True, running=("can2lan", "ms2-loco-list"))
+            live=True, running=("clone-ms2-loco", "can2lan", "ms2-loco-list"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["can2lan.init stop", "ms2-loco-list.init stop", "cs2-core enable"])
+        self.assertEqual(calls, ["clone-ms2-loco.init stop", "can2lan.init stop",
+                                 "ms2-loco-list.init stop", "cs2-core enable"])
         self.assertEqual(links, [])
+
+    def test_live_banana_install_stops_clone_only(self):
+        for profile in ("banana", "bananapro"):
+            with self.subTest(profile=profile):
+                result, calls, links, _ = self.run_postinst(
+                    live=True, subtarget="", profile=profile,
+                    running=("clone-ms2-loco", "can2lan"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["clone-ms2-loco.init stop"])
+                self.assertEqual({link.name for link in links},
+                                 {"S99can2lan", "K10can2lan",
+                                  "S99ms2-loco-list", "K10ms2-loco-list"})
 
     def test_live_install_succeeds_when_services_are_not_running(self):
         result, calls, links, _ = self.run_postinst(live=True)
@@ -252,7 +302,7 @@ class TestPackageServices(unittest.TestCase):
         self.assertEqual(links, [])
 
     def test_live_install_reports_process_check_failure(self):
-        for service in ("can2lan", "ms2-loco-list"):
+        for service in ("clone-ms2-loco", "can2lan", "ms2-loco-list"):
             with self.subTest(service=service):
                 result, calls, _, _ = self.run_postinst(live=True, pidof_error=service)
                 self.assertEqual(result.returncode, 2)
@@ -260,7 +310,7 @@ class TestPackageServices(unittest.TestCase):
                 self.assertEqual(calls, [])
 
     def test_live_install_reports_failure_to_stop_service(self):
-        for service in ("can2lan", "ms2-loco-list"):
+        for service in ("clone-ms2-loco", "can2lan", "ms2-loco-list"):
             with self.subTest(service=service):
                 result, calls, _, _ = self.run_postinst(live=True, running=(service,),
                                                         stop_error=service + ".init")

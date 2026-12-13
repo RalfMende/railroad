@@ -73,7 +73,6 @@ endif
 ifneq (,$(findstring banana,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/can2lan.init_bpi $(1)/etc/init.d/can2lan
-	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/s88udp.init $(1)/etc/init.d/s88udp
 	$(INSTALL_DIR) $(1)/usr/bin
@@ -88,7 +87,6 @@ endif
 ifneq (,$(findstring bananapro,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/can2lan.init_bpi $(1)/etc/init.d/can2lan
-	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/s88udp.init_bpipro $(1)/etc/init.d/s88udp
 	$(INSTALL_DIR) $(1)/usr/bin
@@ -108,11 +106,15 @@ ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/usr/share/can2udp/can2lan.init
 	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
-	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/etc/init.d/clone-ms2-loco
 	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/usr/share/can2udp/ms2-loco-list.init
 	$(INSTALL_BIN) ./files/wake-up-links88.init $(1)/etc/init.d/wake-up-links88
 	$(INSTALL_DIR) $(1)/root
 	$(INSTALL_BIN) ./files/no-pic.sh $(1)/root
+endif
+
+ifneq (,$(findstring banana,$(CONFIG_TARGET_PROFILE))$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
+	$(INSTALL_DIR) $(1)/usr/share/can2udp
+	$(INSTALL_BIN) ./files/clone-ms2-loco.init $(1)/usr/share/can2udp/clone-ms2-loco.init
 endif
 
 ifneq (,$(findstring onion_omega2p,$(CONFIG_TARGET_PROFILE)))
@@ -185,9 +187,9 @@ define Package/can2udp/preinst
 	fi
 endef
 
-ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
-define Package/can2udp/enable-cs2-core
-	for service in can2lan ms2-loco-list; do \
+ifneq (,$(findstring banana,$(CONFIG_TARGET_PROFILE))$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
+define Package/can2udp/disable-legacy-services
+	for service in clone-ms2-loco $(if $(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),can2lan ms2-loco-list); do \
 		if [ -z "$${IPKG_INSTROOT}" ]; then \
 			if pidof "$$service" >/dev/null; then \
 				/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/usr/share/can2udp/$$service.init" stop || exit 1; \
@@ -199,6 +201,11 @@ define Package/can2udp/enable-cs2-core
 		fi; \
 		rm -f "$${IPKG_INSTROOT}"/etc/rc.d/S??"$$service" "$${IPKG_INSTROOT}"/etc/rc.d/K??"$$service" || exit 1; \
 	done
+endef
+endif
+
+ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
+define Package/can2udp/enable-cs2-core
 	/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/cs2-core" enable || exit 1
 endef
 endif
@@ -248,6 +255,7 @@ define Package/can2udp/postinst
 	if [ -n "$$failed" ]; then \
 		echo "Could not update configuration permissions: $$failed" >&2; exit 1; \
 	fi
+	$(Package/can2udp/disable-legacy-services)
 	$(Package/can2udp/enable-cs2-core)
 endef
 

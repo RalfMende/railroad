@@ -51,6 +51,23 @@ legacy init scripts are provided under `/usr/share/can2udp/`, not automatically
 installed as services. can2lan and cs2-core use the same CAN interface and
 network ports and must not run simultaneously.
 
+On SRSEII and Banana Pi, `clone-ms2-loco` is installed but is not started or
+enabled at installation; a running instance is signalled to stop on live
+installations, without waiting for it to exit. Existing autostart entries are
+removed on upgrade.
+Its init script is available at `/usr/share/can2udp/clone-ms2-loco.init`.
+To start and enable it manually:
+
+```
+cp /usr/share/can2udp/clone-ms2-loco.init /etc/init.d/clone-ms2-loco
+/etc/init.d/clone-ms2-loco enable
+/etc/init.d/clone-ms2-loco start
+```
+
+An upgrade removes its autostart entries again. Do not run it alongside a
+master-mode cs2-core when the locomotive configuration must remain under the
+core's control.
+
 Installation replaces package-provided init scripts. Configuration defaults
 are stored separately and copied to `/www/config` only when missing; existing
 files are retained. Regular files under `/www/config` are made readable by
