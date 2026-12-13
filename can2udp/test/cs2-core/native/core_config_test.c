@@ -48,6 +48,30 @@ int test_core_send_start_frames(int can, int udp, int tcp) {
     return cs2_core_send_start_frames(&core);
 }
 
+int test_core_identity_frames(uint32_t uid, int can, int udp, int tcp) {
+    struct test_start_fds fds = { can, udp, tcp };
+    struct cs2_core_t core = { 0 };
+    unsigned char ping[CAN_ENCAP_SIZE] = { 0x00, 0x30, 0x03, 0x00, 0x00 };
+    unsigned char discovery[CAN_ENCAP_SIZE] = {
+	0x00, 0x03, 0x03, 0x00, 0x05, 0x87, 0x65, 0x43, 0x21, 0x20
+    };
+
+    core.io.arg = &fds;
+    core.io.can_enqueue = test_start_can;
+    core.io.udp_send = test_start_udp;
+    core.io.tcp_send_all = test_start_tcp;
+    cs2_core_init_identity(&core, uid);
+    if (cs2_core_send_ping(&core) < 0)
+	return -1;
+    cs2_core_handle_frame(&core, CS2_SRC_CAN, -1, ping);
+    mfx_initialize(&core);
+    if (!core.mfx)
+	return -1;
+    cs2_core_handle_frame(&core, CS2_SRC_CAN, -1, discovery);
+    mfx_close(&core);
+    return 0;
+}
+
 struct test_loco_core {
     struct cs2_core_t core;
     char dir[MAXLINE];

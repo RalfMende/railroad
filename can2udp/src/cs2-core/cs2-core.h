@@ -25,6 +25,8 @@
 
 #include "gateway.h"
 
+#define DEVICE_UID 0x03CC8AC3U
+
 void print_usage(char *prg);
 
 /* I/O callbacks implemented by the gateway (gateway.c) */
@@ -87,6 +89,10 @@ struct cs2_core_t {
     struct cs2_loknamen_request *loknamen_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
+    uint16_t device_hash;
+    unsigned char bootloader_can_bound[CAN_ENCAP_SIZE];
+    unsigned char member_ping[CAN_ENCAP_SIZE];
+    unsigned char master_ping_answer[CAN_ENCAP_SIZE];
     enum cs2_mfx_symbol_set mfx_symbol_set; /* -F: CS3 by default */
     int slave;				/* -S: slave mode - answer CAN member pings, don't send them */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */

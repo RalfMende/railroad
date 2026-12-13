@@ -63,7 +63,7 @@ static int mfx_send(struct cs2_core_t *core, unsigned int command,
 		    unsigned char dlc, const unsigned char *data) {
     unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
     /* Use the same master identity as the CAN member ping. */
-    uint16_t hash = cs2_core_master_hash();
+    uint16_t hash = core->device_hash;
     uint32_t canid = htonl(((uint32_t)command << 17) | hash);
     int result;
 

@@ -168,6 +168,22 @@ class TestStreamReception(unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeCoreStart(LibTestCase):
+    def test_identity_is_used_for_ping_and_mfx_frames(self):
+        pairs = [socket.socketpair() for _ in range(3)]
+        for pair in pairs:
+            for sock in pair:
+                self.addCleanup(sock.close)
+        self.assertEqual(native_support.LIB.test_core_identity_frames(
+            0x12345678, *[pair[0].fileno() for pair in pairs]), 0)
+        expected = b"".join(bytes.fromhex(frame) for frame in (
+            "0036234c000000000000000000",
+            "0030234c000000000000000000",
+            "0031234c08123456780206ffff",
+            "0004234c068765432100010000",
+        ))
+        for _, peer in pairs:
+            self.assertEqual(recv_exact(peer, len(expected)), expected)
+
     def test_start_frame_sent_to_all_transports(self):
         pairs = [socket.socketpair() for _ in range(3)]
         for pair in pairs:

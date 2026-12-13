@@ -130,6 +130,7 @@ def load_lib():
                                      c_int, c_int, ctypes.c_uint8], c_int),
         ("test_config_reassemble", [ctypes.POINTER(ConfigData), c_char_p], c_int),
         ("test_core_send_start_frames", [c_int, c_int, c_int], c_int),
+        ("test_core_identity_frames", [ctypes.c_uint32, c_int, c_int, c_int], c_int),
         ("test_loco_create", [c_char_p, c_int], c_void_p),
         ("test_loco_destroy", [c_void_p], None),
         ("test_loco_count", [c_void_p], ctypes.c_size_t),

@@ -57,22 +57,32 @@ static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 
 /* command 0x1B "Bootloader CAN gebunden" (service), sent before every CAN
    member ping with DLC 0 as observed on the CS2 */
-static unsigned char M_BOOTLOADER_CAN_BOUND[] =
-    { 0x00, 0x36, 0x4B, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static const unsigned char M_BOOTLOADER_CAN_BOUND[] =
+    { 0x00, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 /* Gleisbox (60113) start frame: enable all loco protocols */
 static unsigned char M_GLEISBOX_ALL_PROTO_ENABLE[] =
     { 0x00, 0x00, 0x03, 0x01, 0x06, 0x00, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00 };
 /* command 0x18 "Softwarestand Anfrage / Teilnehmer Ping", DLC 0: query all
    CAN bus members (also sent to TCP clients with the periodic master ping) */
-unsigned char M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[] =
-    { 0x00, 0x30, 0x4B, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-/* TODO: Replace the captured CS2 UID, hash and software version with a unique
-   SRSEII identity. Do not use this identity on the same bus as that CS2. */
-static unsigned char M_MASTER_PING_ANSWER[] =
-    { 0x00, 0x31, 0x4B, 0x0F, 0x08, 0x03, 0xCC, 0x8A, 0xC3, 0x02, 0x06, 0xFF, 0xFF };
+static const unsigned char M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[] =
+    { 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+/* The UID and software version are captured values, not a unique SRSEII identity. */
+static const unsigned char M_MASTER_PING_ANSWER[] =
+    { 0x00, 0x31, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x06, 0xFF, 0xFF };
 
-uint16_t cs2_core_master_hash(void) {
-    return ((uint16_t)M_MASTER_PING_ANSWER[2] << 8) | M_MASTER_PING_ANSWER[3];
+static void cs2_core_init_identity(struct cs2_core_t *core, uint32_t uid) {
+    uint32_t network_uid = htonl(uid);
+    uint16_t network_hash;
+
+    core->device_hash = generateHash(uid);
+    network_hash = htons(core->device_hash);
+    memcpy(core->bootloader_can_bound, M_BOOTLOADER_CAN_BOUND, CAN_ENCAP_SIZE);
+    memcpy(core->member_ping, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, CAN_ENCAP_SIZE);
+    memcpy(core->master_ping_answer, M_MASTER_PING_ANSWER, CAN_ENCAP_SIZE);
+    memcpy(&core->bootloader_can_bound[2], &network_hash, sizeof(network_hash));
+    memcpy(&core->member_ping[2], &network_hash, sizeof(network_hash));
+    memcpy(&core->master_ping_answer[2], &network_hash, sizeof(network_hash));
+    memcpy(&core->master_ping_answer[5], &network_uid, sizeof(network_uid));
 }
 /* fake CS2 ping answers of further bus members, sent in slave mode */
 static unsigned char M_CAN_PING_CS2_1[] =
@@ -1290,6 +1300,7 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     struct itimerspec timer = { { PING_TIME, 0 }, { PING_TIME, 0 } };
 
     core->io = *io;
+    cs2_core_init_identity(core, DEVICE_UID);
     core->config_dir = config_dir;
     core->event_fd = -1;
     core->cfg.state = CS2_STATE_INACTIVE;
@@ -1489,45 +1500,45 @@ int cs2_core_send_start_frames(struct cs2_core_t *core) {
 int cs2_core_send_ping(struct cs2_core_t *core) {
     int ret = 0;
 
-    if (core->io.can_enqueue(core->io.arg, M_BOOTLOADER_CAN_BOUND) < 0) {
+    if (core->io.can_enqueue(core->io.arg, core->bootloader_can_bound) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't queue CAN bootloader service frame");
 	ret = -1;
     } else {
 	if (core->cfg.verbose) {
 	    printf("                CAN bootloader service frame written\n");
-	    print_can_frame(CAN_FORMAT_STRG, M_BOOTLOADER_CAN_BOUND, core->cfg.verbose);
+	    print_can_frame(CAN_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
 	}
     }
-    if (core->io.udp_send(core->io.arg, M_BOOTLOADER_CAN_BOUND, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.udp_send(core->io.arg, core->bootloader_can_bound, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send UDP bootloader service frame");
 	ret = -1;
     } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, M_BOOTLOADER_CAN_BOUND, core->cfg.verbose);
+	print_can_frame(NET_UDP_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
     }
-    if (core->io.tcp_send_all(core->io.arg, M_BOOTLOADER_CAN_BOUND, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.tcp_send_all(core->io.arg, core->bootloader_can_bound, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send TCP bootloader service frame");
 	ret = -1;
     } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, M_BOOTLOADER_CAN_BOUND, core->cfg.verbose);
+	print_can_frame(NET_TCP_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
     }
-    if (core->io.can_enqueue(core->io.arg, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING) < 0) {
+    if (core->io.can_enqueue(core->io.arg, core->member_ping) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't queue CAN ping");
 	ret = -1;
     } else {
 	if (core->cfg.verbose)
-	    print_can_frame(CAN_FORMAT_STRG, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, core->cfg.verbose);
+	    print_can_frame(CAN_FORMAT_STRG, core->member_ping, core->cfg.verbose);
     }
-    if (core->io.udp_send(core->io.arg, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.udp_send(core->io.arg, core->member_ping, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send UDP ping");
 	ret = -1;
     } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, core->cfg.verbose);
+	print_can_frame(NET_UDP_FORMAT_STRG, core->member_ping, core->cfg.verbose);
     }
-    if (core->io.tcp_send_all(core->io.arg, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, CAN_ENCAP_SIZE) < 0) {
+    if (core->io.tcp_send_all(core->io.arg, core->member_ping, CAN_ENCAP_SIZE) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't send TCP ping");
 	ret = -1;
     } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING, core->cfg.verbose);
+	print_can_frame(NET_TCP_FORMAT_STRG, core->member_ping, core->cfg.verbose);
     }
     return ret;
 }
@@ -2312,7 +2323,7 @@ followup:
 	if (!stream)
 	    return;
 	memcpy(reply, frame, CAN_ENCAP_SIZE);
-	memcpy(&reply[2], &M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[2], 2);
+	memcpy(&reply[2], &core->member_ping[2], 2);
 	(void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
 	return;
     }
@@ -2331,7 +2342,7 @@ followup:
 	stream = cs2_core_make_loknamen_stream(core, canid, first, count);
     memcpy(reply, frame, CAN_ENCAP_SIZE);
     if (request->kind == CS2_MAGINFO)
-	memcpy(&reply[2], &M_SOFTWARE_VERSION_REQUEST_MEMBER_PING[2], 2);
+	memcpy(&reply[2], &core->member_ping[2], 2);
     free(request);
     if (!stream)
 	return;
@@ -2533,7 +2544,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
 		    printf("                received CAN ping\n");
 		cs2_core_answer_ping(core);
 	    } else if (netframe[4] == 0) {
-		cs2_core_send_can_response(core, M_MASTER_PING_ANSWER);
+		cs2_core_send_can_response(core, core->master_ping_answer);
 	    }
 	}
 	return;
