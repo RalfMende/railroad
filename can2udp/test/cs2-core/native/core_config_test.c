@@ -9,13 +9,66 @@ static int test_tcp_send(void *arg, int socket, unsigned char *data, int length)
 
 int test_config_send_stream(char *filename, char *dir, uint32_t canid, int *sockets,
 			    int count, int flags, uint8_t fill) {
-    return cs2_config_send_stream(filename, dir, canid, sockets, count, flags, fill,
-				  MAX_PACKETS, test_tcp_send, NULL);
+    uint32_t length;
+    uint8_t *data = cs2_config_read_file(filename, dir, &length);
+    int result;
+    if (!data)
+	return -1;
+    result = cs2_config_send_stream_data(data, length, canid, sockets, count, flags, fill,
+					 MAX_PACKETS, test_tcp_send, NULL);
+    free(data);
+    return result;
 }
 
 int test_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *frame) {
-    return cs2_config_reassemble(config_data, frame, test_tcp_send, NULL,
+    return cs2_config_reassemble(config_data, frame, CS2_CONFIG_ENCODING_ZLIB, test_tcp_send, NULL,
 				 cs2_core_config_copy_next);
+}
+
+int test_config_reassemble_raw(struct cs2_config_data_t *config_data, unsigned char *frame) {
+    return cs2_config_reassemble(config_data, frame, CS2_CONFIG_ENCODING_RAW, test_tcp_send, NULL,
+				 cs2_core_config_copy_next);
+}
+
+int test_config_reassemble_encoding(struct cs2_config_data_t *config_data, unsigned char *frame,
+				    int encoding) {
+    return cs2_config_reassemble(config_data, frame, (enum cs2_config_encoding)encoding,
+				 test_tcp_send, NULL, cs2_core_config_copy_next);
+}
+
+struct test_ack_routes {
+    int failures;
+    int calls;
+};
+
+static int test_ack_udp(void *arg, unsigned char *frame, int length) {
+    struct test_ack_routes *routes = arg;
+    (void)frame;
+    (void)length;
+    routes->calls |= CS2_RESPONSE_UDP_SENT;
+    return routes->failures & CS2_RESPONSE_UDP_SENT ? -1 : 0;
+}
+
+static int test_ack_tcp(void *arg, int socket, unsigned char *frame, int length) {
+    struct test_ack_routes *routes = arg;
+    (void)socket;
+    (void)frame;
+    (void)length;
+    routes->calls |= CS2_RESPONSE_TCP_SENT;
+    return routes->failures & CS2_RESPONSE_TCP_SENT ? -1 : 0;
+}
+
+int test_config_ack_routes(int tcp_request, int failures, int *calls) {
+    struct test_ack_routes routes = { failures, 0 };
+    struct cs2_core_t core = { 0 };
+    unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
+    int sent;
+    core.io.arg = &routes;
+    core.io.udp_send = test_ack_udp;
+    core.io.tcp_send = test_ack_tcp;
+    sent = cs2_response_config_ack(&core, tcp_request ? CS2_SRC_TCP : CS2_SRC_UDP, 1, frame);
+    *calls = routes.calls;
+    return sent;
 }
 
 struct test_start_fds {

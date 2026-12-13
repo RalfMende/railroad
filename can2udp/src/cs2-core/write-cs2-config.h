@@ -34,6 +34,7 @@ void print_loco_names(FILE *file);
 void print_ll_locos_short(FILE *file);
 int show_loco_list(FILE *file, int maxnmbr);
 void show_loco_names(FILE *file, int low, int nmbr);
+/* Writes data already verified and decoded by the stream receiver. */
 int cs2_config_write(struct cs2_config_data_t *config_data);
 struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_document *document,
 						    struct loco_data_t *loco);

@@ -10,19 +10,10 @@
 #include "cs2-config-stream.h"
 #include "cs2-core-internal.h"
 #include "cs2-can-protocol.h"
-#include "read-cs2-config.h"
 #include <limits.h>
 #include <zlib.h>
 
 #define windowBits 15
-
-#define CALL_ZLIB(x) do { \
-    int status = (x); \
-    if (status < 0) { \
-        fprintf(stderr, "%s:%d: zlib error %d\n", __FILE__, __LINE__, status); \
-        exit(EXIT_FAILURE); \
-    } \
-} while (0)
 
 struct cs2_config_stream {
     unsigned char *data;
@@ -31,292 +22,244 @@ struct cs2_config_stream {
     uint32_t canid;
     uint16_t crc;
     uint8_t header_dlc;
+    uint8_t header_extra;
     int header_sent;
     enum cs2_core_source source;
     int tcp_socket;
     struct cs2_config_stream *next;
 };
 
+static int cs2_config_stream_next(struct cs2_config_stream *stream, unsigned char *frame) {
+    uint32_t value = htonl(stream->canid);
+    size_t padded_length = (stream->length + 7) & ~(size_t)7;
+
+    if (stream->header_sent && stream->offset >= padded_length)
+	return 0;
+    memset(frame, 0, CAN_ENCAP_SIZE);
+    memcpy(frame, &value, 4);
+    if (!stream->header_sent) {
+	uint16_t crc = htons(stream->crc);
+	value = htonl((uint32_t)stream->length);
+	frame[4] = stream->header_dlc;
+	memcpy(&frame[5], &value, 4);
+	memcpy(&frame[9], &crc, 2);
+	if (stream->header_dlc == 7)
+	    frame[11] = stream->header_extra;
+	stream->header_sent = 1;
+    } else {
+	frame[4] = 8;
+	memcpy(&frame[5], stream->data + stream->offset, 8);
+	stream->offset += 8;
+    }
+    return 1;
+}
+
+static int cs2_config_stream_abort(struct cs2_config_data_t *config_data) {
+    config_data->start = 0;
+    config_data->stream = 0;
+    config_data->state = CS2_STATE_INACTIVE;
+    free(config_data->stream_data);
+    config_data->stream_data = NULL;
+    free(config_data->decoded_data);
+    config_data->decoded_data = NULL;
+    return 0;
+}
+
+static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
+				      cs2_config_send_fn send, void *arg,
+				      cs2_config_complete_fn complete) {
+    uint16_t crc = CRCCCITT(config_data->stream_data, config_data->stream_padded_size, 0xFFFF);
+    z_stream strm = { 0 };
+    int result;
+
+    if (crc != config_data->crc) {
+	syslog(LOG_ERR, "%s: config stream CRC mismatch: expected 0x%04x, got 0x%04x\n",
+	       __func__, config_data->crc, crc);
+	return cs2_config_stream_abort(config_data);
+    }
+    if (config_data->stream_encoding == CS2_CONFIG_ENCODING_RAW)
+	config_data->decoded_size = config_data->stream_size;
+    config_data->decoded_data = malloc(config_data->decoded_size ? config_data->decoded_size : 1);
+    if (!config_data->decoded_data) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate decoded config stream:", strerror(errno));
+	return cs2_config_stream_abort(config_data);
+    }
+    if (config_data->stream_encoding == CS2_CONFIG_ENCODING_RAW) {
+	if (config_data->decoded_size)
+	    memcpy(config_data->decoded_data, config_data->stream_data, config_data->decoded_size);
+    } else {
+	result = inflateInit(&strm);
+	if (result != Z_OK) {
+	    syslog(LOG_ERR, "%s: can't initialize config decompression: %d\n", __func__, result);
+	    return cs2_config_stream_abort(config_data);
+	}
+	strm.avail_in = config_data->stream_size - 4;
+	strm.avail_out = config_data->decoded_size ? config_data->decoded_size : 1;
+	strm.next_in = config_data->stream_data + 4;
+	strm.next_out = config_data->decoded_data;
+	result = inflate(&strm, Z_FINISH);
+	if (result != Z_STREAM_END ||
+	    strm.total_out != (unsigned int)config_data->decoded_size ||
+	    strm.total_in != (unsigned int)(config_data->stream_size - 4)) {
+	    syslog(LOG_ERR, "%s: invalid compressed config stream: %d\n", __func__, result);
+	    (void)inflateEnd(&strm);
+	    return cs2_config_stream_abort(config_data);
+	}
+	result = inflateEnd(&strm);
+	if (result != Z_OK) {
+	    syslog(LOG_ERR, "%s: can't finish config decompression: %d\n", __func__, result);
+	    return cs2_config_stream_abort(config_data);
+	}
+    }
+    config_data->start = 0;
+    config_data->stream = 0;
+    result = complete(config_data, send, arg);
+    free(config_data->stream_data);
+    config_data->stream_data = NULL;
+    free(config_data->decoded_data);
+    config_data->decoded_data = NULL;
+    return result;
+}
+
 int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *netframe,
-			  cs2_config_send_fn send, void *arg, cs2_config_complete_fn complete) {
-    unsigned int temp;
-    uint16_t hash;
+			  enum cs2_config_encoding encoding, cs2_config_send_fn send,
+			  void *arg, cs2_config_complete_fn complete) {
+    uint32_t length;
+    uint16_t hash, crc;
+    size_t padded_length;
 
     if (netframe[0] != 0 || netframe[1] != (CS2_CMD_CONFIG_STREAM << 1))
 	return 1;
+    if (encoding != CS2_CONFIG_ENCODING_RAW && encoding != CS2_CONFIG_ENCODING_ZLIB) {
+	syslog(LOG_ERR, "%s: invalid config stream encoding\n", __func__);
+	return cs2_config_stream_abort(config_data);
+    }
     memcpy(&hash, &netframe[2], sizeof(hash));
     hash = ntohs(hash);
     if ((config_data->start || config_data->stream) && hash != config_data->stream_hash) {
 	syslog(LOG_DEBUG, "%s: ignoring config stream frame with another hash 0x%04x\n", __func__, hash);
 	return 1;
     }
-
+    if ((config_data->start || config_data->stream) && encoding != config_data->stream_encoding) {
+	syslog(LOG_ERR, "%s: config stream encoding changed during reception\n", __func__);
+	return cs2_config_stream_abort(config_data);
+    }
     if ((netframe[4] == 6 && hash == config_data->guihash) || netframe[4] == 7) {
-	memcpy(&temp, &netframe[5], 4);
-	temp = ntohl(temp);
-	if (temp > MAX_CONFIG_STREAM_SIZE) {
-	    syslog(LOG_ERR, "%s: abort config data stream - announced deflated size 0x%08x exceeds limit\n",
-		   __func__, temp);
-	    config_data->start = 0;
-	    config_data->stream = 0;
-	    config_data->state = CS2_STATE_INACTIVE;
-	    free(config_data->deflated_data);
-	    config_data->deflated_data = NULL;
-	    free(config_data->inflated_data);
-	    config_data->inflated_data = NULL;
-	    return 0;
+	memcpy(&length, &netframe[5], sizeof(length));
+	length = ntohl(length);
+	if (length > MAX_CONFIG_STREAM_SIZE ||
+	    (encoding == CS2_CONFIG_ENCODING_ZLIB && length < 4)) {
+	    syslog(LOG_ERR, "%s: invalid config stream size %u\n", __func__, length);
+	    return cs2_config_stream_abort(config_data);
 	}
-	config_data->deflated_size = temp;
-	config_data->deflated_size_counter = config_data->deflated_size;
-
-	memcpy(&temp, &netframe[9], 2);
-	config_data->crc = ntohs(temp);
-	if (config_data->verbose)
-	    printf("\nstart of config - deflated size: 0x%08x crc 0x%04x\n", config_data->deflated_size, config_data->crc);
-
+	padded_length = ((size_t)length + 7) & ~(size_t)7;
+	free(config_data->stream_data);
+	free(config_data->decoded_data);
+	config_data->decoded_data = NULL;
+	config_data->stream_data = malloc(padded_length ? padded_length : 1);
+	if (!config_data->stream_data) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate config stream:", strerror(errno));
+	    return cs2_config_stream_abort(config_data);
+	}
+	memcpy(&crc, &netframe[9], sizeof(crc));
+	config_data->crc = ntohs(crc);
+	config_data->stream_size = length;
+	config_data->stream_remaining = length;
+	config_data->stream_padded_size = padded_length;
+	config_data->stream_hash = hash;
+	config_data->stream_encoding = encoding;
+	config_data->stream_offset = 0;
 	config_data->start = 1;
 	config_data->stream = 0;
-	config_data->stream_hash = hash;
-	/* we alloc 8 bytes more to be sure that it fits */
-	config_data->deflated_data = realloc(config_data->deflated_data, config_data->deflated_size + 16);
-	if (config_data->deflated_data == NULL) {
-	    fprintf(stderr, "can't malloc deflated config data buffer - size 0x%04x\n", config_data->deflated_size + 8);
-	    exit(EXIT_FAILURE);
+	if (!length)
+	    return cs2_config_stream_complete(config_data, send, arg, complete);
+    } else if (netframe[4] == 8 && (config_data->start || config_data->stream)) {
+	if (config_data->start && encoding == CS2_CONFIG_ENCODING_ZLIB) {
+	    memcpy(&length, &netframe[5], sizeof(length));
+	    length = ntohl(length);
+	    if (length > MAX_CONFIG_STREAM_SIZE) {
+		syslog(LOG_ERR, "%s: decoded config stream size %u exceeds limit\n", __func__, length);
+		return cs2_config_stream_abort(config_data);
+	    }
+	    config_data->decoded_size = length;
 	}
-	/* deflated data index */
-	config_data->ddi = 0;
-
-    } else if (netframe[4] == 8) {
-	if (config_data->start) {
-	    memcpy(&temp, &netframe[5], 4);
-	    temp = ntohl(temp);
-	    if (temp > MAX_CONFIG_STREAM_SIZE) {
-		syslog(LOG_ERR, "%s: abort config data stream - announced inflated size 0x%08x exceeds limit\n",
-		       __func__, temp);
-		config_data->start = 0;
-		config_data->stream = 0;
-		config_data->state = CS2_STATE_INACTIVE;
-		free(config_data->deflated_data);
-		config_data->deflated_data = NULL;
-		free(config_data->inflated_data);
-		config_data->inflated_data = NULL;
-		return 0;
-	    }
-	    config_data->inflated_size = temp;
-	    config_data->inflated_data = realloc(config_data->inflated_data,
-						 config_data->inflated_size ? config_data->inflated_size : 1);
-	    if (config_data->inflated_data == NULL) {
-		fprintf(stderr, "can't malloc inflated config data buffer - size 0x%04x\n", config_data->inflated_size);
-		exit(EXIT_FAILURE);
-	    }
-	    config_data->start = 0;
-	    config_data->stream = 1;
-	    memcpy(&config_data->deflated_data[0], &netframe[5], 8);
-	    config_data->ddi = 8;
-	    config_data->deflated_size_counter -= 8;
-	} else if (config_data->stream) {
-	    if (config_data->ddi + 8 > config_data->deflated_size + 16) {
-		syslog(LOG_ERR, "%s: abort config data stream - received more data than announced\n", __func__);
-		config_data->start = 0;
-		config_data->stream = 0;
-		config_data->state = CS2_STATE_INACTIVE;
-		free(config_data->deflated_data);
-		config_data->deflated_data = NULL;
-		free(config_data->inflated_data);
-		config_data->inflated_data = NULL;
-		return 0;
-	    }
-	    memcpy(&config_data->deflated_data[config_data->ddi], &netframe[5], 8);
-	    config_data->ddi += 8;
-	    if (config_data->deflated_size_counter <= 8) {
-		config_data->stream = 0;
-		config_data->deflated_stream_size = config_data->ddi;
-		return complete(config_data, send, arg);
-	    } else {
-		config_data->deflated_size_counter -= 8;
-	    }
-	}
-    } else if ((config_data->start || config_data->stream) &&
-	       (netframe[4] != 6) && (netframe[4] != 7) && (netframe[4] != 8)) {
-	/* spec: only DLC 6/7 (stream start) and 8 (data) are valid - any other
-	   DLC within a config data stream aborts the reception */
-	syslog(LOG_ERR, "%s: abort config data stream - unexpected DLC %d\n", __func__, netframe[4]);
+	memcpy(config_data->stream_data + config_data->stream_offset, &netframe[5], 8);
+	config_data->stream_offset += 8;
 	config_data->start = 0;
-	config_data->stream = 0;
-	config_data->state = CS2_STATE_INACTIVE;
-	free(config_data->deflated_data);
-	config_data->deflated_data = NULL;
-	free(config_data->inflated_data);
-	config_data->inflated_data = NULL;
-	return 0;
+	config_data->stream = 1;
+	if (config_data->stream_remaining <= 8)
+	    return cs2_config_stream_complete(config_data, send, arg, complete);
+	config_data->stream_remaining -= 8;
+    } else if ((config_data->start || config_data->stream) &&
+	       netframe[4] != 6 && netframe[4] != 7 && netframe[4] != 8) {
+	syslog(LOG_ERR, "%s: abort config data stream - unexpected DLC %d\n", __func__, netframe[4]);
+	return cs2_config_stream_abort(config_data);
     }
     return 1;
 }
 
-static void strm_init(z_stream * strm) {
-    strm->zalloc = Z_NULL;
-    strm->zfree = Z_NULL;
-    strm->opaque = Z_NULL;
-    CALL_ZLIB(deflateInit2(strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY));
-}
-
-int cs2_config_send_stream_data(char *filename, char *config_dir, uint32_t canid,
-			   int *socket_list, int socket_nmbr, int flags, uint8_t fill,
-			   int packets_per_write, cs2_config_send_fn send, void *arg,
-			   const struct cs2_config_document *document) {
-    uint32_t temp32, canid_be, nbytes = 0;
-    uint8_t *config;
-    uint8_t *out;
-    z_stream strm;
-    uLong deflate_capacity;
-    int inflated_size, deflated_size, padded_nbytes, i, src_i, n_packets;
-    uint16_t crc, temp16;
-    uint8_t netframe[MAXMTU];
-    int rc = 0;
-
-    if (document) {
-	if (document->length > MAX_CONFIG_STREAM_SIZE ||
-	    document->length > UINT32_MAX) {
-	    syslog(LOG_ERR, "%s: configuration is too large\n", __func__);
-	    return -1;
-	}
-	nbytes = (uint32_t)document->length;
-	config = malloc(nbytes ? nbytes : 1);
-	if (config)
-	    memcpy(config, document->data, nbytes);
-    } else {
-	config = cs2_config_read_file(filename, config_dir, &nbytes);
-    }
-    if (config == NULL) {
-	fprintf(stderr, "%s: error reading config %s\n", __func__, filename);
-	syslog(LOG_ERR, "%s: error reading config %s\n", __func__, filename);
-	return -1;
-    }
-
-    if (flags & COMPRESSED) {
-	strm_init(&strm);
-	deflate_capacity = deflateBound(&strm, nbytes);
-	if (deflate_capacity > INT_MAX - 12 ||
-	    deflate_capacity > SIZE_MAX - 11) {
-	    deflateEnd(&strm);
-	    syslog(LOG_ERR, "%s: compressed configuration is too large\n", __func__);
-	    free(config);
-	    return -1;
-	}
-	out = (uint8_t *)calloc((size_t)deflate_capacity + 11, 1);
-	if (out == NULL) {
-	    fprintf(stderr, "%s: error calloc failed creating deflation buffer\n", __func__);
-	    syslog(LOG_ERR, "%s: error calloc failed creating deflation buffer\n", __func__);
-	    deflateEnd(&strm);
-	    free(config);
-	    return -1;
-	}
-	strm.next_in = config;
-	strm.avail_in = nbytes;
-	strm.avail_out = (uInt)deflate_capacity;
-	/* store deflated file beginning at byte 5 */
-	strm.next_out = &out[4];
-	i = deflate(&strm, Z_FINISH);
-	deflated_size = (int)(deflate_capacity - strm.avail_out);
-	deflateEnd(&strm);
-	free(config);
-	if (i != Z_STREAM_END) {
-	    fprintf(stderr, "%s: bad status %d when compressing file %s\n", __func__, i, filename);
-	    syslog(LOG_ERR, "%s: bad status %d when compressing file %s\n", __func__, i, filename);
-	    free(out);
-	    return -1;
-	}
-
-	/* now prepare the send buffer */
-	inflated_size = htonl(nbytes);
-	memcpy(out, &inflated_size, 4);
-	/* prepare padding */
-	padded_nbytes = deflated_size + 4;
-	if (padded_nbytes % 8) {
-	    padded_nbytes += 8 - (padded_nbytes % 8);
-	}
-
-	for (i = deflated_size + 4; i < padded_nbytes; i++) {
-	    out[i] = 0;
-	}
-
-	crc = CRCCCITT(out, padded_nbytes, 0xffff);
-	/* printf("%s: canid 0x%08x filesize %d deflated size: %d crc 0x%04x\n", __func__, canid, nbytes, deflated_size, crc); */
-	memset(netframe, 0, MAXMTU);
-	/* prepare first CAN frame   */
-	/* delete response bit and set canid to config data stream */
-	canid_be = htonl((canid & 0xFFFEFFFFUL) | 0x00020000UL);
-
-	// repeat from here in case of broadcast
-	for (int sn = 0; sn < socket_nmbr; sn++) {	/* check all clients for data */
-	    if (socket_list[sn] < 0)
-		continue;
-
-	    memcpy(&netframe[0], &canid_be, 4);
-	    /* CAN DLC is 6 */
-	    netframe[4] = 0x06;
-	    temp32 = htonl(deflated_size + 4);
-	    memcpy(&netframe[5], &temp32, 4);
-	    temp16 = htons(crc);
-	    memcpy(&netframe[9], &temp16, 2);
-	    netframe[11] = 0x00;
-	    netframe[12] = 0x00;
-	    if (flags & BCCHANGE) {
-		netframe[4] = 0x07;
-		netframe[11] = fill;
-	    }
-	    /* TCP frames are queued; UDP frames are sent individually. */
-	    if (send(arg, socket_list[sn], netframe, CAN_ENCAP_SIZE)) {
-		syslog(LOG_ERR, "%s: can't send config stream header for fd %d\n", __func__, socket_list[sn]);
-		rc = -1;
-		continue;
-	    }
-
-	    /* loop until all packets are queued */
-	    src_i = 0;
-	    do {
-		n_packets = 0;
-		i = 0;
-		do {
-		    memcpy(&netframe[i], &canid_be, 4);
-		    i += 4;
-		    /* CAN DLC is always 8 */
-		    netframe[i] = 0x08;
-		    i++;
-		    memcpy(&netframe[i], &out[src_i], 8);
-		    i += 8;
-		    src_i += 8;
-		    n_packets++;
-		} while ((src_i < padded_nbytes) && (n_packets < packets_per_write));
-
-		if (send(arg, socket_list[sn], netframe, i)) {
-		    syslog(LOG_ERR, "%s: can't send config stream data for fd %d\n", __func__, socket_list[sn]);
-		    rc = -1;
-		    break;
-		}
-	    } while (src_i < padded_nbytes);
-#if 0
-	    /* print compressed data */
-	    temp32 = i;
-	    for (i = 0; i < temp32; i++) {
-		if ((i % CAN_ENCAP_SIZE) == 0) {
-		    printf("\n");
-		}
-		printf("%02x ", netframe[i]);
-	    }
-	    printf("\n");
-#endif
-	}
-	free(out);
-    }
-    return rc;
-}
-
-int cs2_config_send_stream(char *filename, char *config_dir, uint32_t canid,
+int cs2_config_send_stream_data(const uint8_t *data, size_t length, uint32_t canid,
 			   int *socket_list, int socket_nmbr, int flags, uint8_t fill,
 			   int packets_per_write, cs2_config_send_fn send, void *arg) {
-    return cs2_config_send_stream_data(filename, config_dir, canid, socket_list, socket_nmbr,
-				       flags, fill, packets_per_write, send, arg, NULL);
+    struct cs2_config_stream *stream;
+    unsigned char frames[MAXMTU];
+    int rc = 0;
+
+    if (packets_per_write < 1 || packets_per_write > MAXMTU / CAN_ENCAP_SIZE) {
+	syslog(LOG_ERR, "%s: invalid packet batch size %d\n", __func__, packets_per_write);
+	return -1;
+    }
+    if ((!data && length) || length > MAX_CONFIG_STREAM_SIZE) {
+	syslog(LOG_ERR, "%s: invalid or oversized configuration data\n", __func__);
+	return -1;
+    }
+    if (flags & COMPRESSED) {
+	stream = cs2_core_make_compressed_config_stream(canid, data ? (const char *)data : "", length);
+    } else {
+	char *copy = malloc(length ? length : 1);
+	if (!copy) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate config stream:", strerror(errno));
+	    return -1;
+	}
+	if (length)
+	    memcpy(copy, data, length);
+	stream = cs2_core_make_config_stream(canid, copy, length, 6);
+    }
+    if (!stream)
+	return -1;
+    if (flags & BCCHANGE) {
+	stream->header_dlc = 7;
+	stream->header_extra = fill;
+    }
+    for (int sn = 0; sn < socket_nmbr; sn++) {
+	int n_packets;
+	if (socket_list[sn] < 0)
+	    continue;
+	stream->header_sent = 0;
+	stream->offset = 0;
+	cs2_config_stream_next(stream, frames);
+	if (send(arg, socket_list[sn], frames, CAN_ENCAP_SIZE)) {
+	    syslog(LOG_ERR, "%s: can't send config stream header for fd %d\n",
+		   __func__, socket_list[sn]);
+	    rc = -1;
+	    continue;
+	}
+	do {
+	    n_packets = 0;
+	    while (n_packets < packets_per_write &&
+		   cs2_config_stream_next(stream, frames + n_packets * CAN_ENCAP_SIZE))
+		n_packets++;
+	    if (n_packets && send(arg, socket_list[sn], frames, n_packets * CAN_ENCAP_SIZE)) {
+		syslog(LOG_ERR, "%s: can't send config stream data for fd %d\n",
+		       __func__, socket_list[sn]);
+		rc = -1;
+		break;
+	    }
+	} while (n_packets == packets_per_write);
+    }
+    free(stream->data);
+    free(stream);
+    return rc;
 }
 
 
@@ -401,33 +344,27 @@ struct cs2_config_stream *cs2_core_make_compressed_config_stream(
 				       compressed_length + 4, 6);
 }
 
-int cs2_core_queue_config_stream(struct cs2_core_t *core,
-					struct cs2_config_stream *stream,
-					enum cs2_core_source source, int tcp_socket,
-					unsigned char *frame) {
-    struct cs2_config_stream **tail;
+void cs2_config_stream_free(struct cs2_config_stream *stream) {
+    free(stream->data);
+    free(stream);
+}
 
-    frame[1] |= 1;
-    if (cs2_core_send_config_response(core, source, tcp_socket, frame) < 0) {
-	free(stream->data);
-	free(stream);
-	return -1;
-    }
+void cs2_config_stream_enqueue(struct cs2_core_t *core, struct cs2_config_stream *stream,
+			       enum cs2_core_source source, int tcp_socket) {
+    struct cs2_config_stream **tail;
     stream->source = source;
     stream->tcp_socket = tcp_socket;
     tail = &core->config_streams;
     while (*tail)
 	tail = &(*tail)->next;
     *tail = stream;
-    return 0;
 }
 
 void cs2_config_stream_close(struct cs2_core_t *core) {
     while (core->config_streams) {
 	struct cs2_config_stream *stream = core->config_streams;
 	core->config_streams = stream->next;
-	free(stream->data);
-	free(stream);
+	cs2_config_stream_free(stream);
     }
 }
 
@@ -441,41 +378,23 @@ void cs2_config_stream_disconnected(struct cs2_core_t *core, int tcp_socket) {
 	    continue;
 	}
 	*stream = current->next;
-	free(current->data);
-	free(current);
+	cs2_config_stream_free(current);
     }
 }
 
-void cs2_config_stream_service(struct cs2_core_t *core) {
-    /* Leave TCP queue space for other traffic while a large stream drains. */
+void cs2_config_stream_service(struct cs2_core_t *core, cs2_config_route_ready_fn ready,
+			       cs2_config_route_send_fn send) {
     while (core->config_streams &&
-	   (core->config_streams->source != CS2_SRC_CAN || core->io.can_free(core->io.arg) > 0) &&
-	   (core->config_streams->source != CS2_SRC_TCP ||
-	    core->io.tcp_pending(core->io.arg, core->config_streams->tcp_socket) <
-		TCP_TX_QUEUE_MAX / 2)) {
+	   ready(core, core->config_streams->source, core->config_streams->tcp_socket)) {
 	struct cs2_config_stream *stream = core->config_streams;
-	unsigned char frame[CAN_ENCAP_SIZE] = { 0 };
-	uint32_t value = htonl(stream->canid);
+	unsigned char frame[CAN_ENCAP_SIZE];
 	size_t padded_length = (stream->length + 7) & ~(size_t)7;
 
-	memcpy(frame, &value, 4);
-	if (!stream->header_sent) {
-	    uint16_t crc = htons(stream->crc);
-	    value = htonl((uint32_t)stream->length);
-	    frame[4] = stream->header_dlc;
-	    memcpy(&frame[5], &value, 4);
-	    memcpy(&frame[9], &crc, 2);
-	    stream->header_sent = 1;
-	} else {
-	    frame[4] = 8;
-	    memcpy(&frame[5], stream->data + stream->offset, 8);
-	    stream->offset += 8;
-	}
-	if (cs2_core_send_config_response(core, stream->source, stream->tcp_socket, frame) < 0 ||
+	cs2_config_stream_next(stream, frame);
+	if (send(core, stream->source, stream->tcp_socket, frame) < 0 ||
 	    stream->offset >= padded_length) {
 	    core->config_streams = stream->next;
-	    free(stream->data);
-	    free(stream);
+	    cs2_config_stream_free(stream);
 	}
     }
 }

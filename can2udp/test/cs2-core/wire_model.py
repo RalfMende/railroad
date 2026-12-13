@@ -161,10 +161,10 @@ def check_data(frame, guihash=0x4B0F):
 
 
 class ReassembleData:
-    """Model of cs2_config_reassemble() in src/cs2-core/cs2-core.c (stream reception).
+    """Model of cs2_config_reassemble() in cs2-config-stream.c (stream reception).
 
     Implements the announced-length checks, the DLC abort rule and the
-    CRC verification of cs2_config_write(). Returns the inflated content on
+    CRC verification before decompression. Returns the inflated content on
     success, None while the stream is in progress, and raises
     StreamAborted on any protocol violation.
     """
@@ -215,7 +215,7 @@ class ReassembleData:
         self.buf = bytearray()
 
     def _finish(self):
-        # cs2_config_write(): verify CRC before inflating and writing
+        # Verify CRC before inflating.
         if crc_ccitt(bytes(self.buf)) != self.crc:
             raise self.StreamAborted("CRC mismatch")
         inflated_size = int.from_bytes(self.buf[:4], "big")

@@ -50,6 +50,9 @@ PING_TIME = 10  # master mode ping interval in seconds (src/cs2-core/cs2-core.c)
 BUILD = None
 LIB = None
 
+CONFIG_SEND_CALLBACK = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int)
+
 
 class CanFrame(ctypes.Structure):
     _fields_ = [("can_id", ctypes.c_uint32), ("can_dlc", ctypes.c_uint8),
@@ -58,16 +61,17 @@ class CanFrame(ctypes.Structure):
 
 class ConfigData(ctypes.Structure):
     _fields_ = [
-        ("deflated_stream_size", ctypes.c_int), ("deflated_size", ctypes.c_int),
-        ("deflated_size_counter", ctypes.c_int), ("inflated_size", ctypes.c_int),
+        ("stream_padded_size", ctypes.c_int), ("stream_size", ctypes.c_int),
+        ("stream_remaining", ctypes.c_int), ("decoded_size", ctypes.c_int),
         ("crc", ctypes.c_uint16), ("guihash", ctypes.c_uint16),
         ("dir", ctypes.c_char_p), ("name", ctypes.c_char_p),
         ("next", ctypes.c_int), ("verbose", ctypes.c_int), ("track_index", ctypes.c_int),
         ("state", ctypes.c_uint), ("start", ctypes.c_int), ("stream", ctypes.c_int),
         ("cs2_tcp_socket", ctypes.c_int), ("cs2_config_copy", ctypes.c_int),
-        ("ddi", ctypes.c_uint), ("deflated_data", ctypes.c_void_p),
-        ("inflated_data", ctypes.c_void_p), ("page_name", ctypes.c_void_p),
+        ("stream_offset", ctypes.c_uint), ("stream_data", ctypes.c_void_p),
+        ("decoded_data", ctypes.c_void_p), ("page_name", ctypes.c_void_p),
         ("stream_hash", ctypes.c_uint16),
+        ("stream_encoding", ctypes.c_int),
     ]
 
 
@@ -95,6 +99,7 @@ def setUpModule():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "can2lan"),
           s("cs2-core/gateway.c"), s("cs2-core/cs2-core.c"), s("cs2-core/cs2-config-stream.c"),
+          s("cs2-core/cs2-config-request.c"), s("cs2-core/cs2-response.c"),
           s("cs2-core/mfx.c"), s("cs2-core/gio.c"),
           s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"), s("cs2-core/write-cs2-config.c"), "-lz"])
     _gcc(["-shared", "-fPIC", "-o", os.path.join(BUILD, "can_shim.so"),
@@ -109,6 +114,7 @@ def load_lib():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-shared", "-fPIC", "-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "libgio.so"),
           s("cs2-core/gio.c"), s("cs2-core/mfx.c"), s("cs2-core/cs2-config-stream.c"),
+          s("cs2-core/cs2-config-request.c"), s("cs2-core/cs2-response.c"),
           s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"),
           s("cs2-core/write-cs2-config.c"),
           os.path.join(HERE, "native", "core_config_test.c"),
@@ -130,7 +136,13 @@ def load_lib():
         ("can_tx_service", [c_int], ctypes.c_long),
         ("test_config_send_stream", [c_char_p, c_char_p, ctypes.c_uint32, ctypes.POINTER(c_int),
                                      c_int, c_int, ctypes.c_uint8], c_int),
+        ("cs2_config_send_stream_data",
+         [c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(c_int), c_int,
+          c_int, ctypes.c_uint8, c_int, CONFIG_SEND_CALLBACK, c_void_p], c_int),
         ("test_config_reassemble", [ctypes.POINTER(ConfigData), c_char_p], c_int),
+        ("test_config_reassemble_raw", [ctypes.POINTER(ConfigData), c_char_p], c_int),
+        ("test_config_reassemble_encoding", [ctypes.POINTER(ConfigData), c_char_p, c_int], c_int),
+        ("test_config_ack_routes", [c_int, c_int, ctypes.POINTER(c_int)], c_int),
         ("test_core_send_start_frames", [c_int, c_int, c_int, ctypes.c_uint8], c_int),
         ("test_core_identity_frames", [ctypes.c_uint32, c_int, c_int, c_int], c_int),
         ("test_loco_create", [c_char_p, c_int], c_void_p),
@@ -478,7 +490,7 @@ class StreamReceptionFixture:
     def free_buffers(self):
         libc = ctypes.CDLL(None)
         libc.free.argtypes = [ctypes.c_void_p]
-        for field in ("deflated_data", "inflated_data"):
+        for field in ("stream_data", "decoded_data"):
             libc.free(getattr(self.cfg, field))
             setattr(self.cfg, field, None)
 
@@ -493,8 +505,8 @@ class StreamReceptionFixture:
     def frames(self):
         return model_config_stream(self.CONTENT, 0x00424B0F)
 
-    def compressed_frames(self, compressed, inflated_size):
-        payload = inflated_size.to_bytes(4, "big") + compressed
+    def compressed_frames(self, compressed, decoded_size):
+        payload = decoded_size.to_bytes(4, "big") + compressed
         padded = payload.ljust((len(payload) + 7) // 8 * 8, b"\0")
         header = (bytes.fromhex("00424b0f") + b"\x06" + len(payload).to_bytes(4, "big")
                   + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
@@ -515,7 +527,7 @@ class StreamReceptionFixture:
         self.assertEqual(self.cfg.state, 0)
         self.assertEqual(self.cfg.next, 1)
         self.assertFalse(self.cfg.start or self.cfg.stream)
-        self.assertFalse(self.cfg.deflated_data or self.cfg.inflated_data)
+        self.assertFalse(self.cfg.stream_data or self.cfg.decoded_data)
         peer.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             peer.recv(1)

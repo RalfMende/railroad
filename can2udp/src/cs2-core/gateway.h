@@ -100,6 +100,11 @@ enum cs2_copy_state {
     CS2_STATE_BROADCAST_UPDATE
 };
 
+enum cs2_config_encoding {
+    CS2_CONFIG_ENCODING_RAW,
+    CS2_CONFIG_ENCODING_ZLIB
+};
+
 struct id_node {
     uint32_t id;
     uint8_t slave_node;
@@ -107,10 +112,10 @@ struct id_node {
 };
 
 struct cs2_config_data_t {
-    int deflated_stream_size;
-    int deflated_size;
-    int deflated_size_counter;
-    int inflated_size;
+    int stream_padded_size;
+    int stream_size;
+    int stream_remaining;
+    int decoded_size;
     uint16_t crc;
     uint16_t guihash;		/* recipient hash for config copy requests */
     char *dir;
@@ -123,11 +128,12 @@ struct cs2_config_data_t {
     int stream;
     int cs2_tcp_socket;
     int cs2_config_copy;
-    unsigned int ddi;
-    uint8_t *deflated_data;
-    uint8_t *inflated_data;
+    unsigned int stream_offset;
+    uint8_t *stream_data;
+    uint8_t *decoded_data;
     char **page_name;
     uint16_t stream_hash;
+    enum cs2_config_encoding stream_encoding;
 };
 
 #define MS1_BUFFER_SIZE 8

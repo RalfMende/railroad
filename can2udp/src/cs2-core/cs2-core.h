@@ -67,7 +67,7 @@ enum cs2_mfx_symbol_set {
 struct cs2_core_loco;
 struct cs2_core_status_value;
 struct cs2_core_gbs_mapping;
-struct cs2_loknamen_request;
+struct cs2_config_request;
 struct cs2_config_stream;
 struct cs2_mfx_state;
 struct cs2_config_document;
@@ -88,7 +88,7 @@ struct cs2_core_t {
     size_t gbs_mapping_count;
     struct cs2_config_document *loco_document;
     struct cs2_config_document *magnet_document;
-    struct cs2_loknamen_request *loknamen_requests;
+    struct cs2_config_request *config_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
     uint32_t device_uid;
