@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2017 OpenWrt.org
+
+START=99
+
+. /usr/share/can2udp/cs2-core.init-common
+
+start() {
+	slcand -S 500000 /dev/ttyUSB0 can0 || return 1
+	sleep 1
+	if [ -e /usr/sbin/ip ]; then
+		/usr/sbin/ip link set can0 up type can || return 1
+	else
+		/sbin/ip link set can0 up type can || return 1
+	fi
+	cs2_core_start -m -c /www/config -b br-lan
+}

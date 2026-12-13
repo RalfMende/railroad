@@ -61,18 +61,20 @@ define Package/can2udp/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/xntcpd $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/spitest $(1)/usr/bin/
 	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/share/can2udp
+	$(INSTALL_BIN) ./files/cs2-core.init-common $(1)/usr/share/can2udp/
+
 ifeq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
-	$(INSTALL_BIN) ./files/can2lan.init $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init $(1)/etc/init.d/cs2-core
 endif
 
 ifneq (,$(findstring a5-v11,$(CONFIG_TARGET_PROFILE)))
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_slcan_a5v11 $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_slcan_a5v11 $(1)/etc/init.d/cs2-core
 endif
 
 ifneq (,$(findstring banana,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_bpi $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_bpi $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/s88udp.init $(1)/etc/init.d/s88udp
 	$(INSTALL_DIR) $(1)/usr/bin
@@ -86,7 +88,6 @@ endif
 
 ifneq (,$(findstring bananapro,$(CONFIG_TARGET_PROFILE)))
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_bpi $(1)/etc/init.d/can2lan
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/s88udp.init_bpipro $(1)/etc/init.d/s88udp
 	$(INSTALL_DIR) $(1)/usr/bin
@@ -96,14 +97,12 @@ ifneq (,$(findstring bananapro,$(CONFIG_TARGET_PROFILE)))
 endif
 
 ifneq (,$(findstring carambola,$(CONFIG_TARGET_PROFILE)))
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_carambola $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_carambola $(1)/etc/init.d/cs2-core
 endif
 
 ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_DIR) $(1)/usr/share/can2udp
-	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/usr/share/can2udp/can2lan.init
 	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 	$(INSTALL_BIN) ./files/maecanserver.init $(1)/etc/init.d/maecanserver
 	$(INSTALL_BIN) ./files/ms2-loco-list.init $(1)/usr/share/can2udp/ms2-loco-list.init
@@ -119,21 +118,18 @@ endif
 
 ifneq (,$(findstring onion_omega2p,$(CONFIG_TARGET_PROFILE)))
 ifeq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_srse2_openwrt $(1)/etc/init.d/can2lan
 	$(INSTALL_BIN) ./files/cs2-core.init_srse2_openwrt $(1)/etc/init.d/cs2-core
 endif
 endif
 
 ifneq (,$(findstring tplink_tl-wr902ac-v3,$(CONFIG_TARGET_PROFILE)))
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_wr902ac $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_wr902ac $(1)/etc/init.d/cs2-core
 endif
 
 ifneq (,$(findstring wr841,$(CONFIG_TARGET_PROFILE)))
-	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./files/can2lan.init_slcan $(1)/etc/init.d/can2lan
+	$(INSTALL_BIN) ./files/cs2-core.init_slcan $(1)/etc/init.d/cs2-core
 endif
+
 	$(INSTALL_DIR) $(1)/root
 	$(INSTALL_BIN) ./files/addloco.sh $(1)/root
 	$(INSTALL_BIN) ./files/can2serial.init $(1)/root
@@ -187,12 +183,21 @@ define Package/can2udp/preinst
 	fi
 endef
 
-ifneq (,$(findstring banana,$(CONFIG_TARGET_PROFILE))$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 define Package/can2udp/disable-legacy-services
-	for service in clone-ms2-loco $(if $(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),can2lan ms2-loco-list); do \
+	for service in $(if $(findstring banana,$(CONFIG_TARGET_PROFILE))$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),clone-ms2-loco) can2lan $(if $(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)),ms2-loco-list); do \
 		if [ -z "$${IPKG_INSTROOT}" ]; then \
-			if pidof "$$service" >/dev/null; then \
-				/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/usr/share/can2udp/$$service.init" stop || exit 1; \
+			if pids=$$(pidof "$$service"); then \
+				if [ "$$service" = can2lan ]; then \
+					[ -n "$$pids" ] || { echo "No PID returned for $$service" >&2; exit 1; }; \
+					for pid in $$pids; do \
+						case "$$pid" in \
+							0|*[!0-9]*) echo "Invalid $$service PID: $$pid" >&2; exit 1 ;; \
+						esac; \
+						kill "$$pid" || { echo "Could not stop $$service PID $$pid" >&2; exit 1; }; \
+					done; \
+				else \
+					/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/usr/share/can2udp/$$service.init" stop || exit 1; \
+				fi; \
 			else \
 				status=$$?; if [ "$$status" -ne 1 ]; then \
 					echo "Could not check $$service process" >&2; exit "$$status"; \
@@ -202,13 +207,10 @@ define Package/can2udp/disable-legacy-services
 		rm -f "$${IPKG_INSTROOT}"/etc/rc.d/S??"$$service" "$${IPKG_INSTROOT}"/etc/rc.d/K??"$$service" || exit 1; \
 	done
 endef
-endif
 
-ifneq (,$(findstring mt76x8,$(CONFIG_TARGET_SUBTARGET)))
 define Package/can2udp/enable-cs2-core
 	/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/cs2-core" enable || exit 1
 endef
-endif
 
 define Package/can2udp/postinst
 	ln -sf /usr/bin/gb2-update $${IPKG_INSTROOT}/usr/bin/ms2-update || exit 1

@@ -48,24 +48,40 @@ class TestPackageServices(unittest.TestCase):
             self.assertNotIn("/etc/init.d/can2lan", result.stdout.splitlines())
             self.assertNotIn("/etc/init.d/cs2-core", result.stdout.splitlines())
             self.assertNotIn("/www/config/lokomotive.cs2", result.stdout.splitlines())
-            self.assertIn("/package/usr/share/can2udp/can2lan.init", result.stdout)
+            self.assertNotIn("./files/can2lan.init", result.stdout)
+            self.assertIn("./files/cs2-core.init_srse2_openwrt /package/etc/init.d/cs2-core",
+                          result.stdout)
             self.assertIn("/package/usr/share/can2udp/ms2-loco-list.init", result.stdout)
             self.assertIn("/package/usr/share/can2udp/clone-ms2-loco.init", result.stdout)
             self.assertIn("/package/usr/share/can2udp/config/", result.stdout)
             self.assertNotIn("./files/maerklin/* /package/www/", result.stdout)
 
-    def test_banana_package_installs_clone_script_outside_init_directory(self):
+    def test_profiles_do_not_install_can2lan_init(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
             (root / "rules.mk").touch()
             (root / "include" / "package.mk").touch()
-            for profile in ("banana", "bananapro"):
-                with self.subTest(profile=profile):
+            variants = (
+                ("", "", "cs2-core.init"),
+                ("banana", "", "cs2-core.init_bpi"),
+                ("bananapro", "", "cs2-core.init_bpi"),
+                ("a5-v11", "", "cs2-core.init_slcan_a5v11"),
+                ("carambola", "", "cs2-core.init_carambola"),
+                ("onion_omega2p", "", "cs2-core.init_srse2_openwrt"),
+                ("", "mt76x8", "cs2-core.init_srse2_openwrt"),
+                ("onion_omega2p", "mt76x8", "cs2-core.init_srse2_openwrt"),
+                ("tplink_tl-wr902ac-v3", "", "cs2-core.init_wr902ac"),
+                ("tplink_tl-wr902ac-v3", "mt76x8", "cs2-core.init_wr902ac"),
+                ("wr841", "", "cs2-core.init_slcan"),
+            )
+            for profile, subtarget, variant in variants:
+                with self.subTest(profile=profile, subtarget=subtarget):
                     makefile = root / "test.mk"
                     makefile.write_text(
                         f"TOPDIR := {root}\nINCLUDE_DIR := {root}/include\n"
                         f"CONFIG_TARGET_PROFILE := {profile}\n"
+                        f"CONFIG_TARGET_SUBTARGET := {subtarget}\n"
                         "INSTALL_DIR := install -d\nINSTALL_BIN := install\nCP := cp -a\n"
                         f"include {ROOT / 'Makefile'}\n"
                         "define test_install_rule\n.PHONY: package-test\npackage-test:\n"
@@ -74,13 +90,23 @@ class TestPackageServices(unittest.TestCase):
                     )
                     result = subprocess.run(["make", "-n", "-f", str(makefile), "package-test"],
                                             check=True, capture_output=True, text=True)
+                    self.assertNotIn("./files/can2lan.init", result.stdout)
+                    self.assertNotIn("/package/etc/init.d/can2lan", result.stdout)
+                    core_installs = [line for line in result.stdout.splitlines()
+                                     if line.endswith("/package/etc/init.d/cs2-core")]
+                    self.assertTrue(core_installs)
+                    self.assertIn(f"./files/{variant} /package/etc/init.d/cs2-core",
+                                  core_installs[-1])
+                    self.assertIn("./files/cs2-core.init-common /package/usr/share/can2udp/",
+                                  result.stdout)
                     self.assertNotIn("/package/etc/init.d/clone-ms2-loco", result.stdout)
-                    self.assertIn("/package/usr/share/can2udp/clone-ms2-loco.init", result.stdout)
+                    if "banana" in profile or "mt76x8" in subtarget:
+                        self.assertIn("/package/usr/share/can2udp/clone-ms2-loco.init", result.stdout)
 
     def run_postinst(self, old_can2lan=False, live=False, running=(), pidof_error=None,
                      stop_error=None, chmod_error=False, existing_links=False, nested=None,
                      conflict=False, repeat=1, verify=None, upgrade=False,
-                     subtarget="mt76x8", profile=""):
+                     subtarget="mt76x8", profile="", can2lan_pids="123 456"):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "include").mkdir()
@@ -123,7 +149,9 @@ class TestPackageServices(unittest.TestCase):
             pidof = commands / "pidof"
             pidof.write_text('#!/bin/sh\n'
                              '[ "$1" != "$PIDOF_ERROR" ] || exit 2\n'
-                             'case " $RUNNING " in *" $1 "*) exit 0;; *) exit 1;; esac\n')
+                             'case " $RUNNING " in *" $1 "*)\n'
+                             '  if [ "$1" = can2lan ]; then printf "%s\\n" "$CAN2LAN_PIDS"; fi\n'
+                             '  exit 0;; *) exit 1;; esac\n')
             pidof.chmod(0o755)
             if chmod_error:
                 chmod = commands / "chmod"
@@ -135,12 +163,14 @@ class TestPackageServices(unittest.TestCase):
             if live:
                 script = script.replace("${IPKG_INSTROOT}", str(root))
                 script = script.replace(f'[ -z "{root}" ]', '[ -z "${IPKG_INSTROOT}" ]')
+                script = ('kill() { printf "kill %s\\n" "$1" >> "$CALLS"; '
+                          '[ "$STOP_ERROR" != can2lan ]; }\n' + script)
             hook.write_text(script)
             calls = root / "calls"
             env = dict(os.environ, IPKG_INSTROOT="" if live else str(root), CALLS=str(calls),
                        PATH=str(commands) + os.pathsep + os.environ["PATH"],
                        STOP_ERROR=stop_error or "", PIDOF_ERROR=pidof_error or "",
-                       RUNNING=" ".join(running))
+                       RUNNING=" ".join(running), CAN2LAN_PIDS=can2lan_pids)
             if upgrade:
                 self.assertFalse(live)
                 info = root / "usr/lib/opkg/info"
@@ -265,35 +295,42 @@ class TestPackageServices(unittest.TestCase):
         self.assertEqual(calls, ["cs2-core enable"])
         self.assertEqual(links, [])
 
-    def test_banana_install_removes_only_clone_autostart(self):
+    def test_banana_install_removes_clone_and_can2lan_autostart(self):
         for profile in ("banana", "bananapro"):
             with self.subTest(profile=profile):
                 result, calls, links, _ = self.run_postinst(subtarget="", profile=profile)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls, [])
+                self.assertEqual(calls, ["cs2-core enable"])
                 self.assertEqual({link.name for link in links},
-                                 {"S99can2lan", "K10can2lan",
-                                  "S99ms2-loco-list", "K10ms2-loco-list"})
+                                 {"S99ms2-loco-list", "K10ms2-loco-list"})
+
+    def test_generic_install_removes_can2lan_autostart(self):
+        result, calls, links, _ = self.run_postinst(subtarget="", profile="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["cs2-core enable"])
+        self.assertEqual({link.name for link in links},
+                         {"S99ms2-loco-list", "K10ms2-loco-list",
+                          "S99clone-ms2-loco", "K10clone-ms2-loco"})
 
     def test_live_install_stops_running_services_before_enabling_core(self):
         result, calls, links, _ = self.run_postinst(
             live=True, running=("clone-ms2-loco", "can2lan", "ms2-loco-list"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["clone-ms2-loco.init stop", "can2lan.init stop",
+        self.assertEqual(calls, ["clone-ms2-loco.init stop", "kill 123", "kill 456",
                                  "ms2-loco-list.init stop", "cs2-core enable"])
         self.assertEqual(links, [])
 
-    def test_live_banana_install_stops_clone_only(self):
+    def test_live_banana_install_stops_clone_and_can2lan(self):
         for profile in ("banana", "bananapro"):
             with self.subTest(profile=profile):
                 result, calls, links, _ = self.run_postinst(
                     live=True, subtarget="", profile=profile,
                     running=("clone-ms2-loco", "can2lan"))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls, ["clone-ms2-loco.init stop"])
+                self.assertEqual(calls, ["clone-ms2-loco.init stop", "kill 123", "kill 456",
+                                         "cs2-core enable"])
                 self.assertEqual({link.name for link in links},
-                                 {"S99can2lan", "K10can2lan",
-                                  "S99ms2-loco-list", "K10ms2-loco-list"})
+                                 {"S99ms2-loco-list", "K10ms2-loco-list"})
 
     def test_live_install_succeeds_when_services_are_not_running(self):
         result, calls, links, _ = self.run_postinst(live=True)
@@ -313,9 +350,19 @@ class TestPackageServices(unittest.TestCase):
         for service in ("clone-ms2-loco", "can2lan", "ms2-loco-list"):
             with self.subTest(service=service):
                 result, calls, _, _ = self.run_postinst(live=True, running=(service,),
-                                                        stop_error=service + ".init")
+                                                        stop_error=("can2lan" if service == "can2lan"
+                                                                    else service + ".init"))
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(calls, [service + ".init stop"])
+                self.assertEqual(calls, ["kill 123" if service == "can2lan"
+                                         else service + ".init stop"])
+
+    def test_invalid_can2lan_pids_do_not_signal_a_process(self):
+        for pids in ("", "0", "invalid"):
+            with self.subTest(pids=pids):
+                result, calls, _, _ = self.run_postinst(
+                    live=True, running=("can2lan",), can2lan_pids=pids)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
 
     def test_install_reports_failure_to_change_config_permissions(self):
         result, calls, _, _ = self.run_postinst(chmod_error=True)

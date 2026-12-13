@@ -45,11 +45,18 @@ The other files are for testing or pre-alpha state.
 
 `make -C src can2lan cs2-core` builds both programs. The OpenWrt package
 installs them as `/usr/bin/can2lan` and `/usr/bin/cs2-core`. On SRSEII
-(mt76x8), installation stops and disables both can2lan and ms2-loco-list,
-then enables and starts cs2-core using `wlan0,br-lan`. The
-legacy init scripts are provided under `/usr/share/can2udp/`, not automatically
-installed as services. can2lan and cs2-core use the same CAN interface and
-network ports and must not run simultaneously.
+(mt76x8), installation signals can2lan and ms2-loco-list to stop, removes
+their autostart entries, then enables and starts cs2-core using
+`wlan0,br-lan`. The package does not install a can2lan init script;
+ms2-loco-list's legacy init script is available under `/usr/share/can2udp/`.
+can2lan and cs2-core use the same CAN interface and network ports and must not
+run simultaneously.
+
+The OpenWrt package selects a cs2-core init script for each supported hardware
+profile. These services start cs2-core in master mode, except on WR902AC, where
+the original init script did not start can2lan and cs2-core is not started.
+On upgrades, the package removes the old can2lan autostart entry and enables
+the cs2-core service.
 
 On SRSEII and Banana Pi, `clone-ms2-loco` is installed but is not started or
 enabled at installation; a running instance is signalled to stop on live

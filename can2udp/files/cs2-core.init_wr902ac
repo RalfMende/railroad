@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2015 OpenWrt.org
+
+START=99
+
+. /usr/share/can2udp/cs2-core.init-common
+
+start() {
+	ip link add dev vcan0 type vcan || return 1
+	ip link set up vcan0 || return 1
+
+	if [ -e /www/MaeCAN-Server/ ]; then
+		can2udp -l 15734 -d 15733 -b 127.0.0.1
+	fi
+}

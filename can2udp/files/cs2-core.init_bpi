@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2018 OpenWrt.org
+
+START=99
+STOP=10
+
+. /usr/share/can2udp/cs2-core.init-common
+
+start() {
+	if [ -e /usr/sbin/ip ]; then
+		/usr/sbin/ip link set can0 up type can bitrate 250000 restart-ms 10 || return 1
+	else
+		/sbin/ip link set can0 up type can bitrate 250000 restart-ms 10 || return 1
+	fi
+	cs2_core_start -m -c /www/config -b br-lan
+}
+
+shutdown() {
+	/usr/bin/cansend can0 00000301#0000000000
+	sleep 1
+}
