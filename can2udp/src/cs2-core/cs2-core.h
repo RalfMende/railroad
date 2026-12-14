@@ -60,8 +60,8 @@ enum cs2_core_source {
 };
 
 enum cs2_mfx_symbol_set {
-    CS2_MFX_SYMBOLS_CS3,
-    CS2_MFX_SYMBOLS_CS2
+    CS2_MFX_SYMBOLS_CS2 = 0,
+    CS2_MFX_SYMBOLS_CS3 = 1
 };
 
 struct cs2_core_loco;
@@ -97,7 +97,7 @@ struct cs2_core_t {
     unsigned char bootloader_can_bound[CAN_ENCAP_SIZE];
     unsigned char member_ping[CAN_ENCAP_SIZE];
     unsigned char master_ping_answer[CAN_ENCAP_SIZE];
-    enum cs2_mfx_symbol_set mfx_symbol_set; /* -x: CS3 by default */
+    enum cs2_mfx_symbol_set mfx_symbol_set; /* -x: CS2 by default (zero-initialized) */
     uint8_t track_protocols;		/* -p: zero selects the default (all protocols) */
     int slave;				/* -s: slave mode */
     int ms1_workaround;			/* -m: fake cyclic MS1 slave monitoring response */

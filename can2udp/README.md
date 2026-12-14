@@ -66,7 +66,7 @@ cs2-core -c <config_directory> [options]
 - `-s`: run in slave mode (default: master mode).
 - `-p <list>`: track protocols in master mode, comma-separated, e.g.
   `mm2,mfx,dcc` (default: all; ignored in slave mode).
-- `-x <cs2|cs3>`: mfx function symbol table (default `cs3`).
+- `-x <cs2|cs3>`: mfx function symbol table (default `cs2`).
 - `-t <seconds>`: startup broadcast retry timeout (default 10 seconds).
 - `-m`: enable the MS1 workaround.
 - `-f`: run in the foreground.

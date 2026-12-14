@@ -43,6 +43,12 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
         with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
             self.assertIn("..typ=187", fp.read())
 
+    def test_cs2_symbol_table_is_default(self):
+        self.start_gateway()
+        self.import_decoder(function_symbol=(0x03, 0x03, 0x00))
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            self.assertIn(" ..typ=2\n", fp.read())
+
     def test_cs3_icons_match_v260_recording(self):
         symbols = [
             (0x03, 0x03, 0x00), (0x07, 0x07, 0x05), (0x08, 0x08, 0x00),
@@ -53,7 +59,7 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
             (0x07, 0x07, 0x2F),
         ]
         expected = [1, 43, 23, 10, 43, 18, 41, 138, 42, 20, 8, 116, 220, 231, 0, 112]
-        self.start_gateway()
+        self.start_gateway(args=("-x", "cs3"))
         self.import_decoder(function_symbols=symbols)
         with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
             new_loco = fp.read().split("lokomotive\n")[-1]
@@ -82,7 +88,7 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
             self.assertIn("..typ=254", fp.read())
 
     def test_cs3_icon_above_byte_range_is_not_truncated(self):
-        self.start_gateway()
+        self.start_gateway(args=("-x", "cs3"))
         path = os.path.join(self.dir, "lokomotive.cs2")
         with open(path) as fp:
             original = fp.read()
