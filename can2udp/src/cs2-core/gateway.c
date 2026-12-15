@@ -147,7 +147,7 @@ int gateway_run(int argc, char **argv) {
     char timestamp[16];
     /* per TCP client reassembly buffer for incomplete 13-byte frames */
     struct tcp_rx_buf tcp_rx[MAX_TCP_CONN];
-    unsigned char tcp_frames[MAXDG + CAN_ENCAP_SIZE];
+    unsigned char tcp_frames[CAN_ENCAP_SIZE];
     /* UDP incoming socket, CAN socket, UDP broadcast socket, TCP socket */
     int sa, sc, sb, st, tcp_socket;
     struct sockaddr_in saddr, baddr, tcp_addr;
@@ -157,7 +157,7 @@ int gateway_run(int argc, char **argv) {
     socklen_t caddrlen = sizeof(caddr);
     socklen_t tcp_client_length = sizeof(tcp_addr);
     fd_set all_fds, read_fds, write_fds;
-    int free_slots, rdlen, exit_status = EXIT_SUCCESS;
+    int free_slots, exit_status = EXIT_SUCCESS;
     long can_wait;
     int s = 0;
     unsigned int tcp_connections = 0;
@@ -503,9 +503,6 @@ int gateway_run(int argc, char **argv) {
 		    FD_CLR(tcp_client[i], &read_fds);
 	    }
 	}
-	/* a read of rdlen bytes yields at most free_slots - 1 complete frames, even with a pending partial frame */
-	rdlen = MIN((free_slots - 1) * CAN_ENCAP_SIZE, MAXDG);
-
 	nready = pselect(max_fds + 1, &read_fds, &write_fds, NULL, &ts, &emptyset);
 	if (nready == 0) {
 	    continue;
@@ -560,7 +557,7 @@ int gateway_run(int argc, char **argv) {
 	    }
 	}
 	/* received a UDP packet */
-	if (FD_ISSET(sa, &read_fds)) {
+	if (FD_ISSET(sa, &read_fds) && can_tx_free() > 0) {
 	    if (read(sa, netframe, MAXDG) == CAN_ENCAP_SIZE) {
 		/* queue the packet for the CAN bus (the queue has room: sa isn't read when it is full) */
 		ret = can_tx_enqueue(netframe);
@@ -617,11 +614,14 @@ int gateway_run(int argc, char **argv) {
 		continue;
 	    /* printf("%s tcp packet received from client #%d  max_tcp_i:%d todo:%d\n", time_stamp(timestamp), i, max_tcp_i,nready); */
 	    if (FD_ISSET(tcp_socket, &read_fds)) {
+		if (can_tx_free() < 2)
+		    continue;
 		if (core.cfg.verbose && !background) {
 		    time_stamp(timestamp);
 		    printf("%s packet from: %s\n", timestamp, inet_ntop(AF_INET, &tcp_addr.sin_addr, buffer, sizeof(buffer)));
 		}
-		n = read(tcp_socket, netframe, rdlen);
+		/* Read at most one frame: processing it can itself queue CAN responses. */
+		n = read(tcp_socket, netframe, CAN_ENCAP_SIZE - tcp_rx[i].len);
 		if ((n < 0) && ((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK))) {
 		    /* nothing to read after all - try again with the next select() */
 		} else if (n <= 0) {

@@ -444,6 +444,46 @@ class TestNativeGateway(unittest.TestCase):
         got = [self.gw.bus_recv() for _ in range(count)]
         self.assertEqual([f[2][:2] if f else None for f in got], [struct.pack(">H", i) for i in range(count)])
 
+    def test_simultaneous_tcp_bursts_do_not_overcommit_can_queue(self):
+        clients = [self.gw.connect() for _ in range(3)]
+        count = 110
+        frames = [
+            [frame_to_net(0x00360300 | CAN_EFF_FLAG, struct.pack(">H", client * count + i), 2)
+             for i in range(count)]
+            for client in range(len(clients))
+        ]
+        self.gw.proc.send_signal(signal.SIGSTOP)
+        try:
+            os.waitpid(self.gw.proc.pid, os.WUNTRACED)
+            for client, packets in zip(clients, frames):
+                client.sendall(b"".join(packets))
+        finally:
+            self.gw.proc.send_signal(signal.SIGCONT)
+        received = []
+        for _ in range(len(clients) * count):
+            frame = self.gw.bus_recv(2.0)
+            if frame is None:
+                break
+            received.append(int.from_bytes(frame[2][:2], "big"))
+        self.assertEqual(len(received), len(clients) * count)
+        for client in range(len(clients)):
+            self.assertEqual([value for value in received if value // count == client],
+                             list(range(client * count, (client + 1) * count)))
+
+    def test_tcp_burst_with_core_responses_does_not_drop_input(self):
+        client = self.gw.connect()
+        request = bytes.fromhex("00301234000000000000000000")
+        count = 130
+        client.sendall(request * count)
+        received = []
+        for _ in range(count * 2):
+            frame = self.gw.bus_recv(2.0)
+            if frame is None:
+                break
+            received.append(frame)
+        self.assertEqual(received, [frame_to_can(packet)
+                                    for packet in (request, M_MASTER_PING_ANSWER) * count])
+
     def test_unaligned_tcp_stream_keeps_every_frame(self):
         client = self.gw.connect()
         data = b"".join(seq_frame(i) for i in range(30))
