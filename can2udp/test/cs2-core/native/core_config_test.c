@@ -23,18 +23,19 @@ int test_config_send_stream(char *filename, char *dir, uint32_t canid, int *sock
 
 int test_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *frame) {
     return cs2_config_reassemble(config_data, frame, CS2_CONFIG_ENCODING_ZLIB, test_tcp_send, config_data,
-				 cs2_core_config_copy_next);
+				 cs2_core_config_copy_next, cs2_core_config_copy_failed);
 }
 
 int test_config_reassemble_raw(struct cs2_config_data_t *config_data, unsigned char *frame) {
     return cs2_config_reassemble(config_data, frame, CS2_CONFIG_ENCODING_RAW, test_tcp_send, config_data,
-				 cs2_core_config_copy_next);
+				 cs2_core_config_copy_next, cs2_core_config_copy_failed);
 }
 
 int test_config_reassemble_encoding(struct cs2_config_data_t *config_data, unsigned char *frame,
 				    int encoding) {
     return cs2_config_reassemble(config_data, frame, (enum cs2_config_encoding)encoding,
-				 test_tcp_send, config_data, cs2_core_config_copy_next);
+				 test_tcp_send, config_data, cs2_core_config_copy_next,
+				 cs2_core_config_copy_failed);
 }
 
 struct test_start_fds { int can; };
@@ -42,6 +43,16 @@ struct test_start_fds { int can; };
 static int test_start_can(void *arg, unsigned char *frame) {
     struct test_start_fds *fds = arg;
     return net_to_net(fds->can, NULL, frame, CAN_ENCAP_SIZE);
+}
+
+void test_core_handle_config_frame(struct cs2_config_data_t *config_data, unsigned char *frame) {
+    struct test_start_fds fds = { config_data->cs2_tcp_socket };
+    struct cs2_core_t core = { 0 };
+    core.cfg = *config_data;
+    core.io.arg = &fds;
+    core.io.can_enqueue = test_start_can;
+    cs2_core_handle_frame(&core, frame);
+    *config_data = core.cfg;
 }
 
 int test_core_send_start_frames(int can, uint8_t protocols) {

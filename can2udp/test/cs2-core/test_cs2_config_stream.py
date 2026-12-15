@@ -550,6 +550,18 @@ class TestNativeBroadcastGateway(unittest.TestCase):
         self.assertEqual(gw.bus_recv_packet(), first_request)
         self.assertEqual(gw.udp_recv(), first_request)
 
+        raw = b"[lokliste]\n" + b"x" * 50
+        padded = raw.ljust((len(raw) + 7) // 8 * 8, b"\0")
+        broadcast = ([bytes.fromhex("0042030007") + len(raw).to_bytes(4, "big")
+                      + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0"]
+                     + [bytes.fromhex("0042030008") + padded[i:i + 8]
+                        for i in range(0, len(padded), 8)])
+        for frame in broadcast:
+            gw.bus_send(int.from_bytes(frame[:4], "big"), frame[5:], frame[4])
+        self.assertEqual([gw.udp_recv() for _ in broadcast], broadcast)
+        self.assertEqual(split_frames(recv_exact(client, len(broadcast) * 13)), broadcast)
+        self.assertFalse(os.path.exists(os.path.join(config_dir, "broadcast_update.cs2")))
+
         content = b"[lokomotive]\n .name=copied\n"
         frames = model_config_stream(content, 0x00424B0F)
         client.sendall(b"".join(frames))

@@ -52,20 +52,26 @@ static int cs2_config_stream_next(struct cs2_config_stream *stream, unsigned cha
     return 1;
 }
 
-static int cs2_config_stream_abort(struct cs2_config_data_t *config_data) {
+static int cs2_config_stream_abort(struct cs2_config_data_t *config_data,
+				  cs2_config_send_fn send, void *arg,
+				  cs2_config_complete_fn failed) {
     config_data->start = 0;
     config_data->stream = 0;
-    config_data->state = CS2_STATE_INACTIVE;
     free(config_data->stream_data);
     config_data->stream_data = NULL;
     free(config_data->decoded_data);
     config_data->decoded_data = NULL;
+    if (failed)
+	failed(config_data, send, arg);
+    else
+	config_data->state = CS2_STATE_INACTIVE;
     return 0;
 }
 
 static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
 				      cs2_config_send_fn send, void *arg,
-				      cs2_config_complete_fn complete) {
+				      cs2_config_complete_fn complete,
+				      cs2_config_complete_fn failed) {
     uint16_t crc = CRCCCITT(config_data->stream_data, config_data->stream_padded_size, 0xFFFF);
     z_stream strm = { 0 };
     int result;
@@ -73,14 +79,14 @@ static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
     if (crc != config_data->crc) {
 	syslog(LOG_ERR, "%s: config stream CRC mismatch: expected 0x%04x, got 0x%04x\n",
 	       __func__, config_data->crc, crc);
-	return cs2_config_stream_abort(config_data);
+	return cs2_config_stream_abort(config_data, send, arg, failed);
     }
     if (config_data->stream_encoding == CS2_CONFIG_ENCODING_RAW)
 	config_data->decoded_size = config_data->stream_size;
     config_data->decoded_data = malloc(config_data->decoded_size ? config_data->decoded_size : 1);
     if (!config_data->decoded_data) {
 	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate decoded config stream:", strerror(errno));
-	return cs2_config_stream_abort(config_data);
+	return cs2_config_stream_abort(config_data, send, arg, failed);
     }
     if (config_data->stream_encoding == CS2_CONFIG_ENCODING_RAW) {
 	if (config_data->decoded_size)
@@ -89,7 +95,7 @@ static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
 	result = inflateInit(&strm);
 	if (result != Z_OK) {
 	    syslog(LOG_ERR, "%s: can't initialize config decompression: %d\n", __func__, result);
-	    return cs2_config_stream_abort(config_data);
+	    return cs2_config_stream_abort(config_data, send, arg, failed);
 	}
 	strm.avail_in = config_data->stream_size - 4;
 	strm.avail_out = config_data->decoded_size ? config_data->decoded_size : 1;
@@ -101,12 +107,12 @@ static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
 	    strm.total_in != (unsigned int)(config_data->stream_size - 4)) {
 	    syslog(LOG_ERR, "%s: invalid compressed config stream: %d\n", __func__, result);
 	    (void)inflateEnd(&strm);
-	    return cs2_config_stream_abort(config_data);
+	    return cs2_config_stream_abort(config_data, send, arg, failed);
 	}
 	result = inflateEnd(&strm);
 	if (result != Z_OK) {
 	    syslog(LOG_ERR, "%s: can't finish config decompression: %d\n", __func__, result);
-	    return cs2_config_stream_abort(config_data);
+	    return cs2_config_stream_abort(config_data, send, arg, failed);
 	}
     }
     config_data->start = 0;
@@ -121,7 +127,8 @@ static int cs2_config_stream_complete(struct cs2_config_data_t *config_data,
 
 int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *netframe,
 			  enum cs2_config_encoding encoding, cs2_config_send_fn send,
-			  void *arg, cs2_config_complete_fn complete) {
+			  void *arg, cs2_config_complete_fn complete,
+			  cs2_config_complete_fn failed) {
     uint32_t length;
     uint16_t hash, crc;
     size_t padded_length;
@@ -130,7 +137,7 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
 	return 1;
     if (encoding != CS2_CONFIG_ENCODING_RAW && encoding != CS2_CONFIG_ENCODING_ZLIB) {
 	syslog(LOG_ERR, "%s: invalid config stream encoding\n", __func__);
-	return cs2_config_stream_abort(config_data);
+	return cs2_config_stream_abort(config_data, send, arg, failed);
     }
     memcpy(&hash, &netframe[2], sizeof(hash));
     hash = ntohs(hash);
@@ -140,7 +147,7 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
     }
     if ((config_data->start || config_data->stream) && encoding != config_data->stream_encoding) {
 	syslog(LOG_ERR, "%s: config stream encoding changed during reception\n", __func__);
-	return cs2_config_stream_abort(config_data);
+	return cs2_config_stream_abort(config_data, send, arg, failed);
     }
     if ((netframe[4] == 6 && hash == config_data->guihash) || netframe[4] == 7) {
 	memcpy(&length, &netframe[5], sizeof(length));
@@ -148,7 +155,7 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
 	if (length > MAX_CONFIG_STREAM_SIZE ||
 	    (encoding == CS2_CONFIG_ENCODING_ZLIB && length < 4)) {
 	    syslog(LOG_ERR, "%s: invalid config stream size %u\n", __func__, length);
-	    return cs2_config_stream_abort(config_data);
+	    return cs2_config_stream_abort(config_data, send, arg, failed);
 	}
 	padded_length = ((size_t)length + 7) & ~(size_t)7;
 	free(config_data->stream_data);
@@ -157,7 +164,7 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
 	config_data->stream_data = malloc(padded_length ? padded_length : 1);
 	if (!config_data->stream_data) {
 	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate config stream:", strerror(errno));
-	    return cs2_config_stream_abort(config_data);
+	    return cs2_config_stream_abort(config_data, send, arg, failed);
 	}
 	memcpy(&crc, &netframe[9], sizeof(crc));
 	config_data->crc = ntohs(crc);
@@ -170,14 +177,14 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
 	config_data->start = 1;
 	config_data->stream = 0;
 	if (!length)
-	    return cs2_config_stream_complete(config_data, send, arg, complete);
+	    return cs2_config_stream_complete(config_data, send, arg, complete, failed);
     } else if (netframe[4] == 8 && (config_data->start || config_data->stream)) {
 	if (config_data->start && encoding == CS2_CONFIG_ENCODING_ZLIB) {
 	    memcpy(&length, &netframe[5], sizeof(length));
 	    length = ntohl(length);
 	    if (length > MAX_CONFIG_STREAM_SIZE) {
 		syslog(LOG_ERR, "%s: decoded config stream size %u exceeds limit\n", __func__, length);
-		return cs2_config_stream_abort(config_data);
+		return cs2_config_stream_abort(config_data, send, arg, failed);
 	    }
 	    config_data->decoded_size = length;
 	}
@@ -186,12 +193,12 @@ int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *
 	config_data->start = 0;
 	config_data->stream = 1;
 	if (config_data->stream_remaining <= 8)
-	    return cs2_config_stream_complete(config_data, send, arg, complete);
+	    return cs2_config_stream_complete(config_data, send, arg, complete, failed);
 	config_data->stream_remaining -= 8;
     } else if ((config_data->start || config_data->stream) &&
 	       netframe[4] != 6 && netframe[4] != 7 && netframe[4] != 8) {
 	syslog(LOG_ERR, "%s: abort config data stream - unexpected DLC %d\n", __func__, netframe[4]);
-	return cs2_config_stream_abort(config_data);
+	return cs2_config_stream_abort(config_data, send, arg, failed);
     }
     return 1;
 }

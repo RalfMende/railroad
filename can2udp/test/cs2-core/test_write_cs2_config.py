@@ -1,5 +1,7 @@
 """Tests for writing CS2 configuration files."""
 
+import resource
+
 from wire_model import *
 from native_support import *
 import native_support
@@ -36,21 +38,25 @@ class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
         self.feed(frames)
         self.assertEqual(self.content(), self.CONTENT)
 
-    def test_copy_stops_after_crc_error(self):
+    def test_copy_skips_crc_error_and_accepts_next_file(self):
         peer = self.start_copy()
         frames = self.frames()
         bad = bytearray(frames[-1])
         bad[-1] ^= 1
-        self.assert_copy_aborted(peer, frames[:-1] + [bytes(bad)])
+        self.assert_copy_skipped(peer, frames[:-1] + [bytes(bad)])
         self.assertEqual(self.content(), self.ORIGINAL)
+        self.feed(self.frames())
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "rb") as fp:
+            self.assertEqual(fp.read(), self.CONTENT)
+        self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00404b0f08") + b"fs\0\0\0\0\0\0")
 
-    def test_copy_stops_after_decompression_error(self):
+    def test_copy_skips_decompression_error(self):
         peer = self.start_copy()
         frames = [bytearray(frame) for frame in self.frames()]
         frames[1][9] = 0xFF
         crc = crc_ccitt(b"".join(frame[5:13] for frame in frames[1:]))
         frames[0][9:11] = crc.to_bytes(2, "big")
-        self.assert_copy_aborted(peer, [bytes(frame) for frame in frames])
+        self.assert_copy_skipped(peer, [bytes(frame) for frame in frames])
         self.assertEqual(self.content(), self.ORIGINAL)
 
     def test_copy_rejects_incomplete_or_wrong_length_zlib_streams(self):
@@ -65,26 +71,134 @@ class TestNativeConfigStreamWriting(StreamReceptionFixture, LibTestCase):
                 with open(self.path, "wb") as fp:
                     fp.write(self.ORIGINAL)
                 peer = self.start_copy()
-                self.assert_copy_aborted(peer, self.compressed_frames(data, inflated_size))
+                self.assert_copy_skipped(peer, self.compressed_frames(data, inflated_size))
                 self.assertEqual(self.content(), self.ORIGINAL)
 
-    def test_copy_stops_when_config_file_cannot_be_opened(self):
+    def test_copy_skips_when_config_file_cannot_be_opened(self):
         peer = self.start_copy()
         self.cfg.name = b"missing/lokomotive.cs2"
-        self.assert_copy_aborted(peer, self.frames())
+        self.assert_copy_skipped(peer, self.frames())
         self.assertEqual(self.content(), self.ORIGINAL)
 
-    def test_copy_stops_when_config_name_is_missing(self):
+    def test_copy_skips_when_config_name_is_missing(self):
         peer = self.start_copy()
         self.cfg.name = None
-        self.assert_copy_aborted(peer, self.frames())
+        self.assert_copy_skipped(peer, self.frames())
         self.assertEqual(self.content(), self.ORIGINAL)
 
-    def test_copy_stops_when_file_write_or_close_fails(self):
+    def test_copy_skips_non_regular_target(self):
         peer = self.start_copy()
         os.unlink(self.path)
         os.symlink("/dev/full", self.path)
-        self.assert_copy_aborted(peer, self.frames())
+        self.assert_copy_skipped(peer, self.frames())
+
+    def test_write_failure_preserves_existing_file(self):
+        peer = self.start_copy()
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+            os._exit(0 if self.feed(self.frames())[-1] == 0 else 1)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status))
+        self.assertEqual(os.WEXITSTATUS(status), 0)
+        self.assertEqual(self.content(), self.ORIGINAL)
+        self.assertEqual(os.listdir(self.dir), ["lokomotive.cs2"])
+        self.assertEqual(recv_exact(peer, 13),
+                         bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
+
+    def test_oversized_header_skips_only_current_file(self):
+        peer = self.start_copy()
+        header = bytearray(self.frames()[0])
+        header[5:9] = (0x50000000).to_bytes(4, "big")
+        self.assert_copy_skipped(peer, [bytes(header)])
+        self.assertEqual(self.content(), self.ORIGINAL)
+        self.feed(self.frames())
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "rb") as fp:
+            self.assertEqual(fp.read(), self.CONTENT)
+
+    def test_oversized_decoded_length_skips_only_current_file(self):
+        peer = self.start_copy()
+        frames = [bytearray(f) for f in self.frames()]
+        frames[1][5:9] = b"[lok"
+        self.assert_copy_skipped(peer, [bytes(f) for f in frames[:2]])
+        self.feed([bytes(f) for f in frames[2:]])
+        self.assertEqual(self.content(), self.ORIGINAL)
+        self.feed(self.frames())
+        with open(os.path.join(self.dir, "magnetartikel.cs2"), "rb") as fp:
+            self.assertEqual(fp.read(), self.CONTENT)
+
+    def test_foreign_uncompressed_broadcast_does_not_interrupt_copy(self):
+        peer = self.start_copy()
+        content = b"[lokliste]\n" + b"x" * 50
+        padded = content.ljust((len(content) + 7) // 8 * 8, b"\0")
+        header = (bytes.fromhex("0042030007") + len(content).to_bytes(4, "big")
+                  + crc_ccitt(padded).to_bytes(2, "big") + b"\0\0")
+        frames = [header] + [bytes.fromhex("0042030008") + padded[i:i + 8]
+                             for i in range(0, len(padded), 8)]
+        response = self.frames()
+        for frame in response[:2] + frames + response[2:]:
+            native_support.LIB.test_core_handle_config_frame(ctypes.byref(self.cfg), frame)
+        self.assertEqual(self.content(), self.CONTENT)
+        self.assertEqual(self.cfg.state, 1)
+        self.assertEqual(recv_exact(peer, 13),
+                         bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
+        self.assertEqual(os.listdir(self.dir), ["lokomotive.cs2"])
+
+    def test_atomic_write_preserves_symlink_and_permissions(self):
+        target = os.path.join(self.dir, "target.cs2")
+        os.rename(self.path, target)
+        os.chmod(target, 0o640)
+        os.symlink("target.cs2", self.path)
+        self.feed(self.frames())
+        self.assertTrue(os.path.islink(self.path))
+        self.assertEqual(self.content(), self.CONTENT)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
+
+    def test_new_file_respects_umask(self):
+        self.cfg.name = b"new.cs2"
+        previous = os.umask(0o027)
+        try:
+            self.feed(self.frames())
+        finally:
+            os.umask(previous)
+        path = os.path.join(self.dir, "new.cs2")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        with open(path, "rb") as fp:
+            self.assertEqual(fp.read(), self.CONTENT)
+
+    def test_dangling_symlink_is_preserved(self):
+        os.unlink(self.path)
+        os.symlink("missing.cs2", self.path)
+        self.assertEqual(self.feed(self.frames())[-1], 0)
+        self.assertTrue(os.path.islink(self.path))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "missing.cs2")))
+
+    def test_failed_track_page_requests_next_page(self):
+        peer = self.start_copy()
+        pages = (ctypes.c_char_p * 3)(b"first.cs2", b"second.cs2", None)
+        self.cfg.page_name = ctypes.cast(pages, ctypes.c_void_p).value
+        self.cfg.state = 3  # CS2_STATE_GET_TRACKS
+        self.cfg.track_index = 1
+        header = bytearray(self.frames()[0])
+        header[5:9] = (0x50000000).to_bytes(4, "big")
+        self.assertEqual(self.feed([bytes(header)]), [0])
+        self.assertEqual(recv_exact(peer, 13),
+                         bytes.fromhex("00404b0f08") + b"gbs-1\0\0\0")
+        self.assertEqual(self.cfg.state, 3)
+        self.assertEqual(self.cfg.track_index, 2)
+        self.feed(self.frames())
+        with open(os.path.join(self.dir, "second.cs2"), "rb") as fp:
+            self.assertEqual(fp.read(), self.CONTENT)
+
+    def test_copy_stops_if_request_after_bad_stream_fails(self):
+        peer = self.start_copy()
+        peer.close()
+        header = bytearray(self.frames()[0])
+        header[5:9] = (0x50000000).to_bytes(4, "big")
+        self.assertEqual(self.feed([bytes(header)]), [0])
+        self.assertEqual(self.cfg.state, 0)
+        self.assertEqual(self.cfg.next, 1)
 
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")

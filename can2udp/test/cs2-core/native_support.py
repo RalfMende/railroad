@@ -140,6 +140,7 @@ def load_lib():
         ("test_config_reassemble", [ctypes.POINTER(ConfigData), c_char_p], c_int),
         ("test_config_reassemble_raw", [ctypes.POINTER(ConfigData), c_char_p], c_int),
         ("test_config_reassemble_encoding", [ctypes.POINTER(ConfigData), c_char_p, c_int], c_int),
+        ("test_core_handle_config_frame", [ctypes.POINTER(ConfigData), c_char_p], None),
         ("test_core_send_start_frames", [c_int, ctypes.c_uint8], c_int),
         ("test_core_identity_frames", [ctypes.c_uint32, c_int], c_int),
         ("test_loco_create", [c_char_p, c_int], c_void_p),
@@ -559,15 +560,14 @@ class StreamReceptionFixture:
         self.cfg.cs2_tcp_socket = sender.fileno()
         return peer
 
-    def assert_copy_aborted(self, peer, frames):
+    def assert_copy_skipped(self, peer, frames):
         self.assertEqual(self.feed(frames)[-1], 0)
-        self.assertEqual(self.cfg.state, 0)
-        self.assertEqual(self.cfg.next, 1)
+        self.assertEqual(self.cfg.state, 1)
+        self.assertEqual(self.cfg.next, 2)
         self.assertFalse(self.cfg.start or self.cfg.stream)
         self.assertFalse(self.cfg.stream_data or self.cfg.decoded_data)
-        peer.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            peer.recv(1)
+        self.assertEqual(recv_exact(peer, 13),
+                         bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
 
 
 

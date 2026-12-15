@@ -14,7 +14,8 @@ struct cs2_config_stream;
 
 int cs2_config_reassemble(struct cs2_config_data_t *config_data, unsigned char *netframe,
 			  enum cs2_config_encoding encoding, cs2_config_send_fn send,
-			  void *arg, cs2_config_complete_fn complete);
+			  void *arg, cs2_config_complete_fn complete,
+			  cs2_config_complete_fn failed);
 int cs2_config_send_stream_data(const uint8_t *data, size_t length, uint32_t canid,
 				int *socket_list, int socket_nmbr, int flags, uint8_t fill,
 				int packets_per_write, cs2_config_send_fn send, void *arg);

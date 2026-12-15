@@ -1234,18 +1234,12 @@ void cs2_core_handle_can_frame(struct cs2_core_t *core, struct can_frame *frame)
     cs2_core_handle_frame(core, netframe);
 }
 
-static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
-				     cs2_config_send_fn send, void *arg) {
+static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
+					cs2_config_send_fn send, void *arg) {
     unsigned int state;
     unsigned char newframe[CAN_ENCAP_SIZE];
     char *filename;
     char *ptr;
-
-    if (!cs2_config_write(config_data)) {
-	syslog(LOG_ERR, "%s: abort config copy after stream processing failed\n", __func__);
-	config_data->state = CS2_STATE_INACTIVE;
-	return 0;
-    }
 
     state = config_data->state;
     switch (state) {
@@ -1276,7 +1270,7 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
         if (filename == NULL) {
         fprintf(stderr, "can't calloc in %s: %s\n", __func__, strerror(errno));
         config_data->state = CS2_STATE_INACTIVE;
-        return (EXIT_FAILURE);
+        return 0;
         }
         strcpy(filename, config_data->dir);
         strcat(filename, "gleisbild.cs2");
@@ -1287,7 +1281,8 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
         if (config_data->page_name == NULL) {
         fprint_syslog(stderr, LOG_ERR, "can't finish CAN member copy config request");
         config_data->state = CS2_STATE_INACTIVE;
-        return (EXIT_FAILURE);
+        free(filename);
+        return 0;
         }
         if (config_data->verbose)
         printf("copy track file %s dir %s\n", filename, config_data->dir);
@@ -1329,6 +1324,27 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
         break;
     }
     return 1;
+}
+
+static int cs2_core_config_copy_failed(struct cs2_config_data_t *config_data,
+				       cs2_config_send_fn send, void *arg) {
+    if (config_data->state == CS2_STATE_NORMAL_CONFIG ||
+	config_data->state == CS2_STATE_GET_TRACKS) {
+	syslog(LOG_ERR, "%s: skipping failed config file %s\n", __func__,
+	       config_data->name ? config_data->name : "(unknown)");
+	return cs2_core_config_copy_advance(config_data, send, arg);
+    }
+    config_data->state = CS2_STATE_INACTIVE;
+    return 0;
+}
+
+static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
+				     cs2_config_send_fn send, void *arg) {
+    if (!cs2_config_write(config_data)) {
+	cs2_core_config_copy_failed(config_data, send, arg);
+	return 0;
+    }
+    return cs2_core_config_copy_advance(config_data, send, arg);
 }
 
 static int cs2_core_enqueue_config_frames(void *arg, int destination,
@@ -1475,6 +1491,12 @@ void cs2_core_handle_frame(struct cs2_core_t *core, unsigned char *netframe) {
 	break;
     case CS2_CAN_CONFIG_STREAM:
 	if (netframe[4] == 7 &&
+	    (core->cfg.state == CS2_STATE_NORMAL_CONFIG ||
+	     core->cfg.state == CS2_STATE_GET_TRACKS)) {
+	    syslog(LOG_NOTICE, "%s: ignoring broadcast stream during config copy\n", __func__);
+	    break;
+	}
+	if (netframe[4] == 7 &&
 	    (!(core->cfg.start || core->cfg.stream) ||
 	     core->cfg.stream_hash == (canid & CS2_CAN_HASH_MASK))) {
 	    syslog(LOG_NOTICE, "%s: broadcast config change\n", __func__);
@@ -1487,7 +1509,7 @@ void cs2_core_handle_frame(struct cs2_core_t *core, unsigned char *netframe) {
 	}
 	cs2_config_reassemble(&core->cfg, netframe, CS2_CONFIG_ENCODING_ZLIB,
 			      cs2_core_enqueue_config_frames, core,
-			      cs2_core_config_copy_next);
+			      cs2_core_config_copy_next, cs2_core_config_copy_failed);
 	break;
     default:
 	break;

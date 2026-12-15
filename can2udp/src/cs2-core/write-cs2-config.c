@@ -216,10 +216,88 @@ void show_loco_names(FILE *file, int low, int nmbr) {
     fprintf(file, " .wert=%d\n", i);
 }
 
+static int cs2_config_replace_file(const char *filename, const void *data, size_t length) {
+    struct stat original, current;
+    char *resolved = NULL, *temporary = NULL;
+    FILE *file = NULL;
+    int fd = -1, exists = 0, temp_created = 0, result = 0, saved_errno;
+    mode_t mode;
+
+    if (stat(filename, &original) == 0) {
+	exists = 1;
+	if (!S_ISREG(original.st_mode)) {
+	    errno = EINVAL;
+	    goto failed;
+	}
+	resolved = realpath(filename, NULL);
+    } else if (errno == ENOENT) {
+	if (lstat(filename, &current) == 0) {
+	    errno = EINVAL;
+	    goto failed;
+	}
+	if (errno != ENOENT)
+	    goto failed;
+	resolved = strdup(filename);
+    } else {
+	goto failed;
+    }
+    if (!resolved || asprintf(&temporary, "%s.tmp.XXXXXX", resolved) < 0)
+	goto failed;
+    fd = mkstemp(temporary);
+    if (fd < 0)
+	goto failed;
+    temp_created = 1;
+    if (exists) {
+	if (fstat(fd, &current) < 0 ||
+	    ((current.st_uid != original.st_uid || current.st_gid != original.st_gid) &&
+	     fchown(fd, original.st_uid, original.st_gid) < 0))
+	    goto failed;
+	mode = original.st_mode & 07777;
+    } else {
+	mode_t mask = umask(0);
+	umask(mask);
+	mode = 0666 & ~mask;
+    }
+    if (fchmod(fd, mode) < 0)
+	goto failed;
+    file = fdopen(fd, "wb");
+    if (!file)
+	goto failed;
+    fd = -1;
+    if (fwrite(data, 1, length, file) != length ||
+	fflush(file) != 0 || fsync(fileno(file)) < 0)
+	goto failed;
+    if (fclose(file) != 0) {
+	file = NULL;
+	goto failed;
+    }
+    file = NULL;
+    if (rename(temporary, resolved) < 0)
+	goto failed;
+    temp_created = 0;
+    result = 1;
+    goto cleanup;
+
+failed:
+    saved_errno = errno ? errno : EIO;
+    fprintf(stderr, "%s: can't replace config file %s: %s\n",
+	    __func__, filename, strerror(saved_errno));
+    syslog(LOG_ERR, "%s: can't replace config file %s: %s\n",
+	   __func__, filename, strerror(saved_errno));
+cleanup:
+    if (file && fclose(file) != 0)
+	fprint_syslog_wc(stderr, LOG_ERR, "can't close temporary config:", strerror(errno));
+    if (fd >= 0 && close(fd) < 0)
+	fprint_syslog_wc(stderr, LOG_ERR, "can't close temporary config:", strerror(errno));
+    if (temp_created && unlink(temporary) < 0 && errno != ENOENT)
+	fprint_syslog_wc(stderr, LOG_ERR, "can't remove temporary config:", strerror(errno));
+    free(temporary);
+    free(resolved);
+    return result;
+}
+
 int cs2_config_write(struct cs2_config_data_t *config_data) {
-    FILE *config_fp;
-    int i, write_error = 0, saved_errno = 0;
-    size_t written;
+    int i, result;
     char *filename;
 
     if (config_data->name == NULL) {
@@ -228,21 +306,11 @@ int cs2_config_write(struct cs2_config_data_t *config_data) {
 	return 0;
     }
 
-    filename = calloc(MAXLINE, 1);
-    if (filename == NULL) {
+    if (asprintf(&filename, "%s%s", config_data->dir, config_data->name) < 0) {
 	fprint_syslog_wc(stderr, LOG_ERR, "can't calloc:", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    strcpy(filename, config_data->dir);
-    strcat(filename, config_data->name);
-
-    config_fp = fopen(filename, "wb");
-    if (!config_fp) {
-	fprintf(stderr, "\ncan't open file %s for writing - error: %s\n", filename, strerror(errno));
-	syslog(LOG_ERR, "%s: can't open file %s for writing - error: %s\n", __func__, filename, strerror(errno));
-	free(filename);
 	return 0;
-    } else if (config_data->verbose) {
+    }
+    if (config_data->verbose) {
 	for (i = 0; i < config_data->stream_padded_size; i++) {
 	    if ((i % 8) == 0)
 		printf("\n");
@@ -250,22 +318,9 @@ int cs2_config_write(struct cs2_config_data_t *config_data) {
 	}
 	printf("\n");
     }
-    errno = 0;
-    written = fwrite(config_data->decoded_data, 1, config_data->decoded_size, config_fp);
-    if (written != (size_t)config_data->decoded_size || ferror(config_fp)) {
-	write_error = 1;
-	saved_errno = errno ? errno : EIO;
-    }
-    if (fclose(config_fp) != 0 && !write_error) {
-	write_error = 1;
-	saved_errno = errno ? errno : EIO;
-    }
-    if (write_error) {
-	fprintf(stderr, "\n%s: can't write file %s: %s\n", __func__, filename, strerror(saved_errno));
-	syslog(LOG_ERR, "%s: can't write file %s: %s\n", __func__, filename, strerror(saved_errno));
-    }
+    result = cs2_config_replace_file(filename, config_data->decoded_data, config_data->decoded_size);
     free(filename);
-    return !write_error;
+    return result;
 }
 
 struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_document *document,
