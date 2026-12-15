@@ -20,6 +20,8 @@ static char *TCP_FORMAT_STRG      = "->TCP>CAN     0x%08X   [%d]";
 static char *TCP_FORMATS_STRG     = "->TCP>CAN*    0x%08X   [%d]";
 static char *CAN_TCP_FORMAT_STRG  = "->CAN>TCP     0x%08X   [%d]";
 static char *NET_UDP_FORMAT_STRG  = "      UDP->   0x%08X   [%d]";
+/* Legacy MS1 monitoring signature used by the -m TCP compatibility workaround. */
+#define CS2_LEGACY_MS1_MONITOR_HEADER 0x0C000000UL
 
 static char *PIDFILE = "/var/run/cs2-core.pid";
 
@@ -105,58 +107,31 @@ static void close_tcp_client(int *client, struct tcp_rx_buf *rx, fd_set *all_fds
 struct gw_io_ctx {
     int udp_socket;		/* UDP broadcast sending socket */
     struct sockaddr *udp_baddr;	/* UDP broadcast destination */
-    int can_socket;		/* CAN socket */
     int *tcp_clients;		/* TCP client socket array */
     int *tcp_client_max;	/* index of the last used entry in tcp_clients */
 };
 
-static int gw_udp_send(void *arg, unsigned char *frame, int len) {
-    struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
-    return net_to_net(io->udp_socket, io->udp_baddr, frame, len);
-}
-
-static int gw_tcp_send(void *arg, int tcp_socket, unsigned char *frame, int len) {
-    (void)arg;
-    return net_to_net(tcp_socket, NULL, frame, len);
-}
-
-static size_t gw_tcp_pending(void *arg, int tcp_socket) {
-    (void)arg;
-    return tcp_tx_pending(tcp_socket);
-}
-
-static int gw_tcp_send_all(void *arg, unsigned char *frame, int len) {
-    struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
-    int i, ret = 0;
-
-    for (i = 0; i <= *io->tcp_client_max; i++) {
-	if (io->tcp_clients[i] < 0)
-	    continue;
-	if (net_to_net(io->tcp_clients[i], NULL, frame, len) < 0)
-	    ret = -1;
-    }
-    return ret;
-}
-
-static int gw_can_send(void *arg, unsigned char *frame) {
-    struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
-    return frame_to_can(io->can_socket, frame);
-}
-
 static int gw_can_enqueue(void *arg, unsigned char *frame) {
-    (void)arg;
-    return can_tx_enqueue(frame);
+    struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
+    int i;
+
+    if (can_tx_enqueue(frame) < 0)
+	return -1;
+    if (net_to_net(io->udp_socket, io->udp_baddr, frame, CAN_ENCAP_SIZE) < 0)
+	syslog(LOG_ERR, "%s: can't forward core CAN frame to UDP: %s\n",
+	       __func__, strerror(errno));
+    for (i = 0; i <= *io->tcp_client_max; i++) {
+	if (io->tcp_clients[i] >= 0 &&
+	    net_to_net(io->tcp_clients[i], NULL, frame, CAN_ENCAP_SIZE) < 0)
+	    syslog(LOG_ERR, "%s: can't forward core CAN frame to TCP fd %d: %s\n",
+		   __func__, io->tcp_clients[i], strerror(errno));
+    }
+    return 0;
 }
 
 static int gw_can_free(void *arg) {
     (void)arg;
     return can_tx_free();
-}
-
-static int gw_tcp_clients(void *arg, int **clients) {
-    struct gw_io_ctx *io = (struct gw_io_ctx *)arg;
-    *clients = io->tcp_clients;
-    return *io->tcp_client_max + 1;
 }
 
 void signal_handler(int sig) {
@@ -201,21 +176,14 @@ int gateway_run(int argc, char **argv) {
     const int on = 1;
     char buffer[64];
 
-    /* the CS2 core delegates all CAN/UDP/TCP transmission to the gateway */
+    /* Core output is queued on CAN and distributed to the network by the gateway. */
     gw_io.udp_socket = -1;
     gw_io.udp_baddr = NULL;
-    gw_io.can_socket = -1;
     gw_io.tcp_clients = tcp_client;
     gw_io.tcp_client_max = &max_tcp_i;
     core_io.arg = &gw_io;
-    core_io.udp_send = gw_udp_send;
-    core_io.tcp_send = gw_tcp_send;
-    core_io.tcp_pending = gw_tcp_pending;
-    core_io.tcp_send_all = gw_tcp_send_all;
-    core_io.can_send = gw_can_send;
     core_io.can_enqueue = gw_can_enqueue;
     core_io.can_free = gw_can_free;
-    core_io.tcp_clients = gw_tcp_clients;
 
     memset(ifr.ifr_name, 0, sizeof(ifr.ifr_name));
     strcpy(ifr.ifr_name, "can0");
@@ -435,7 +403,6 @@ int gateway_run(int argc, char **argv) {
 	exit(EXIT_FAILURE);
     }
 
-    gw_io.can_socket = sc;
 
     /* init the CS2 core: in master mode this sends the 60113 start sequence
        and arms the periodic CAN member ping timer */
@@ -507,7 +474,6 @@ int gateway_run(int argc, char **argv) {
 	for (i = 0; i <= max_tcp_i; i++) {
 	    if ((tcp_client[i] >= 0) && tcp_tx_dead(tcp_client[i])) {
 		syslog(LOG_NOTICE, "%s: closing TCP client fd %d - can't keep up with the CAN traffic\n", __func__, tcp_client[i]);
-		cs2_core_tcp_disconnected(&core, tcp_client[i]);
 		close_tcp_client(&tcp_client[i], &tcp_rx[i], &all_fds, &tcp_connections);
 	    }
 	}
@@ -598,9 +564,12 @@ int gateway_run(int argc, char **argv) {
 	    if (read(sa, netframe, MAXDG) == CAN_ENCAP_SIZE) {
 		/* queue the packet for the CAN bus (the queue has room: sa isn't read when it is full) */
 		ret = can_tx_enqueue(netframe);
-		print_can_frame(NET_UDP_FORMAT_STRG, netframe, core.cfg.verbose && !background);
-		/* the core logically processes the frame and answers requests */
-		cs2_core_handle_frame(&core, CS2_SRC_UDP, -1, netframe);
+		if (ret == 0) {
+		    print_can_frame(NET_UDP_FORMAT_STRG, netframe, core.cfg.verbose && !background);
+		    cs2_core_handle_frame(&core, netframe);
+		} else {
+		    syslog(LOG_ERR, "%s: can't queue UDP frame for CAN: %s\n", __func__, strerror(errno));
+		}
 	    }
 	}
 	/* received a TCP packet */
@@ -664,22 +633,27 @@ int gateway_run(int argc, char **argv) {
 			printf("%s client %s closed connection\n", timestamp, inet_ntop(AF_INET, &tcp_addr.sin_addr, buffer, sizeof(buffer)));
 		    }
 		    syslog(LOG_NOTICE, "%s: client %s closed connection\n", __func__, inet_ntop(AF_INET, &tcp_addr.sin_addr, buffer, sizeof(buffer)));
-		    cs2_core_tcp_disconnected(&core, tcp_client[i]);
 		    close_tcp_client(&tcp_client[i], &tcp_rx[i], &all_fds, &tcp_connections);
 		} else {
 		    /* TCP is a byte stream: reassemble complete 13-byte CAN frames per connection */
 		    int nframes = tcp_rx_feed(&tcp_rx[i], netframe, n, tcp_frames, sizeof(tcp_frames) / CAN_ENCAP_SIZE);
 		    for (j = 0; j < nframes; j++) {
 			unsigned char *frame = &tcp_frames[j * CAN_ENCAP_SIZE];
-			/* the core logically processes the frame and answers requests;
-			   it may adjust the frame before forwarding (MS1 workaround) */
-			cs2_core_handle_frame(&core, CS2_SRC_TCP, tcp_socket, frame);
+			uint32_t canid;
+			memcpy(&canid, frame, sizeof(canid));
+			if (core.ms1_workaround && (ntohl(canid) & 0xFFFF0000UL) ==
+			    CS2_LEGACY_MS1_MONITOR_HEADER)
+			    frame[5] = 0x03;
 			ret = can_tx_enqueue(frame);
-			if (!ret) {
+			if (ret == 0) {
+			    cs2_core_handle_frame(&core, frame);
 			    if (j > 0)
 				print_can_frame(TCP_FORMATS_STRG, frame, core.cfg.verbose && !background);
 			    else
 				print_can_frame(TCP_FORMAT_STRG, frame, core.cfg.verbose && !background);
+			} else {
+			    syslog(LOG_ERR, "%s: can't queue TCP frame for CAN: %s\n",
+				   __func__, strerror(errno));
 			}
 		    }
 		}

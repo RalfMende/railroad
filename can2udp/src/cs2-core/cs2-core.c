@@ -21,7 +21,6 @@
 #include "cs2-can-protocol.h"
 #include "cs2-config-stream.h"
 #include "cs2-config-request.h"
-#include "cs2-response.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -52,8 +51,6 @@ int main(int argc, char **argv) {
 #endif
 
 static char *CAN_FORMAT_STRG     = "      CAN->   0x%08X R [%d]";
-static char *NET_UDP_FORMAT_STRG = "      UDP->   0x%08X   [%d]";
-static char *NET_TCP_FORMAT_STRG = "      TCP->   0x%08X   [%d]";
 
 static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 
@@ -81,8 +78,7 @@ enum {
 
 /* Existing compatibility signatures, not commands defined by the spec. */
 enum {
-    CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX = 0x4700,
-    CS2_LEGACY_MS1_MONITOR_HEADER = 0x0C000000
+    CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX = 0x4700
 };
 
 static void cs2_frame_init(unsigned char *frame, unsigned int command, int response,
@@ -1020,14 +1016,14 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	return -1;
     }
     if (!page_name) {
-	page_name = calloc(MAX_TRACK_PAGE, sizeof(char *));
+	page_name = calloc(MAX_TRACK_PAGE + 1, sizeof(char *));
 	if (!page_name) {
 	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate track page names:", strerror(errno));
 	    cs2_core_close(core);
 	    return -1;
 	}
     }
-    core->cfg.page_name = calloc(MAX_TRACK_PAGE, sizeof(char *));
+    core->cfg.page_name = calloc(MAX_TRACK_PAGE + 1, sizeof(char *));
     if (!core->cfg.page_name) {
 	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate cloned track page names:", strerror(errno));
 	cs2_core_close(core);
@@ -1141,13 +1137,8 @@ int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols) {
     return 0;
 }
 
-/*
- * Queue the Gleisbox (60113) start frame for CAN and send it to UDP and
- * connected TCP clients. Called before the gateway main loop runs.
- * Returns -1 if the frame could not be sent.
- */
+/* Queue the Gleisbox (60113) start frame for CAN before the gateway loop runs. */
 int cs2_core_send_start_frames(struct cs2_core_t *core) {
-    int ret = 0;
     unsigned char frame[CAN_ENCAP_SIZE];
 
     cs2_frame_init(frame, CS2_CMD_SYSTEM, 0, core->device_hash, 6);
@@ -1163,25 +1154,13 @@ int cs2_core_send_start_frames(struct cs2_core_t *core) {
 	    print_can_frame(CAN_FORMAT_STRG, frame, core->cfg.verbose);
 	}
     }
-    if (core->io.udp_send(core->io.arg, frame, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send UDP start frame");
-	ret = -1;
-    } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, frame, core->cfg.verbose);
-    }
-    if (core->io.tcp_send_all(core->io.arg, frame, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send TCP start frame");
-	ret = -1;
-    } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, frame, core->cfg.verbose);
-    }
-    return ret;
+    return 0;
 }
 
 /*
  * Send a CAN member ping: the CAN-bound bootloader service frame (0x1B)
  * and the ping itself (0x18) are queued for the CAN bus (paced,
- * non-blocking). Both frames also go to UDP and all connected TCP clients.
+ * non-blocking). The gateway distributes the frames to network clients.
  * Returns -1 if a frame could not be sent.
  */
 int cs2_core_send_ping(struct cs2_core_t *core) {
@@ -1196,18 +1175,6 @@ int cs2_core_send_ping(struct cs2_core_t *core) {
 	    print_can_frame(CAN_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
 	}
     }
-    if (core->io.udp_send(core->io.arg, core->bootloader_can_bound, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send UDP bootloader service frame");
-	ret = -1;
-    } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
-    }
-    if (core->io.tcp_send_all(core->io.arg, core->bootloader_can_bound, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send TCP bootloader service frame");
-	ret = -1;
-    } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, core->bootloader_can_bound, core->cfg.verbose);
-    }
     if (core->io.can_enqueue(core->io.arg, core->member_ping) < 0) {
 	fprint_syslog(stderr, LOG_ERR, "can't queue CAN ping");
 	ret = -1;
@@ -1215,66 +1182,45 @@ int cs2_core_send_ping(struct cs2_core_t *core) {
 	if (core->cfg.verbose)
 	    print_can_frame(CAN_FORMAT_STRG, core->member_ping, core->cfg.verbose);
     }
-    if (core->io.udp_send(core->io.arg, core->member_ping, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send UDP ping");
-	ret = -1;
-    } else {
-	print_can_frame(NET_UDP_FORMAT_STRG, core->member_ping, core->cfg.verbose);
-    }
-    if (core->io.tcp_send_all(core->io.arg, core->member_ping, CAN_ENCAP_SIZE) < 0) {
-	fprint_syslog(stderr, LOG_ERR, "can't send TCP ping");
-	ret = -1;
-    } else {
-	print_can_frame(NET_TCP_FORMAT_STRG, core->member_ping, core->cfg.verbose);
-    }
     return ret;
 }
 
 /*
- * Start cloning the config from a connected CAN member: request the first
- * config file (lokomotive.cs2) via its TCP connection; the answer is
- * received as config data stream by the core, which then
- * walks through the remaining cs2_configs entries. Does nothing if no CAN
- * member TCP connection is known yet.
+ * Start cloning the config from a CAN member. The answer is received as a
+ * config data stream by the core, which then walks through the remaining
+ * cs2_configs entries.
  */
 int cs2_core_copy_config(struct cs2_core_t *core) {
     char *ptr;
     unsigned char newframe[CAN_ENCAP_SIZE];
 
     syslog(LOG_NOTICE, "%s %d: copy config request\n", __func__, __LINE__);
-    if (core->cfg.cs2_tcp_socket) {
-	/* strip old subdir if needed */
-	ptr = strstr(core->cfg.dir, "gleisbilder/");
-	if (ptr)
-	    *ptr = 0;
-	cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, core->device_hash, 8);
-	/* TODO */
+    /* strip old subdir if needed */
+    ptr = strstr(core->cfg.dir, "gleisbilder/");
+    if (ptr)
+	*ptr = 0;
+    cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, core->device_hash, 8);
 
-	if (core->cfg.verbose)
-	    printf("getting %s filename %s\n", cs2_configs[0][0], cs2_configs[0][1]);
+    if (core->cfg.verbose)
+	printf("getting %s filename %s\n", cs2_configs[0][0], cs2_configs[0][1]);
 
-	core->cfg.name = cs2_configs[0][1];
-	memcpy(&newframe[5], cs2_configs[0][0], strlen(cs2_configs[0][0]));
-	core->cfg.next = 1;
+    core->cfg.name = cs2_configs[0][1];
+    memcpy(&newframe[5], cs2_configs[0][0], strlen(cs2_configs[0][0]));
+    core->cfg.next = 1;
 
-	if (core->cfg.verbose)
-	    printf("send to CAN member ...\n");
-	core->io.tcp_send(core->io.arg, core->cfg.cs2_tcp_socket, newframe, CAN_ENCAP_SIZE);
-	/* done - don't copy again */
-	core->cfg.cs2_config_copy = 0;
-	core->cfg.state = CS2_STATE_NORMAL_CONFIG;
-    } else {
-	if (core->cfg.verbose)
-	    fprintf(stderr, "can't clone CAN member config - no CAN member TCP connection yet\n");
-	syslog(LOG_ERR, "%s: can't clone CAN member config - no CAN member TCP connection yet\n", __func__);
+    if (core->io.can_enqueue(core->io.arg, newframe) < 0) {
+	syslog(LOG_ERR, "%s: can't queue first config request\n", __func__);
+	core->cfg.state = CS2_STATE_INACTIVE;
+	return -1;
     }
+    core->cfg.cs2_config_copy = 0;
+    core->cfg.state = CS2_STATE_NORMAL_CONFIG;
     return 0;
 }
 
 /*
- * Logical processing of a frame received from the CAN bus: convert it to
- * the 13-byte network format and let cs2_core_handle_frame() answer
- * requests. Forwarding to UDP/TCP is done by the gateway.
+ * Logical processing of a frame received from the CAN bus. Forwarding to
+ * UDP/TCP is done by the gateway.
  */
 void cs2_core_handle_can_frame(struct cs2_core_t *core, struct can_frame *frame) {
     unsigned char netframe[CAN_ENCAP_SIZE];
@@ -1285,7 +1231,7 @@ void cs2_core_handle_can_frame(struct cs2_core_t *core, struct can_frame *frame)
     memcpy(netframe, &canid, 4);
     netframe[4] = frame->can_dlc;
     memcpy(&netframe[5], frame->data, 8);
-    cs2_core_handle_frame(core, CS2_SRC_CAN, -1, netframe);
+    cs2_core_handle_frame(core, netframe);
 }
 
 static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
@@ -1313,8 +1259,7 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
         config_data->name = cs2_configs[config_data->next][1];
         syslog(LOG_NOTICE, "%s: getting %s filename %s\n", __func__, cs2_configs[config_data->next][0], config_data->name);
         memcpy(&newframe[5], cs2_configs[config_data->next][0], strlen(cs2_configs[config_data->next][0]));
-        /* print_can_frame(NET_TCP_FORMAT_STRG, newframe, 1); */
-        if (send(arg, config_data->cs2_tcp_socket, newframe, CAN_ENCAP_SIZE) < 0) {
+        if (send(arg, -1, newframe, CAN_ENCAP_SIZE) < 0) {
             syslog(LOG_ERR, "%s: can't send next config request\n", __func__);
             config_data->state = CS2_STATE_INACTIVE;
             return 0;
@@ -1364,7 +1309,7 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
         if (config_data->verbose)
             printf("getting track %s filename %s\n", &newframe[5], config_data->name);
         syslog(LOG_NOTICE, "%s: getting track %s filename %s\n", __func__, &newframe[5], config_data->name);
-        if (send(arg, config_data->cs2_tcp_socket, newframe, CAN_ENCAP_SIZE) < 0) {
+        if (send(arg, -1, newframe, CAN_ENCAP_SIZE) < 0) {
             syslog(LOG_ERR, "%s: can't send track config request\n", __func__);
             config_data->state = CS2_STATE_INACTIVE;
             return 0;
@@ -1386,29 +1331,30 @@ static int cs2_core_config_copy_next(struct cs2_config_data_t *config_data,
     return 1;
 }
 
-void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket) {
-    cs2_config_stream_disconnected(core, tcp_socket);
-    cs2_config_request_disconnected(core, tcp_socket);
+static int cs2_core_enqueue_config_frames(void *arg, int destination,
+					  unsigned char *data, int length) {
+    struct cs2_core_t *core = arg;
+    int offset;
+
+    (void)destination;
+    if (length % CAN_ENCAP_SIZE) {
+	syslog(LOG_ERR, "%s: invalid CAN stream length %d\n", __func__, length);
+	return -1;
+    }
+    for (offset = 0; offset < length; offset += CAN_ENCAP_SIZE) {
+	if (cs2_core_enqueue_can_frame(core, data + offset) < 0)
+	    return -1;
+    }
+    return 0;
 }
 
 void cs2_core_service(struct cs2_core_t *core) {
     mfx_service(core);
-    cs2_config_stream_service(core, cs2_response_config_ready, cs2_core_send_config_response);
+    cs2_config_stream_service(core);
 }
 
-/*
- * Logical processing of a received 13-byte frame, regardless of whether it
- * arrived via UDP, TCP or the CAN bus: answer CAN member pings, handle
- * master-mode MFX/MS2 requests, serve config file requests from local config
- * files and status requests from current runtime state, feed config data
- * streams to the core's stream receiver,
- * distribute config change broadcasts and apply the MS1 workaround. Config
- * answers go to UDP and, for TCP requests, also to the sending TCP client.
- * The frame may be modified in place (e.g. MS1 workaround).
- * Forwarding the frame is the gateway's job - every frame is
- * forwarded, regardless of what is answered here.
- */
-void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, int tcp_socket, unsigned char *netframe) {
+/* Process a received CAN frame; network transport and forwarding belong to the gateway. */
+void cs2_core_handle_frame(struct cs2_core_t *core, unsigned char *netframe) {
     uint32_t canid;
     unsigned char reply[CAN_ENCAP_SIZE];
     char config_name[9];
@@ -1417,192 +1363,131 @@ void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, in
     memcpy(&canid, netframe, 4);
     canid = ntohl(canid);
 
-    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8)
-	pending = cs2_config_request_pending(core, src, tcp_socket, canid);
-
-    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8 &&
-	(pending != CS2_CONFIG_REQUEST_NAME_FOLLOWUP) &&
-	cs2_config_is_version_request(&netframe[5])) {
-	syslog(LOG_NOTICE, "%s: MS2 version request %.8s is not supported\n",
-	       __func__, (char *)&netframe[5]);
-	return;
-    }
-
-    /* frames from the CAN bus: a config change broadcast from a CAN member
-       triggers a config data stream to all TCP clients */
-    if (src == CS2_SRC_CAN) {
-	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_SYSTEM_REQUEST &&
-	    netframe[4] == 7 && netframe[9] == CS2_SUBCMD_SET_MFX_REGISTRATION_COUNTER) {
-	    uint16_t session = ((uint16_t)netframe[10] << 8) | netframe[11];
-	    if (cs2_core_store_session(core, session) < 0) {
-		syslog(LOG_ERR, "%s: can't persist MFX session %u\n",
-		       __func__, session);
-	    } else {
-		core->mfx_session = session;
-		memcpy(reply, netframe, CAN_ENCAP_SIZE);
-		reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
-		cs2_response_can(core, reply);
-	    }
-	}
-	cs2_core_update_loco(core, canid, netframe);
-	cs2_core_update_status(core, canid, netframe);
-	mfx_handle_frame(core, canid, netframe);
-	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST &&
-	    netframe[4] == 8) {
-	    char name[9];
-	    memcpy(name, &netframe[5], 8);
-	    name[8] = '\0';
-	    if (cs2_config_is_status_request(name)) {
-		cs2_config_handle_can_status(core, canid, netframe);
-		return;
-	    }
-	}
-	if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8) {
-	    if ((pending != CS2_CONFIG_REQUEST_NAME_FOLLOWUP) &&
-		memcmp(&netframe[5], "lokliste", 8) == 0)
-		cs2_config_handle_lokliste(core, canid, src, tcp_socket, netframe);
-	    else
-		cs2_config_handle_info_request(core, canid, src, tcp_socket, netframe);
-	}
-	if ((canid & (CS2_CAN_COMMAND_RESPONSE_MASK | CS2_CAN_HASH_HIGH_MASK)) ==
-	    (CS2_CAN_CONFIG_STREAM | CS2_CAN_RESPONSE_BIT | CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX) &&
-	    netframe[4] == 8) {
-	    uint8_t fill = canid & 0xFF;
-	    uint32_t length;
-	    uint8_t *data;
-	    int *clients;
-	    int count;
-	    strncpy(config_name, (char *)&netframe[5], 8);
-	    config_name[8] = '\0';
-	    syslog(LOG_NOTICE, "%s: config request >%s<\n", __func__, config_name);
-	    count = core->io.tcp_clients(core->io.arg, &clients);
-	    data = cs2_config_read_file(config_name, core->config_dir, &length);
-	    if (!data) {
-		syslog(LOG_ERR, "%s: failed to read config change %s\n", __func__, config_name);
-		return;
-	    }
-	    if (cs2_config_send_stream_data(data, length, canid, clients, count,
-				       CRC | COMPRESSED | BCCHANGE, fill, MAX_PACKETS,
-				       cs2_response_tcp_frame, core) < 0)
-		syslog(LOG_ERR, "%s: failed to send config change stream for %s\n", __func__, config_name);
-	    free(data);
+    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST &&
+	netframe[4] == 8) {
+	pending = cs2_config_request_pending(core, canid);
+	if (pending != CS2_CONFIG_REQUEST_NAME_FOLLOWUP &&
+	    cs2_config_is_version_request(&netframe[5])) {
+	    syslog(LOG_NOTICE, "%s: MS2 version request %.8s is not supported\n",
+		   __func__, (char *)&netframe[5]);
 	    return;
 	}
-	if (!core->slave && (canid & CS2_CAN_ID_HEADER_MASK) == CS2_CAN_PING_REQUEST &&
-	    netframe[4] == 0)
-	    cs2_response_can(core, core->master_ping_answer);
-	return;
-    }
-
-    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST && netframe[4] == 8) {
-	int known = memcmp(&netframe[5], "loknamen", 8) == 0 ||
-	    memcmp(&netframe[5], "lokinfo\0", 8) == 0 ||
-	    memcmp(&netframe[5], "maginfo\0", 8) == 0;
 	if ((pending != CS2_CONFIG_REQUEST_NAME_FOLLOWUP) &&
 	    memcmp(&netframe[5], "lokliste", 8) == 0) {
-	    cs2_config_handle_lokliste(core, canid, src, tcp_socket, netframe);
+	    cs2_config_handle_lokliste(core, canid, netframe);
 	    return;
 	}
-	if (known || pending != CS2_CONFIG_REQUEST_NONE) {
-	    cs2_config_handle_info_request(core, canid, src, tcp_socket, netframe);
+	if (pending != CS2_CONFIG_REQUEST_NONE ||
+	    memcmp(&netframe[5], "loknamen", 8) == 0 ||
+	    memcmp(&netframe[5], "lokinfo\0", 8) == 0 ||
+	    memcmp(&netframe[5], "maginfo\0", 8) == 0 ||
+	    isdigit((unsigned char)netframe[5])) {
+	    cs2_config_handle_info_request(core, canid, netframe);
 	    return;
 	}
+	cs2_config_handle_request(core, canid, netframe);
+	return;
+    }
+
+    if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_SYSTEM_REQUEST &&
+	netframe[4] == 7 && netframe[9] == CS2_SUBCMD_SET_MFX_REGISTRATION_COUNTER) {
+	uint16_t session = ((uint16_t)netframe[10] << 8) | netframe[11];
+	if (cs2_core_store_session(core, session) < 0) {
+	    syslog(LOG_ERR, "%s: can't persist MFX session %u\n",
+		   __func__, session);
+	} else {
+	    core->mfx_session = session;
+	    memcpy(reply, netframe, CAN_ENCAP_SIZE);
+	    reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
+	    cs2_core_enqueue_can_frame(core, reply);
+	}
+    }
+
+    cs2_core_update_loco(core, canid, netframe);
+    cs2_core_update_status(core, canid, netframe);
+    mfx_handle_frame(core, canid, netframe);
+
+    if ((canid & (CS2_CAN_COMMAND_RESPONSE_MASK | CS2_CAN_HASH_HIGH_MASK)) ==
+	(CS2_CAN_CONFIG_STREAM | CS2_CAN_RESPONSE_BIT |
+	 CS2_LEGACY_CONFIG_CHANGE_HASH_PREFIX) && netframe[4] == 8) {
+	uint8_t fill = canid & 0xFF;
+	uint32_t length;
+	uint8_t *data;
+	struct cs2_config_stream *stream;
+
+	memcpy(config_name, &netframe[5], 8);
+	config_name[8] = '\0';
+	syslog(LOG_NOTICE, "%s: config request >%s<\n", __func__, config_name);
+	data = cs2_config_read_file(config_name, core->config_dir, &length);
+	if (!data) {
+	    syslog(LOG_ERR, "%s: failed to read config change %s\n", __func__, config_name);
+	    return;
+	}
+	stream = cs2_core_make_compressed_config_change_stream(canid,
+							       (const char *)data,
+							       length, fill);
+	free(data);
+	if (!stream) {
+	    syslog(LOG_ERR, "%s: failed to create config change stream for %s\n",
+		   __func__, config_name);
+	    return;
+	}
+	cs2_config_stream_enqueue(core, stream);
+	return;
+    }
+
+    if (!core->slave && (canid & CS2_CAN_ID_HEADER_MASK) == CS2_CAN_PING_REQUEST &&
+	netframe[4] == 0) {
+	cs2_core_enqueue_can_frame(core, core->master_ping_answer);
+	return;
     }
 
     switch (canid & CS2_CAN_ID_HEADER_MASK) {
     case CS2_CAN_PING_RESPONSE:
-	if (src == CS2_SRC_TCP) {
-	    /* looking for CAN member ping answer */
-	    print_can_frame(NET_TCP_FORMAT_STRG, netframe, core->cfg.verbose);
-	    if ((netframe[11] == 0xFF) && (netframe[12] == 0xFF)) {
-		if (core->cfg.verbose)
-		    printf("got CAN member TCP ping - copy config var: %d\n", core->cfg.cs2_config_copy);
-		syslog(LOG_NOTICE, "%s: got CAN member TCP ping - copy config var: %d\n", __func__, core->cfg.cs2_config_copy);
-		core->cfg.cs2_tcp_socket = tcp_socket;
-		if (core->cfg.cs2_config_copy)
-		    cs2_core_copy_config(core);
-	    }
-	} else {
-	    if ((netframe[11] == 0xEE) && (netframe[12] == 0xEE)) {
-		if (core->slave) {
-		    if (core->cfg.verbose)
-			printf("                received CAN ping\n");
-		    cs2_frame_init(netframe, CS2_CMD_PING, 0, core->device_hash, 0);
-		    if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
-			fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping) error:", strerror(errno));
-		    } else {
-			print_can_frame(NET_UDP_FORMAT_STRG, netframe, core->cfg.verbose);
-			if (core->cfg.verbose)
-			    printf("                replied CAN ping\n");
-		    }
-		}
-		if (core->cfg.cs2_config_copy)
-		    cs2_core_copy_config(core);
-	    }
-	    if (core->slave) {
-		/* Legacy simulation, not real device identities: UID 0 is the broadcast address. */
-		enum {
-		    EMULATED_MEMBER_HASH = 0x634A,
-		    EMULATED_MEMBER_VERSION = 0x0402,
-		    EMULATED_MEMBER_TYPE = CS2_DEVICE_GUI_SLAVE,
-		    EMULATED_GFP_HASH = 0x634B,
-		    EMULATED_GFP_VERSION = 0x0344,
-		    EMULATED_GFP_TYPE = 0x0000,
-		    EMULATED_DEVICE_UID = 0
-		};
-		if (core->cfg.verbose)
-		    printf("                received CAN ping\n");
-		cs2_frame_ping_answer(netframe, EMULATED_MEMBER_HASH, EMULATED_DEVICE_UID,
-				      EMULATED_MEMBER_VERSION, EMULATED_MEMBER_TYPE);
-		if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
-		    fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping fake memeber) error:", strerror(errno));
-		} else {
-		    print_can_frame(NET_UDP_FORMAT_STRG, netframe, core->cfg.verbose);
-		    if (core->cfg.verbose)
-			printf("                replied CAN ping (fake member)\n");
-		}
-		cs2_frame_ping_answer(netframe, EMULATED_GFP_HASH, EMULATED_DEVICE_UID,
-				      EMULATED_GFP_VERSION, EMULATED_GFP_TYPE);
-		if (core->io.udp_send(core->io.arg, netframe, CAN_ENCAP_SIZE)) {
-		    fprint_syslog_wc(stderr, LOG_ERR, "sending UDP data (CAN Ping fake member) error:", strerror(errno));
-		} else {
-		    print_can_frame(NET_UDP_FORMAT_STRG, netframe, core->cfg.verbose);
-		    if (core->cfg.verbose)
-			printf("                replied CAN ping (fake GFP)\n");
-		}
-	    }
+	if (netframe[11] == 0xFF && netframe[12] == 0xFF &&
+	    core->cfg.cs2_config_copy) {
+	    syslog(LOG_NOTICE, "%s: got CAN member ping; starting config clone\n", __func__);
+	    cs2_core_copy_config(core);
 	}
-	break;
-    case CS2_CAN_CONFIG_REQUEST:
-	cs2_config_handle_network_request(core, src, tcp_socket, canid, netframe);
+	if (netframe[11] == 0xEE && netframe[12] == 0xEE && core->slave) {
+	    cs2_frame_init(reply, CS2_CMD_PING, 0, core->device_hash, 0);
+	    if (cs2_core_enqueue_can_frame(core, reply) == 0 && core->cfg.verbose)
+		printf("                replied CAN ping\n");
+	}
+	if (core->slave) {
+	    /* Legacy simulation, not real device identities: UID 0 is the broadcast address. */
+	    enum {
+		EMULATED_MEMBER_HASH = 0x634A,
+		EMULATED_MEMBER_VERSION = 0x0402,
+		EMULATED_MEMBER_TYPE = CS2_DEVICE_GUI_SLAVE,
+		EMULATED_GFP_HASH = 0x634B,
+		EMULATED_GFP_VERSION = 0x0344,
+		EMULATED_GFP_TYPE = CS2_DEVICE_GFP_BOOSTER,
+		EMULATED_DEVICE_UID = 0
+	    };
+	    cs2_frame_ping_answer(reply, EMULATED_MEMBER_HASH, EMULATED_DEVICE_UID,
+				  EMULATED_MEMBER_VERSION, EMULATED_MEMBER_TYPE);
+	    cs2_core_enqueue_can_frame(core, reply);
+	    cs2_frame_ping_answer(reply, EMULATED_GFP_HASH, EMULATED_DEVICE_UID,
+				  EMULATED_GFP_VERSION, EMULATED_GFP_TYPE);
+	    cs2_core_enqueue_can_frame(core, reply);
+	}
 	break;
     case CS2_CAN_CONFIG_STREAM:
-	if (src == CS2_SRC_TCP) {
-	    /* check for bordcast config change: DLC = 7 */
-	    if (netframe[4] == 7 &&
-		(!(core->cfg.start || core->cfg.stream) ||
-		 core->cfg.stream_hash == (canid & CS2_CAN_HASH_MASK))) {
-		/* TODO */
-		syslog(LOG_NOTICE, "%s: broadcast config change", __func__);
-		if (!core->cfg.dir) {
-		    syslog(LOG_WARNING, "%s: config directory is not initialized\n", __func__);
-		    break;
-		}
-		core->cfg.name = BROADCAST_C0NFIG_UPDATE;
-		core->cfg.state = CS2_STATE_BROADCAST_UPDATE;
+	if (netframe[4] == 7 &&
+	    (!(core->cfg.start || core->cfg.stream) ||
+	     core->cfg.stream_hash == (canid & CS2_CAN_HASH_MASK))) {
+	    syslog(LOG_NOTICE, "%s: broadcast config change\n", __func__);
+	    if (!core->cfg.dir) {
+		syslog(LOG_WARNING, "%s: config directory is not initialized\n", __func__);
+		break;
 	    }
-	    /* check for initiated copy request or brodcast update */
-	    cs2_config_reassemble(&core->cfg, netframe, CS2_CONFIG_ENCODING_ZLIB,
-				  cs2_response_tcp_frame, core,
-				  cs2_core_config_copy_next);
-	    print_can_frame(NET_TCP_FORMAT_STRG, netframe, core->cfg.verbose);
+	    core->cfg.name = BROADCAST_C0NFIG_UPDATE;
+	    core->cfg.state = CS2_STATE_BROADCAST_UPDATE;
 	}
-	break;
-	/* fake cyclic MS1 slave monitoring response: the modified frame
-	   is forwarded by the gateway */
-    case CS2_LEGACY_MS1_MONITOR_HEADER:
-	if (src == CS2_SRC_TCP && core->ms1_workaround)
-	    netframe[5] = 0x03;
+	cs2_config_reassemble(&core->cfg, netframe, CS2_CONFIG_ENCODING_ZLIB,
+			      cs2_core_enqueue_config_frames, core,
+			      cs2_core_config_copy_next);
 	break;
     default:
 	break;

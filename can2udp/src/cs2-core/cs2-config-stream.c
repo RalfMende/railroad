@@ -24,8 +24,6 @@ struct cs2_config_stream {
     uint8_t header_dlc;
     uint8_t header_extra;
     int header_sent;
-    enum cs2_core_source source;
-    int tcp_socket;
     struct cs2_config_stream *next;
 };
 
@@ -344,16 +342,25 @@ struct cs2_config_stream *cs2_core_make_compressed_config_stream(
 				       compressed_length + 4, 6);
 }
 
+struct cs2_config_stream *cs2_core_make_compressed_config_change_stream(
+	uint32_t canid, const char *data, size_t length, uint8_t fill) {
+    struct cs2_config_stream *stream =
+	cs2_core_make_compressed_config_stream(canid, data, length);
+
+    if (stream) {
+	stream->header_dlc = 7;
+	stream->header_extra = fill;
+    }
+    return stream;
+}
+
 void cs2_config_stream_free(struct cs2_config_stream *stream) {
     free(stream->data);
     free(stream);
 }
 
-void cs2_config_stream_enqueue(struct cs2_core_t *core, struct cs2_config_stream *stream,
-			       enum cs2_core_source source, int tcp_socket) {
+void cs2_config_stream_enqueue(struct cs2_core_t *core, struct cs2_config_stream *stream) {
     struct cs2_config_stream **tail;
-    stream->source = source;
-    stream->tcp_socket = tcp_socket;
     tail = &core->config_streams;
     while (*tail)
 	tail = &(*tail)->next;
@@ -368,30 +375,14 @@ void cs2_config_stream_close(struct cs2_core_t *core) {
     }
 }
 
-void cs2_config_stream_disconnected(struct cs2_core_t *core, int tcp_socket) {
-    struct cs2_config_stream **stream = &core->config_streams;
-
-    while (*stream) {
-	struct cs2_config_stream *current = *stream;
-	if (current->source != CS2_SRC_TCP || current->tcp_socket != tcp_socket) {
-	    stream = &current->next;
-	    continue;
-	}
-	*stream = current->next;
-	cs2_config_stream_free(current);
-    }
-}
-
-void cs2_config_stream_service(struct cs2_core_t *core, cs2_config_route_ready_fn ready,
-			       cs2_config_route_send_fn send) {
-    while (core->config_streams &&
-	   ready(core, core->config_streams->source, core->config_streams->tcp_socket)) {
+void cs2_config_stream_service(struct cs2_core_t *core) {
+    while (core->config_streams && core->io.can_free(core->io.arg) > 0) {
 	struct cs2_config_stream *stream = core->config_streams;
 	unsigned char frame[CAN_ENCAP_SIZE];
 	size_t padded_length = (stream->length + 7) & ~(size_t)7;
 
 	cs2_config_stream_next(stream, frame);
-	if (send(core, stream->source, stream->tcp_socket, frame) < 0 ||
+	if (cs2_core_enqueue_can_frame(core, frame) < 0 ||
 	    stream->offset >= padded_length) {
 	    core->config_streams = stream->next;
 	    cs2_config_stream_free(stream);

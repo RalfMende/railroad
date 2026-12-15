@@ -11,16 +11,26 @@
 #include "cs2-config-stream.h"
 #include "cs2-core-internal.h"
 #include "cs2-can-protocol.h"
-#include "cs2-response.h"
 #include <ctype.h>
 #include <errno.h>
 
 extern char **page_name;
 
+static void cs2_core_queue_config_response_stream(struct cs2_core_t *core, uint32_t canid,
+						  const char *name, const uint8_t *data,
+						  size_t length) {
+    struct cs2_config_stream *stream =
+	cs2_core_make_compressed_config_stream(canid, (const char *)data, length);
+
+    if (!stream) {
+	syslog(LOG_ERR, "%s: failed to create config stream for %s\n", __func__, name);
+	return;
+    }
+    cs2_config_stream_enqueue(core, stream);
+}
+
 struct cs2_config_request {
     uint16_t hash;
-    enum cs2_core_source source;
-    int tcp_socket;
     enum { CS2_NAMES, CS2_INFO_NAME1, CS2_INFO_NAME2, CS2_MAGINFO } kind;
     char name[17];
     struct cs2_config_request *next;
@@ -107,8 +117,7 @@ static int cs2_core_serialize_status(struct cs2_core_t *core, const char *name,
     return 0;
 }
 
-static void cs2_core_send_config(struct cs2_core_t *core, int tcp_socket,
-				 char *name, uint32_t canid, int udp_ready, int tcp_ready) {
+static void cs2_core_send_config(struct cs2_core_t *core, char *name, uint32_t canid) {
     const struct cs2_config_document *document = NULL;
     struct cs2_config_document status_document = { 0 };
     uint8_t *file_data = NULL;
@@ -124,13 +133,11 @@ static void cs2_core_send_config(struct cs2_core_t *core, int tcp_socket,
 	document = core->loco_document;
     else if (!core->slave && strcmp(name, "magnetartikel.cs2") == 0)
 	document = core->magnet_document;
-    else if (is_status && (udp_ready || tcp_ready)) {
+    else if (is_status) {
 	if (cs2_core_serialize_status(core, name, &status_document) < 0)
 	    return;
 	document = &status_document;
     }
-    if (!udp_ready && !tcp_ready)
-	return;
     if (document) {
 	data = (const uint8_t *)document->data;
 	length = document->length;
@@ -143,20 +150,19 @@ static void cs2_core_send_config(struct cs2_core_t *core, int tcp_socket,
 	data = file_data;
 	length = file_length;
     }
-    cs2_response_config_stream(core, tcp_socket, canid, name, data, length, udp_ready, tcp_ready);
+    cs2_core_queue_config_response_stream(core, canid, name, data, length);
     free(file_data);
     free(status_document.data);
 }
 
 static int cs2_core_queue_config_stream(struct cs2_core_t *core, struct cs2_config_stream *stream,
-					enum cs2_core_source source, int tcp_socket,
 					unsigned char *frame) {
     frame[1] |= 1;
-    if (cs2_core_send_config_response(core, source, tcp_socket, frame) < 0) {
+    if (cs2_core_enqueue_can_frame(core, frame) < 0) {
 	cs2_config_stream_free(stream);
 	return -1;
     }
-    cs2_config_stream_enqueue(core, stream, source, tcp_socket);
+    cs2_config_stream_enqueue(core, stream);
     return 0;
 }
 
@@ -514,7 +520,6 @@ int cs2_config_is_version_request(const unsigned char *data) {
 }
 
 void cs2_config_handle_info_request(struct cs2_core_t *core, uint32_t canid,
-				     enum cs2_core_source source, int tcp_socket,
 				     unsigned char *frame) {
     struct cs2_config_request **slot = &core->config_requests;
     struct cs2_config_request *request;
@@ -523,8 +528,7 @@ void cs2_config_handle_info_request(struct cs2_core_t *core, uint32_t canid,
     size_t first, count;
     uint16_t hash = canid & 0xFFFF;
 
-    while (*slot && ((*slot)->hash != hash || (*slot)->source != source ||
-		     (source == CS2_SRC_TCP && (*slot)->tcp_socket != tcp_socket)))
+    while (*slot && (*slot)->hash != hash)
 	slot = &(*slot)->next;
     if (*slot && ((*slot)->kind == CS2_INFO_NAME1 || (*slot)->kind == CS2_INFO_NAME2))
 	goto followup;
@@ -537,8 +541,6 @@ void cs2_config_handle_info_request(struct cs2_core_t *core, uint32_t canid,
 		return;
 	    }
 	    (*slot)->hash = hash;
-	    (*slot)->source = source;
-	    (*slot)->tcp_socket = tcp_socket;
 	}
 	(*slot)->kind = frame[5] == 'l' ? CS2_INFO_NAME1 : CS2_MAGINFO;
 	memset((*slot)->name, 0, sizeof((*slot)->name));
@@ -552,14 +554,12 @@ void cs2_config_handle_info_request(struct cs2_core_t *core, uint32_t canid,
 		return;
 	    }
 	    request->hash = hash;
-	    request->source = source;
-	    request->tcp_socket = tcp_socket;
 	    *slot = request;
 	}
 	(*slot)->kind = CS2_NAMES;
 	memcpy(reply, frame, CAN_ENCAP_SIZE);
 	reply[1] |= 1;
-	if (cs2_core_send_config_response(core, source, tcp_socket, reply) < 0) {
+	if (cs2_core_enqueue_can_frame(core, reply) < 0) {
 	    request = *slot;
 	    *slot = request->next;
 	    free(request);
@@ -597,7 +597,7 @@ followup:
 	    return;
 	memcpy(reply, frame, CAN_ENCAP_SIZE);
 	memcpy(&reply[2], &core->member_ping[2], 2);
-	(void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
+	(void)cs2_core_queue_config_stream(core, stream, reply);
 	return;
     }
     if ((*slot)->kind == CS2_NAMES && !isdigit(frame[5]))
@@ -619,11 +619,10 @@ followup:
     free(request);
     if (!stream)
 	return;
-    (void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
+    (void)cs2_core_queue_config_stream(core, stream, reply);
 }
 
 void cs2_config_handle_lokliste(struct cs2_core_t *core, uint32_t canid,
-				     enum cs2_core_source source, int tcp_socket,
 				     unsigned char *frame) {
     struct cs2_config_stream *stream;
     unsigned char reply[CAN_ENCAP_SIZE];
@@ -632,15 +631,14 @@ void cs2_config_handle_lokliste(struct cs2_core_t *core, uint32_t canid,
     if (!stream)
 	return;
     memcpy(reply, frame, CAN_ENCAP_SIZE);
-    (void)cs2_core_queue_config_stream(core, stream, source, tcp_socket, reply);
+    (void)cs2_core_queue_config_stream(core, stream, reply);
 }
 
 enum cs2_config_request_state cs2_config_request_pending(struct cs2_core_t *core,
-	enum cs2_core_source source, int tcp_socket, uint32_t canid) {
+	uint32_t canid) {
     struct cs2_config_request *request;
     for (request = core->config_requests; request; request = request->next) {
-	if (request->hash != (canid & 0xFFFF) || request->source != source ||
-	    (source == CS2_SRC_TCP && request->tcp_socket != tcp_socket))
+	if (request->hash != (canid & 0xFFFF))
 	    continue;
 	return request->kind == CS2_INFO_NAME1 || request->kind == CS2_INFO_NAME2 ?
 	    CS2_CONFIG_REQUEST_NAME_FOLLOWUP : CS2_CONFIG_REQUEST_PENDING;
@@ -648,66 +646,20 @@ enum cs2_config_request_state cs2_config_request_pending(struct cs2_core_t *core
     return CS2_CONFIG_REQUEST_NONE;
 }
 
-static char *cs2_core_status_filename(const char *name) {
-    if (strcmp(name, "lokstat") == 0)
-	return "lokomotive.sr2";
-    if (strcmp(name, "magstat") == 0)
-	return "magnetartikel.sr2";
-    if (strcmp(name, "gbsstat") == 0)
-	return "gleisbild.sr2";
-    if (strcmp(name, "fsstat") == 0)
-	return "fahrstrassen.sr2";
-    return NULL;
-}
-
-void cs2_config_handle_can_status(struct cs2_core_t *core,
-						uint32_t canid,
-						unsigned char *frame) {
-    char name[9];
-    char *filename;
-    struct cs2_config_document document = { 0 };
-    struct cs2_config_stream *stream;
-    unsigned char reply[CAN_ENCAP_SIZE];
-
-    memcpy(name, &frame[5], 8);
-    name[8] = '\0';
-    filename = cs2_core_status_filename(name);
-    if (!filename)
-	return;
-    if (cs2_core_serialize_status(core, filename, &document) < 0)
-	return;
-    stream = cs2_core_make_compressed_config_stream(canid, document.data,
-						    document.length);
-    free(document.data);
-    if (!stream) {
-	syslog(LOG_ERR, "%s: can't create CAN status stream for %s\n", __func__, name);
-	return;
-    }
-    memcpy(reply, frame, CAN_ENCAP_SIZE);
-    if (cs2_core_queue_config_stream(core, stream, CS2_SRC_CAN, -1, reply) < 0)
-	return;
-}
-
-int cs2_config_is_status_request(const char *name) {
-    return cs2_core_status_filename(name) != NULL;
-}
-
-void cs2_config_handle_network_request(struct cs2_core_t *core,
-	enum cs2_core_source source, int tcp_socket, uint32_t canid, unsigned char *frame) {
+void cs2_config_handle_request(struct cs2_core_t *core, uint32_t canid,
+			       unsigned char *frame) {
     enum { CS2_CAN_RESPONSE_BIT = 1U << 16 };
     unsigned char reply[CAN_ENCAP_SIZE];
     char config_name[9];
     char gbs_name[MAXLINE];
-    int sent, udp_ready, tcp_ready;
+    int supported;
 
-    if (source == CS2_SRC_TCP && core->slave)
+    if (core->slave)
 	return;
     if (frame[4] != 8) {
 	syslog(LOG_WARNING, "%s: ignoring config request with DLC %u\n", __func__, frame[4]);
 	return;
     }
-    if (source == CS2_SRC_UDP && core->slave)
-	return;
     memcpy(reply, frame, CAN_ENCAP_SIZE);
     reply[1] |= CS2_CAN_RESPONSE_BIT >> 16;
     strncpy(config_name, (char *)&frame[5], 8);
@@ -715,16 +667,26 @@ void cs2_config_handle_network_request(struct cs2_core_t *core,
     syslog(LOG_NOTICE, "%s: config request >%s<\n", __func__, config_name);
     if (core->cfg.verbose)
 	printf("%s ID 0x%08x %s\n", __func__, canid, config_name);
-    sent = cs2_response_config_ack(core, source, tcp_socket, reply);
-    udp_ready = (sent & CS2_RESPONSE_UDP_SENT) != 0;
-    tcp_ready = (sent & CS2_RESPONSE_TCP_SENT) != 0;
+    supported = strcmp(config_name, "loks") == 0 ||
+	strcmp(config_name, "mags") == 0 ||
+	strcmp(config_name, "gbs") == 0 ||
+	strncmp(config_name, "gbs-", 4) == 0 ||
+	strcmp(config_name, "fs") == 0 ||
+	strcmp(config_name, "lokstat") == 0 ||
+	strcmp(config_name, "magstat") == 0 ||
+	strcmp(config_name, "gbsstat") == 0 ||
+	strcmp(config_name, "fsstat") == 0;
+    if (!supported)
+	return;
+    if (cs2_core_enqueue_can_frame(core, reply) < 0)
+	return;
     if (strcmp("loks", config_name) == 0) {
 	syslog(LOG_NOTICE, "%s: sending lokomotive.cs2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "lokomotive.cs2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "lokomotive.cs2", canid);
 	return;
     } else if (strcmp("mags", config_name) == 0) {
 	syslog(LOG_NOTICE, "%s: sending magnetartikel.cs2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "magnetartikel.cs2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "magnetartikel.cs2", canid);
 	return;
     } else if (strncmp("gbs-", config_name, 4) == 0) {
 	char *end;
@@ -737,40 +699,40 @@ void cs2_config_handle_network_request(struct cs2_core_t *core,
 		return;
 	    }
 	    syslog(LOG_NOTICE, "%s: sending %s\n", __func__, gbs_name);
-	    cs2_core_send_config(core, tcp_socket, gbs_name, canid, udp_ready, tcp_ready);
+	    cs2_core_send_config(core, gbs_name, canid);
 	    return;
 	}
 	syslog(LOG_NOTICE, "%s: can't send config page %s\n", __func__, config_name);
 	return;
     } else if (strcmp("gbs", config_name) == 0) {
 	syslog(LOG_NOTICE, "%s: sending gleisbild.cs2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "gleisbild.cs2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "gleisbild.cs2", canid);
 	return;
     } else if (strcmp("fs", config_name) == 0) {
 	syslog(LOG_NOTICE, "%s: sending fahrstrassen.cs2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "fahrstrassen.cs2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "fahrstrassen.cs2", canid);
 	return;
     }
     /* TODO : these files depends on different internal states */
     else if (strcmp("lokstat", config_name) == 0) {
 	/* fprintf(stderr, "%s: lokstat (lokomotive.sr2) not implemented yet\n", __func__); */
 	syslog(LOG_NOTICE, "%s: sending lokomotive.sr2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "lokomotive.sr2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "lokomotive.sr2", canid);
 	return;
     } else if (strcmp("magstat", config_name) == 0) {
 	/* fprintf(stderr, "%s: magstat (magnetartikel.sr2) not implemented yet\n\n", __func__); */
 	syslog(LOG_NOTICE, "%s: sending magnetartikel.sr2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "magnetartikel.sr2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "magnetartikel.sr2", canid);
 	return;
     } else if (strcmp("gbsstat", config_name) == 0) {
 	/* fprintf(stderr, "%s: gbsstat (gleisbild.sr2) not implemented yet\n\n", __func__); */
 	syslog(LOG_NOTICE, "%s: sending gleisbild.sr2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "gleisbild.sr2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "gleisbild.sr2", canid);
 	return;
     } else if (strcmp("fsstat", config_name) == 0) {
 	/* fprintf(stderr, "%s: fsstat (fahrstrassen.sr2) not implemented yet\n\n", __func__); */
 	syslog(LOG_NOTICE, "%s: sending fahrstrassen.sr2\n", __func__);
-	cs2_core_send_config(core, tcp_socket, "fahrstrassen.sr2", canid, udp_ready, tcp_ready);
+	cs2_core_send_config(core, "fahrstrassen.sr2", canid);
 	return;
     }
 }
@@ -780,19 +742,5 @@ void cs2_config_request_close(struct cs2_core_t *core) {
 	struct cs2_config_request *request = core->config_requests;
 	core->config_requests = request->next;
 	free(request);
-    }
-}
-
-void cs2_config_request_disconnected(struct cs2_core_t *core, int tcp_socket) {
-    struct cs2_config_request **request = &core->config_requests;
-
-    while (*request) {
-	struct cs2_config_request *current = *request;
-	if (current->source != CS2_SRC_TCP || current->tcp_socket != tcp_socket) {
-	    request = &current->next;
-	    continue;
-	}
-	*request = current->next;
-	free(current);
     }
 }

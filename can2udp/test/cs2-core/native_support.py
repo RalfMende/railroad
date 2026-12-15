@@ -96,7 +96,7 @@ def setUpModule():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "can2lan"),
           s("cs2-core/gateway.c"), s("cs2-core/cs2-core.c"), s("cs2-core/cs2-config-stream.c"),
-          s("cs2-core/cs2-config-request.c"), s("cs2-core/cs2-response.c"),
+          s("cs2-core/cs2-config-request.c"),
           s("cs2-core/mfx.c"), s("cs2-core/gio.c"),
           s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"), s("cs2-core/write-cs2-config.c"), "-lz"])
     _gcc(["-shared", "-fPIC", "-o", os.path.join(BUILD, "can_shim.so"),
@@ -111,7 +111,7 @@ def load_lib():
     s = lambda name: os.path.join(SRC, name)  # noqa: E731
     _gcc(["-shared", "-fPIC", "-I", s("cs2-core"), "-I", SRC, "-o", os.path.join(BUILD, "libgio.so"),
           s("cs2-core/gio.c"), s("cs2-core/mfx.c"), s("cs2-core/cs2-config-stream.c"),
-          s("cs2-core/cs2-config-request.c"), s("cs2-core/cs2-response.c"),
+          s("cs2-core/cs2-config-request.c"),
           s("crc-ccitt.c"), s("cs2-core/read-cs2-config.c"),
           s("cs2-core/write-cs2-config.c"),
           os.path.join(HERE, "native", "core_config_test.c"),
@@ -131,6 +131,7 @@ def load_lib():
         ("can_tx_enqueue", [c_char_p], c_int),
         ("can_tx_free", [], c_int),
         ("can_tx_service", [c_int], ctypes.c_long),
+        ("generateHash", [ctypes.c_uint32], ctypes.c_uint16),
         ("test_config_send_stream", [c_char_p, c_char_p, ctypes.c_uint32, ctypes.POINTER(c_int),
                                      c_int, c_int, ctypes.c_uint8], c_int),
         ("cs2_config_send_stream_data",
@@ -139,9 +140,8 @@ def load_lib():
         ("test_config_reassemble", [ctypes.POINTER(ConfigData), c_char_p], c_int),
         ("test_config_reassemble_raw", [ctypes.POINTER(ConfigData), c_char_p], c_int),
         ("test_config_reassemble_encoding", [ctypes.POINTER(ConfigData), c_char_p, c_int], c_int),
-        ("test_config_ack_routes", [c_int, c_int, ctypes.POINTER(c_int)], c_int),
-        ("test_core_send_start_frames", [c_int, c_int, c_int, ctypes.c_uint8], c_int),
-        ("test_core_identity_frames", [ctypes.c_uint32, c_int, c_int, c_int], c_int),
+        ("test_core_send_start_frames", [c_int, ctypes.c_uint8], c_int),
+        ("test_core_identity_frames", [ctypes.c_uint32, c_int], c_int),
         ("test_loco_create", [c_char_p, c_int], c_void_p),
         ("test_loco_destroy", [c_void_p], None),
         ("test_loco_count", [c_void_p], ctypes.c_size_t),
@@ -153,6 +153,10 @@ def load_lib():
         ("test_loco_print", [c_void_p, ctypes.c_size_t, c_char_p], c_int),
         ("test_loco_velocity", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_direction", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
+        ("test_loco_function_value", [c_void_p, ctypes.c_size_t, ctypes.c_size_t], ctypes.c_uint),
+        ("test_loco_mfx_block_count", [c_void_p, ctypes.c_size_t], ctypes.c_size_t),
+        ("test_loco_mfx_block", [c_void_p, ctypes.c_size_t, ctypes.c_size_t], ctypes.c_uint),
+        ("test_core_track_page_name", [ctypes.c_size_t], c_char_p),
         ("test_loco_session", [c_void_p], ctypes.c_uint),
         ("test_loco_handle_can", [c_void_p, c_char_p], None),
         ("test_loco_handle_udp", [c_void_p, c_char_p], None),
@@ -368,6 +372,13 @@ class Gateway:
         except socket.timeout:
             return None
 
+    def bus_recv_packet(self, timeout=3.0):
+        frame = self.bus_recv(timeout)
+        if frame is None:
+            return None
+        can_id, dlc, data = frame
+        return frame_to_net(can_id, data, dlc)
+
     def bus_drain(self):
         frames = []
         self.bus.setblocking(False)
@@ -425,13 +436,42 @@ def receive_udp_config_content(test, gateway, header=None, ignored=()):
     return zlib.decompress(stream[4:stream_length])
 
 
-def request_udp_config_content(test, gateway, name):
-    request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + name.encode().ljust(8, b"\0")
+def request_udp_config_content(test, gateway, name, tcp_clients=(), canid=0x00401234):
+    request = canid.to_bytes(4, "big") + bytes([8]) + name.encode().ljust(8, b"\0")
     test.assertEqual(len(request), 13)
     gateway.udp_send(request)
-    test.assertEqual(gateway.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+    ack = bytes([0x00, 0x41]) + request[2:]
+    test.assertEqual(gateway.udp_recv(), ack)
     test.assertEqual(gateway.bus_recv(), frame_to_can(request))
-    return receive_udp_config_content(test, gateway)
+    test.assertEqual(gateway.bus_recv_packet(), ack)
+    header = gateway.udp_recv()
+    test.assertIsNotNone(header, "config stream header is missing")
+    test.assertEqual(header[:2], b"\x00\x42")
+    stream_frames = [header]
+    stream_length = int.from_bytes(header[5:9], "big")
+    padded_length = (stream_length + 7) & ~7
+    stream = bytearray()
+    test.assertEqual(gateway.bus_recv_packet(), header)
+    while len(stream) < padded_length:
+        frame = gateway.udp_recv()
+        test.assertIsNotNone(frame, "config stream data is incomplete")
+        test.assertEqual(frame[4], 8)
+        test.assertEqual(gateway.bus_recv_packet(), frame)
+        stream_frames.append(frame)
+        stream.extend(frame[5:13])
+    for client in tcp_clients:
+        test.assertEqual(recv_exact(client, (len(stream_frames) + 1) * CAN_ENCAP_SIZE),
+                         ack + b"".join(stream_frames))
+    test.assertGreaterEqual(stream_length, 4)
+    return zlib.decompress(stream[4:stream_length])
+
+
+def assert_core_config_response(test, gateway, ack, stream_frames, tcp_clients=()):
+    expected = [ack] + list(stream_frames)
+    test.assertEqual([gateway.udp_recv() for _ in expected], expected)
+    test.assertEqual([gateway.bus_recv_packet() for _ in expected], expected)
+    for client in tcp_clients:
+        test.assertEqual(recv_exact(client, len(expected) * CAN_ENCAP_SIZE), b"".join(expected))
 
 
 

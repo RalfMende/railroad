@@ -20,55 +20,31 @@ class TestCrcCcitt(unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeCoreStart(LibTestCase):
-    def test_config_ack_attempts_independent_routes(self):
-        for tcp_request, failures, expected_calls, expected_sent in (
-                (0, 0, 1, 1),
-                (1, 0, 3, 3),
-                (1, 1, 3, 2),
-                (1, 2, 3, 1),
-                (1, 3, 3, 0)):
-            with self.subTest(tcp=tcp_request, failures=failures):
-                calls = ctypes.c_int()
-                sent = native_support.LIB.test_config_ack_routes(
-                    tcp_request, failures, ctypes.byref(calls))
-                self.assertEqual(calls.value, expected_calls)
-                self.assertEqual(sent, expected_sent)
-
     def test_identity_is_used_for_ping_and_mfx_frames(self):
-        pairs = [socket.socketpair() for _ in range(3)]
-        for pair in pairs:
-            for sock in pair:
-                self.addCleanup(sock.close)
+        can, peer = socket.socketpair()
+        self.addCleanup(can.close)
+        self.addCleanup(peer.close)
         self.assertEqual(native_support.LIB.test_core_identity_frames(
-            0x12345678, *[pair[0].fileno() for pair in pairs]), 0)
+            0x12345678, can.fileno()), 0)
         expected = b"".join(bytes.fromhex(frame) for frame in (
             "0036234c000000000000000000",
             "0030234c000000000000000000",
             "0031234c08123456780206ffff",
             "0004234c068765432100010000",
         ))
-        for _, peer in pairs:
-            self.assertEqual(recv_exact(peer, len(expected)), expected)
+        self.assertEqual(recv_exact(peer, len(expected)), expected)
 
-    def test_start_frame_sent_to_all_transports(self):
-        pairs = [socket.socketpair() for _ in range(3)]
-        for pair in pairs:
-            for sock in pair:
-                self.addCleanup(sock.close)
+    def test_start_frame_is_sent_only_to_can(self):
+        can, peer = socket.socketpair()
+        self.addCleanup(can.close)
+        self.addCleanup(peer.close)
         self.assertEqual(native_support.LIB.test_core_send_start_frames(
-            *[pair[0].fileno() for pair in pairs], 5), 0)
-        for _, peer in pairs:
-            self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00004b0f060000000008050000"))
+            can.fileno(), 5), 0)
+        self.assertEqual(recv_exact(peer, 13), bytes.fromhex("00004b0f060000000008050000"))
 
-    def test_start_frame_reports_udp_failure_and_still_sends_tcp(self):
-        can, can_peer = socket.socketpair()
-        tcp, tcp_peer = socket.socketpair()
-        for sock in (can, can_peer, tcp, tcp_peer):
-            self.addCleanup(sock.close)
+    def test_start_frame_reports_can_failure(self):
         with quiet_stderr():
-            self.assertEqual(native_support.LIB.test_core_send_start_frames(can.fileno(), -1, tcp.fileno(), 0), -1)
-        self.assertEqual(recv_exact(can_peer, 13), M_GLEISBOX_ALL_PROTO_ENABLE)
-        self.assertEqual(recv_exact(tcp_peer, 13), M_GLEISBOX_ALL_PROTO_ENABLE)
+            self.assertEqual(native_support.LIB.test_core_send_start_frames(-1, 0), -1)
 
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
@@ -157,10 +133,17 @@ class TestNativeGatewaySlave(unittest.TestCase):
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertIsNone(self.gw.udp_recv(0.2))
 
-    def test_slave_legacy_hash_does_not_start_config_copy(self):
+    def test_slave_ping_reply_does_not_start_config_copy_without_option(self):
         client = self.gw.connect()
         client.sendall(M_MASTER_PING_ANSWER)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(M_MASTER_PING_ANSWER))
+        fake_member = bytes.fromhex("0031634a08000000000402fff0")
+        fake_gfp = bytes.fromhex("0031634b080000000003440000")
+        self.assertEqual(self.gw.bus_recv_packet(), fake_member)
+        self.assertEqual(self.gw.bus_recv_packet(), fake_gfp)
+        self.assertEqual(self.gw.udp_recv(), fake_member)
+        self.assertEqual(self.gw.udp_recv(), fake_gfp)
+        self.assertEqual(recv_exact(client, 26), fake_member + fake_gfp)
         request = bytes.fromhex("0040af7e08") + b"loks\0\0\0\0"
         self.gw.udp_send(request)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))

@@ -316,6 +316,11 @@ int frame_to_net(int net_socket, struct sockaddr *net_addr, struct can_frame *fr
     uint32_t canid;
     extern unsigned char netframe[MAXDG];
 
+    if (frame->can_dlc > CAN_MAX_DLEN) {
+	errno = EINVAL;
+	syslog(LOG_ERR, "%s: invalid CAN DLC %u\n", __func__, frame->can_dlc);
+	return -1;
+    }
     memset(netframe, 0, CAN_ENCAP_SIZE);
     frame->can_id &= CAN_EFF_MASK;
     canid = htonl(frame->can_id);
@@ -332,9 +337,13 @@ int frame_to_net(int net_socket, struct sockaddr *net_addr, struct can_frame *fr
  *   byte 4      DLC
  *   byte 5 - 12 CAN data
  */
-static void netframe_to_canframe(const unsigned char *netframe, struct can_frame *frame) {
+static int netframe_to_canframe(const unsigned char *netframe, struct can_frame *frame) {
     uint32_t canid;
 
+    if (netframe[4] > CAN_MAX_DLEN) {
+	errno = EINVAL;
+	return -1;
+    }
     memset(frame, 0, sizeof(*frame));
     memcpy(&canid, netframe, 4);
     /* CAN uses (network) big endian format */
@@ -343,6 +352,7 @@ static void netframe_to_canframe(const unsigned char *netframe, struct can_frame
     frame->can_id |= CAN_EFF_FLAG;
     frame->can_dlc = netframe[4];
     memcpy(&frame->data, &netframe[5], 8);
+    return 0;
 }
 
 /* it seems Gleisbox needs a short break after every CAN message, shorter for updates */
@@ -366,7 +376,10 @@ int frame_to_can(int can_socket, unsigned char *netframe) {
     long long usec;
     long wait_usec;
 
-    netframe_to_canframe(netframe, &frame);
+    if (netframe_to_canframe(netframe, &frame) < 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "invalid CAN frame DLC:", strerror(errno));
+	return -1;
+    }
     wait_usec = can_pace_us(frame.can_id);
     clock_gettime(CLOCK_MONOTONIC, &now);
     usec = can_elapsed_us(&now);
@@ -390,7 +403,9 @@ int frame_to_can(int can_socket, unsigned char *netframe) {
 int can_tx_enqueue(unsigned char *netframe) {
     if (can_tx_count >= CAN_TX_QUEUE_LEN)
 	return -1;
-    netframe_to_canframe(netframe, &can_txq[(can_tx_head + can_tx_count) % CAN_TX_QUEUE_LEN]);
+    if (netframe_to_canframe(netframe,
+			     &can_txq[(can_tx_head + can_tx_count) % CAN_TX_QUEUE_LEN]) < 0)
+	return -1;
     can_tx_count++;
     return 0;
 }

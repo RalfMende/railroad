@@ -531,9 +531,10 @@ class TestNativeBroadcastGateway(unittest.TestCase):
         expected = model_config_stream(content, canid, broadcast=True, fill=0x11)
         forwarded = frame_to_net(canid | CAN_EFF_FLAG, data, 8)
         self.assertEqual(gw.udp_recv(), forwarded)
+        self.assertEqual([gw.udp_recv() for _ in expected], expected)
         for client in clients:
             self.assertEqual(split_frames(recv_exact(client, (len(expected) + 1) * 13)),
-                             expected + [forwarded])
+                             [forwarded] + expected)
 
     def test_core_copy_requests_next_config_after_stream(self):
         config_dir = tempfile.mkdtemp(prefix="can2lan-core-copy-")
@@ -543,17 +544,22 @@ class TestNativeBroadcastGateway(unittest.TestCase):
         self.assertIsNotNone(gw.bus_recv())
         client = gw.connect()
         client.sendall(M_MASTER_PING_ANSWER)
-        self.assertEqual(recv_exact(client, 13), bytes.fromhex("00404b0f08") + b"loks\0\0\0\0")
+        first_request = bytes.fromhex("00404b0f08") + b"loks\0\0\0\0"
+        self.assertEqual(recv_exact(client, 13), first_request)
         self.assertEqual(gw.bus_recv(), frame_to_can(M_MASTER_PING_ANSWER))
+        self.assertEqual(gw.bus_recv_packet(), first_request)
+        self.assertEqual(gw.udp_recv(), first_request)
 
         content = b"[lokomotive]\n .name=copied\n"
         frames = model_config_stream(content, 0x00424B0F)
         client.sendall(b"".join(frames))
-        self.assertEqual(recv_exact(client, 13), bytes.fromhex("00404b0f08") + b"mags\0\0\0\0")
+        next_request = bytes.fromhex("00404b0f08") + b"mags\0\0\0\0"
+        self.assertEqual(recv_exact(client, 13), next_request)
         self.assertEqual([gw.bus_recv() for _ in frames], [frame_to_can(f) for f in frames])
+        self.assertEqual(gw.bus_recv_packet(), next_request)
+        self.assertEqual(gw.udp_recv(), next_request)
         with open(os.path.join(config_dir, "lokomotive.cs2"), "rb") as fp:
             self.assertEqual(fp.read(), content)
-        self.assertIsNone(gw.udp_recv(0.2))
 
     def test_tcp_broadcast_with_sender_hash_is_reassembled(self):
         config_dir = tempfile.mkdtemp(prefix="can2lan-broadcast-")

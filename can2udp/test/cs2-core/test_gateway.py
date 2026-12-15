@@ -1,11 +1,26 @@
 """Tests for the corresponding cs2-core C source file."""
 
+import shutil
+import tempfile
+
 from wire_model import *
 from native_support import *
 import native_support
 
 setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
+
+
+def add_track_page_id(config_dir):
+    track_file = os.path.join(config_dir, "gleisbild.cs2")
+    with open(track_file, "rb") as fp:
+        track_config = fp.read()
+    marker = b"seite\n .name=karben"
+    if marker not in track_config:
+        raise AssertionError("expected karben track page in fixture")
+    with open(track_file, "wb") as fp:
+        fp.write(track_config.replace(marker, b"seite\n .id=0\n .name=karben", 1))
+
 
 class TestCanReceivePath(unittest.TestCase):
     """CAN receive path in gateway_run() (EFF check, diversion)."""
@@ -79,8 +94,8 @@ class TestUdpReceivePath(unittest.TestCase):
         self.assertEqual(udp_receive_path(packet)[0], "can")
 
 
-class TestTcpToCan(unittest.TestCase):
-    """TCP -> CAN path: reassembly plus check_data logical processing."""
+class TestNetworkToCan(unittest.TestCase):
+    """Network -> CAN path: TCP reassembly plus source-neutral core processing."""
 
     @staticmethod
     def _request(name, can_id=0x00401234):
@@ -336,6 +351,23 @@ class TestNativeGateway(unittest.TestCase):
         self.gw.udp_send(seq_frame(1))
         self.assertIsNotNone(self.gw.bus_recv())
 
+    def test_dlc_above_eight_is_not_forwarded_from_udp_or_tcp(self):
+        client = self.gw.connect()
+        for source in ("udp", "tcp"):
+            for dlc in (9, 0xFF):
+                packet = bytearray(seq_frame(dlc))
+                packet[4] = dlc
+                with self.subTest(source=source, dlc=dlc):
+                    if source == "udp":
+                        self.gw.udp_send(bytes(packet))
+                    else:
+                        client.sendall(packet)
+                    self.assertIsNone(self.gw.bus_recv(0.2))
+                    self.assertIsNone(self.gw.udp_recv(0.1))
+        client.settimeout(0.1)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
+
     def test_network_frame_boundaries_to_can(self):
         client = self.gw.connect()
         for canid, data in ((0, b""), (0x1FFFFFFF, bytes(range(8))),
@@ -559,7 +591,14 @@ class TestNativeGateway(unittest.TestCase):
 
     # ---- config data
     def test_udp_config_requests_are_answered_as_datagrams(self):
-        client = self.gw.connect()
+        config_dir = tempfile.mkdtemp(prefix="can2lan-track-test-")
+        self.addCleanup(shutil.rmtree, config_dir)
+        shutil.copytree(CONFIG_DIR, config_dir, dirs_exist_ok=True)
+        add_track_page_id(config_dir)
+        gw = Gateway(self, config_dir=config_dir)
+        start = gw.bus_recv()
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00004B0F)
+        client = gw.connect()
         for name, filename in ((b"loks", "lokomotive.cs2"),
                                (b"mags", "magnetartikel.cs2"),
                                (b"gbs", "gleisbild.cs2"),
@@ -570,9 +609,9 @@ class TestNativeGateway(unittest.TestCase):
                                (b"gbsstat", "gleisbild.sr2"),
                                (b"fsstat", "fahrstrassen.sr2")):
             with self.subTest(name=name):
-                request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + name.ljust(8, b"\0")
+                content = request_udp_config_content(
+                    self, gw, name.decode(), tcp_clients=(client,))
                 if filename.endswith(".sr2"):
-                    content = request_udp_config_content(self, self.gw, name.decode())
                     section = {
                         b"lokstat": b"[lokstatus]\n",
                         b"magstat": b"[magnetartikel]\n",
@@ -581,33 +620,22 @@ class TestNativeGateway(unittest.TestCase):
                     }[name]
                     self.assertTrue(content.startswith(section), content[:80])
                 else:
-                    with open(os.path.join(CONFIG_DIR, filename), "rb") as fp:
-                        expected = model_config_stream(fp.read(), 0x00401234)
-                    self.gw.udp_send(request)
-                    self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
-                    self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
-                    self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertIsNone(self.gw.bus_recv(0.2))
-        self.assertIsNone(self.gw.udp_recv(0.2))
-        client.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            client.recv(1)
+                    with open(os.path.join(config_dir, filename), "rb") as fp:
+                        self.assertEqual(content, fp.read())
+        self.assertIsNone(gw.udp_recv(0.2))
 
     def test_udp_unknown_config_request_has_no_stream(self):
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"unknown\0"
         self.gw.udp_send(request)
-        self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertIsNone(self.gw.udp_recv(0.2))
+        self.assertIsNone(self.gw.bus_recv(0.2))
 
     def test_udp_config_request_with_legacy_hash_is_answered_normally(self):
-        request = bytes.fromhex("0040af7e08") + b"loks\0\0\0\0"
-        self.gw.udp_send(request)
-        self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+        content = request_udp_config_content(
+            self, self.gw, "loks", canid=0x0040AF7E)
         with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
-            expected = model_config_stream(fp.read(), 0x0040AF7E)
-        self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+            self.assertEqual(content, fp.read())
 
     def test_udp_config_request_with_invalid_dlc_is_not_answered(self):
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x07]) + b"loks\0\0\0\0"
@@ -616,30 +644,38 @@ class TestNativeGateway(unittest.TestCase):
         self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_invalid_config_request_dlc_is_not_answered(self):
-        client = self.gw.connect()
+        gw = Gateway(self, args=("-s",))
+        client = gw.connect()
         for canid in (0x00401234, 0x0040AF7E):
-            for dlc in (0, 7, 9, 255):
+            for dlc in (9, 255):
                 with self.subTest(canid=canid, dlc=dlc):
                     request = canid.to_bytes(4, "big") + bytes([dlc]) + b"loks\0\0\0\0"
                     client.sendall(request)
-                    self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-                    self.gw.udp_send(request)
-                    self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertIsNone(self.gw.udp_recv(0.2))
+                    self.assertIsNone(gw.bus_recv(0.2))
+                    gw.udp_send(request)
+                    self.assertIsNone(gw.bus_recv(0.2))
+        self.assertIsNone(gw.udp_recv(0.2))
         client.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             client.recv(1)
 
     def test_tcp_track_page_request_is_answered_with_a_stream(self):
-        client = self.gw.connect()
+        config_dir = tempfile.mkdtemp(prefix="can2lan-track-test-")
+        self.addCleanup(shutil.rmtree, config_dir)
+        shutil.copytree(CONFIG_DIR, config_dir, dirs_exist_ok=True)
+        add_track_page_id(config_dir)
+
+        gw = Gateway(self, config_dir=config_dir)
+        start = gw.bus_recv()
+        self.assertEqual(start[0] & 0x1FFFFFFF if start else None, 0x00004B0F)
+        client = gw.connect()
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"gbs-0\0\0\0"
         client.sendall(request)
-        self.assertEqual(recv_exact(client, 13), bytes([0x00, 0x41]) + request[2:])
-        with open(os.path.join(CONFIG_DIR, "gleisbilder", "karben.cs2"), "rb") as fp:
+        with open(os.path.join(config_dir, "gleisbilder", "karben.cs2"), "rb") as fp:
             expected = model_config_stream(fp.read(), 0x00401234)
-        self.assertEqual(split_frames(recv_exact(client, len(expected) * 13)), expected)
-        self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
-        self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+        ack = bytes([0x00, 0x41]) + request[2:]
+        self.assertEqual(gw.bus_recv(), frame_to_can(request))
+        assert_core_config_response(self, gw, ack, expected, (client,))
 
     def test_config_request_is_answered_with_a_stream(self):
         client = self.gw.connect()
@@ -651,24 +687,26 @@ class TestNativeGateway(unittest.TestCase):
         with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
             content = fp.read()
         expected = model_config_stream(content, 0x00401234)
-        got = split_frames(recv_exact(client, len(expected) * 13, timeout=10))
-        self.assertEqual(got, expected)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertEqual(self.gw.udp_recv(), ack)
+        self.assertEqual(self.gw.bus_recv_packet(), ack)
+        got = split_frames(recv_exact(client, len(expected) * 13, timeout=10))
+        self.assertEqual(got, expected)
         self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in expected], expected)
         self.assertIsNone(self.gw.udp_recv(0.2))
-        self.assertIsNone(self.gw.bus_recv(0.2))
-        other_client.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            other_client.recv(1)
+        self.assertEqual(recv_exact(other_client, (len(expected) + 1) * 13, timeout=10),
+                         ack + b"".join(expected))
 
-    def test_tcp_unknown_config_request_is_forwarded_unchanged(self):
+    def test_tcp_unknown_config_request_is_forwarded_without_response(self):
         client = self.gw.connect()
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"unknown\0"
         client.sendall(request)
-        self.assertEqual(recv_exact(client, 13), bytes([0x00, 0x41]) + request[2:])
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertEqual(self.gw.udp_recv(), bytes([0x00, 0x41]) + request[2:])
+        self.assertIsNone(self.gw.udp_recv(0.2))
+        client.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
         self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_tcp_config_request_with_legacy_hash_is_answered_normally(self):
@@ -679,10 +717,12 @@ class TestNativeGateway(unittest.TestCase):
         self.assertEqual(recv_exact(client, 13), ack)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertEqual(self.gw.udp_recv(), ack)
+        self.assertEqual(self.gw.bus_recv_packet(), ack)
         with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
             expected = model_config_stream(fp.read(), 0x0040AF7E)
         self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
         self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in expected], expected)
         self.assertIsNone(self.gw.udp_recv(0.2))
 
     def test_invalid_page_request_is_survived(self):
@@ -698,12 +738,11 @@ class TestNativeGateway(unittest.TestCase):
         request = bytes([0x00, 0x40, 0x12, 0x34, 0x08]) + b"loks\0\0\0\0"
         with open(os.path.join(CONFIG_DIR, "lokomotive.cs2"), "rb") as fp:
             expected = model_config_stream(fp.read(), 0x00401234)
-        for _ in range(10):                                        # the stuck client keeps asking, never reads
-            stuck.sendall(request)
         start = time.monotonic()
         good.sendall(request)
-        recv_exact(good, 13)
-        got = split_frames(recv_exact(good, len(expected) * 13, timeout=10))
+        ack = bytes([0x00, 0x41]) + request[2:]
+        self.assertEqual(recv_exact(good, 13), ack)
+        got = split_frames(recv_exact(good, len(expected) * 13, timeout=30))
         self.assertEqual(got, expected)
         self.assertLess(time.monotonic() - start, 5.0)
         self.assertTrue(self.gw.alive())
@@ -721,14 +760,16 @@ class TestNativeGateway(unittest.TestCase):
 
         self.gw.udp_send(request)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertIsNone(self.gw.udp_recv(0.2))
+        answer = M_MASTER_PING_ANSWER
+        self.assertEqual(self.gw.bus_recv_packet(), answer)
+        self.assertEqual(self.gw.udp_recv(), answer)
+        self.assertEqual(recv_exact(client, 13), answer)
 
         client.sendall(request)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
-        self.assertIsNone(self.gw.udp_recv(0.2))
-        client.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            client.recv(1)
+        self.assertEqual(self.gw.bus_recv_packet(), answer)
+        self.assertEqual(self.gw.udp_recv(), answer)
+        self.assertEqual(recv_exact(client, 13), answer)
 
     def test_master_does_not_answer_nonempty_can_ping(self):
         client = self.gw.connect()

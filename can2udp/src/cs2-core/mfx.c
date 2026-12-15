@@ -75,10 +75,6 @@ static int mfx_send(struct cs2_core_t *core, unsigned int command,
     result = core->io.can_enqueue(core->io.arg, frame);
     if (result < 0)
 	syslog(LOG_ERR, "%s: can't queue MFX command 0x%02x\n", __func__, command);
-    if (core->io.udp_send(core->io.arg, frame, CAN_ENCAP_SIZE) < 0)
-	syslog(LOG_ERR, "%s: can't send MFX command to UDP\n", __func__);
-    if (core->io.tcp_send_all(core->io.arg, frame, CAN_ENCAP_SIZE) < 0)
-	syslog(LOG_ERR, "%s: can't send MFX command to TCP\n", __func__);
     return result;
 }
 

@@ -9,10 +9,6 @@ typedef int (*cs2_config_send_fn)(void *arg, int destination, unsigned char *dat
 /* Decoded data is borrowed and valid only until the completion callback returns. */
 typedef int (*cs2_config_complete_fn)(struct cs2_config_data_t *config_data,
 				      cs2_config_send_fn send, void *arg);
-typedef int (*cs2_config_route_ready_fn)(struct cs2_core_t *core,
-					 enum cs2_core_source source, int tcp_socket);
-typedef int (*cs2_config_route_send_fn)(struct cs2_core_t *core, enum cs2_core_source source,
-					int tcp_socket, unsigned char *frame);
 
 struct cs2_config_stream;
 
@@ -27,12 +23,11 @@ struct cs2_config_stream *cs2_core_make_config_stream(uint32_t canid, char *data
 						      size_t length, uint8_t header_dlc);
 struct cs2_config_stream *cs2_core_make_compressed_config_stream(uint32_t canid,
 								 const char *data, size_t length);
+struct cs2_config_stream *cs2_core_make_compressed_config_change_stream(
+	uint32_t canid, const char *data, size_t length, uint8_t fill);
 void cs2_config_stream_free(struct cs2_config_stream *stream);
-void cs2_config_stream_enqueue(struct cs2_core_t *core, struct cs2_config_stream *stream,
-			       enum cs2_core_source source, int tcp_socket);
+void cs2_config_stream_enqueue(struct cs2_core_t *core, struct cs2_config_stream *stream);
 void cs2_config_stream_close(struct cs2_core_t *core);
-void cs2_config_stream_disconnected(struct cs2_core_t *core, int tcp_socket);
-void cs2_config_stream_service(struct cs2_core_t *core, cs2_config_route_ready_fn ready,
-			       cs2_config_route_send_fn send);
+void cs2_config_stream_service(struct cs2_core_t *core);
 
 #endif

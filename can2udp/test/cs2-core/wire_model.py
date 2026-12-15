@@ -58,7 +58,7 @@ def can_receive_path(can_id, dlc, data):
     cs2_core_handle_can_frame() / cs2_core_handle_frame() in src/cs2-core/cs2-core.c.
 
     Returns ("broadcast", packet) for config change broadcasts (forwarded and
-    answered with a config data stream to all TCP clients),
+    answered with a config data stream through the gateway),
     ("forward", packet) for regular forwarding to UDP and TCP clients,
     or None for frames that are not forwarded.
     """
@@ -123,25 +123,20 @@ def udp_receive_path(packet):
 
 
 def check_data(frame, guihash=0x4B0F):
-    """Model of the logical processing of cs2_core_handle_frame() in
-    src/cs2-core/cs2-core.c (formerly check_data() in src/can2lan.c).
+    """Model the source-neutral logical processing of a 13-byte CAN frame.
 
-    The gateway forwards every received frame; the core additionally answers
-    requests. Takes a 13-byte TCP frame and returns (answered, frame_out):
-    answered is True if the core handles the frame locally (config data
-    request for a name served by cs2-core, config stream of an
-    initiated copy request), frame_out is the frame as forwarded by the
-    gateway afterwards.
+    The gateway routes network input to CAN; core-generated replies are sent
+    back through CAN and distributed to UDP and TCP by the gateway. This model
+    only indicates whether the core handles a frame; it does not model routing.
 
     Modelled branches (verified against the C code):
-    - 0x40 config data request: ack with response bit set in a copy; the
-      names loks, mags, gbs, gbs-N, fs, lokstat, magstat, gbsstat, fsstat
-      are answered locally, every other name is only acknowledged. The
-      original request is forwarded to CAN.
+    - 0x40 config data request: names loks, mags, gbs, gbs-N, fs, lokstat,
+      magstat, gbsstat, fsstat are answered locally; other names are
+      acknowledged without a stream.
     - 0x42 config data stream: a broadcast start (DLC 7) accepts the sender
-      hash; the copy response uses the recipient's hash. This stateless model cannot
-      determine whether a data frame belongs to an active broadcast.
-    - everything else (including 0x30/0x31 pings): forwarded unchanged.
+      hash; the copy response uses the recipient's hash. This stateless model
+      cannot determine whether a data frame belongs to an active broadcast.
+    - everything else (including 0x30/0x31 pings): not handled locally.
     """
     out = bytearray(frame)
     canid = int.from_bytes(frame[0:4], "big")

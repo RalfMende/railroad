@@ -11,11 +11,9 @@
  * locomotive registration, MS2 config data requests/streams and the config
  * clone state machine.
  *
- * The core contains the CS2 protocol logic: it answers requests (config
- * data streams, CAN member pings). The gateway (gateway.c) owns the
- * transport: it forwards every received frame between CAN, UDP and TCP and
- * additionally passes it to the core for logical processing. All frame I/O
- * is delegated to the gateway through struct cs2_core_io.
+ * The core contains the CS2 protocol logic and communicates only in CAN
+ * frames. The gateway (gateway.c) owns CAN, UDP and TCP transport and routes
+ * frames between them.
  * In master mode cs2_core_init() sends the 60113 start
  * sequence and arms the periodic CAN member ping timer.
  */
@@ -31,32 +29,13 @@
 
 void print_usage(char *prg);
 
-/* I/O callbacks implemented by the gateway (gateway.c) */
+/* CAN I/O callbacks implemented by the gateway (gateway.c) */
 struct cs2_core_io {
     void *arg;
-    /* send a 13-byte CAN frame to the UDP broadcast destination */
-    int (*udp_send)(void *arg, unsigned char *frame, int len);
-    /* send a 13-byte CAN frame to a single TCP client */
-    int (*tcp_send)(void *arg, int tcp_socket, unsigned char *frame, int len);
-    /* number of bytes waiting in a TCP client's send queue */
-    size_t (*tcp_pending)(void *arg, int tcp_socket);
-    /* send a 13-byte CAN frame to all connected TCP clients */
-    int (*tcp_send_all)(void *arg, unsigned char *frame, int len);
-    /* send a 13-byte CAN frame to the CAN bus (blocking, paced) */
-    int (*can_send)(void *arg, unsigned char *frame);
     /* queue a 13-byte CAN frame for the CAN bus (non-blocking, paced by the gateway's main loop) */
     int (*can_enqueue)(void *arg, unsigned char *frame);
     /* number of free slots in the CAN send queue */
     int (*can_free)(void *arg);
-    /* provide connected primary TCP client descriptors */
-    int (*tcp_clients)(void *arg, int **clients);
-};
-
-/* where a frame was received from / where replies are routed to */
-enum cs2_core_source {
-    CS2_SRC_UDP,	/* frame from UDP, replies go to the UDP broadcast destination */
-    CS2_SRC_TCP,	/* frame from a TCP client, replies go to that client */
-    CS2_SRC_CAN		/* frame from the CAN bus */
 };
 
 enum cs2_mfx_symbol_set {
@@ -111,10 +90,8 @@ struct cs2_core_t {
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir);
 /* dispatch a ready core event descriptor */
 int cs2_core_handle_event(struct cs2_core_t *core);
-/* enqueue pending config stream frames when transport queue space is available */
+/* enqueue pending config stream frames when CAN queue space is available */
 void cs2_core_service(struct cs2_core_t *core);
-/* discard requests and streams belonging to a disconnected TCP client */
-void cs2_core_tcp_disconnected(struct cs2_core_t *core, int tcp_socket);
 /* release core state and event resources */
 void cs2_core_close(struct cs2_core_t *core);
 /* Parse a comma-separated protocol list; an empty list selects the default. */
@@ -122,9 +99,8 @@ int cs2_core_parse_track_protocols(const char *text, uint8_t *protocols);
 int cs2_core_send_start_frames(struct cs2_core_t *core);
 int cs2_core_send_ping(struct cs2_core_t *core);
 int cs2_core_copy_config(struct cs2_core_t *core);
-/* logically process a received 13-byte frame: answer requests (config data, pings).
-   Forwarding the frame is the gateway's job. */
-void cs2_core_handle_frame(struct cs2_core_t *core, enum cs2_core_source src, int tcp_socket, unsigned char *netframe);
+/* logically process a received 13-byte CAN frame */
+void cs2_core_handle_frame(struct cs2_core_t *core, unsigned char *netframe);
 /* logically process a frame received from the CAN bus (converted to the 13-byte network format) */
 void cs2_core_handle_can_frame(struct cs2_core_t *core, struct can_frame *frame);
 #endif /* _CS2_CORE_H_ */

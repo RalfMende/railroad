@@ -123,7 +123,7 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
         with open(path) as fp:
             original = fp.read()
         original_inode = os.stat(path).st_ino
-        self.start_gateway()
+        self.start_gateway(args=("-x", "cs3"))
         discovery, verify, verify_response = self.import_decoder()
 
         with open(path) as fp:

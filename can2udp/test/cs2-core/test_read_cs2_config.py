@@ -68,7 +68,7 @@ class TestNativeMfxSession(LocoStateFixture, LibTestCase):
                 with open(path, "rb") as fp:
                     self.assertEqual(fp.read(), original)
 
-    def test_only_can_request_updates_file_and_survives_restart(self):
+    def test_network_and_can_requests_update_file_and_survive_restart(self):
         original = (b"[lokomotive]\r\nsession\r\n .id=32  \r\n .other=keep\r\n"
                     b"lokomotive\r\n .name=Test\r\n .id=99\r\n")
         path = self.set_config(original)
@@ -81,9 +81,9 @@ class TestNativeMfxSession(LocoStateFixture, LibTestCase):
                           bytes.fromhex("00000300074353320808123400")):
                 native_support.LIB.test_loco_handle_can(core, frame)
             native_support.LIB.test_loco_handle_udp(core, request)
-            self.assertEqual(native_support.LIB.test_loco_session(core), 32)
+            self.assertEqual(native_support.LIB.test_loco_session(core), 0x1234)
             with open(path, "rb") as fp:
-                self.assertEqual(fp.read(), original)
+                self.assertEqual(fp.read(), original.replace(b".id=32  ", b".id=4660  "))
             native_support.LIB.test_loco_handle_can(core, request)
             self.assertEqual(native_support.LIB.test_loco_session(core), 0x1234)
             with open(path, "rb") as fp:
@@ -119,6 +119,97 @@ class TestNativeMfxSession(LocoStateFixture, LibTestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoState(LocoStateFixture, LibTestCase):
+    def create_core(self, slave=0):
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+        self.assertTrue(core)
+        self.addCleanup(native_support.LIB.test_loco_destroy, core)
+        return core
+
+    def test_status_fields_accept_limits_and_reject_out_of_range_values(self):
+        path = os.path.join(self.dir, "lokomotive.sr2")
+        with open(path, "w") as fp:
+            fp.write("[lokstatus]\nlokomotive\n .name=Zug B\n"
+                     " .velocity=1023\n .richtung=3\n"
+                     "funktionen\n ..nr=31\n ..wert=31\n")
+        core = self.create_core()
+        self.assertEqual(native_support.LIB.test_loco_velocity(core, 0), 1023)
+        self.assertEqual(native_support.LIB.test_loco_direction(core, 0), 3)
+        self.assertEqual(native_support.LIB.test_loco_function_value(core, 0, 31), 31)
+
+        invalid_records = (
+            " .velocity=1024\n",
+            " .velocity=-1\n",
+            " .velocity=4294967296\n",
+            " .richtung=4\n",
+            "funktionen\n ..nr=32\n ..wert=1\n",
+            "funktionen\n ..nr=31\n ..wert=32\n",
+        )
+        for record in invalid_records:
+            with self.subTest(record=record):
+                with open(path, "w") as fp:
+                    fp.write("[lokstatus]\nlokomotive\n .name=Zug B\n" + record)
+                with quiet_stderr():
+                    self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 0))
+
+    def test_mfx_block_list_limits_and_malformed_values(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+
+        def create_with_blocks(blocks):
+            with open(path, "w") as fp:
+                fp.write("[lokomotive]\nlokomotive\n .name=Blocks\n .uid=0x4001\n"
+                         " .blocks=" + blocks + "\n")
+            return native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+
+        valid = create_with_blocks(" ".join(str(i) for i in range(64)))
+        self.assertTrue(valid)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_mfx_block_count(valid, 0), 64)
+            self.assertEqual(native_support.LIB.test_loco_mfx_block(valid, 0, 63), 63)
+        finally:
+            native_support.LIB.test_loco_destroy(valid)
+
+        maximum = create_with_blocks("1023")
+        self.assertTrue(maximum)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_mfx_block_count(maximum, 0), 1)
+            self.assertEqual(native_support.LIB.test_loco_mfx_block(maximum, 0, 0), 1023)
+        finally:
+            native_support.LIB.test_loco_destroy(maximum)
+
+        invalid = ("1024", "-1", "1x", " ".join(str(i) for i in range(65)))
+        for blocks in invalid:
+            with self.subTest(blocks=blocks[:32]):
+                core = create_with_blocks(blocks)
+                self.assertTrue(core)
+                try:
+                    self.assertEqual(native_support.LIB.test_loco_mfx_block_count(core, 0), 0)
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
+    def test_track_page_id_bounds(self):
+        path = os.path.join(self.dir, "gleisbild.cs2")
+        cases = (("63", b"LastPage.cs2"),
+                 ("64", None),
+                 ("not-a-number", None),
+                 (None, None))
+        for page_id, expected in cases:
+            with self.subTest(page_id=page_id):
+                with open(path, "w") as fp:
+                    fp.write("[gleisbild]\nseite\n")
+                    if page_id is not None:
+                        fp.write(" .id=" + page_id + "\n")
+                    fp.write(" .name=LastPage\n")
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 0)
+                self.assertTrue(core)
+                try:
+                    self.assertEqual(
+                        native_support.LIB.test_core_track_page_name(63),
+                        expected,
+                    )
+                    self.assertIsNone(native_support.LIB.test_core_track_page_name(0))
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
     def test_initial_state_and_confirmed_can_updates(self):
         for slave in (0, 1):
             with self.subTest(slave=slave):

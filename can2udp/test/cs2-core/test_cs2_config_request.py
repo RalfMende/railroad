@@ -7,6 +7,18 @@ import native_support
 setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
 
+
+def add_track_page_id(config_dir):
+    path = os.path.join(config_dir, "gleisbild.cs2")
+    with open(path, "rb") as fp:
+        content = fp.read()
+    marker = b"seite\n .name=karben"
+    if marker not in content:
+        raise AssertionError("expected karben track page in fixture")
+    with open(path, "wb") as fp:
+        fp.write(content.replace(marker, b"seite\n .id=0\n .name=karben", 1))
+
+
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeStatusStreams(unittest.TestCase):
     def setUp(self):
@@ -14,6 +26,7 @@ class TestNativeStatusStreams(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.config_dir = os.path.join(self.temp_dir.name, "config")
         shutil.copytree(CONFIG_DIR, self.config_dir)
+        add_track_page_id(self.config_dir)
 
         with open(os.path.join(self.config_dir, "lokomotive.cs2"), encoding="utf-8") as file:
             loco_config = file.read()
@@ -181,6 +194,7 @@ class TestNativeEmptyStatusStreams(unittest.TestCase):
                 self.addCleanup(temp_dir.cleanup)
                 config_dir = os.path.join(temp_dir.name, "config")
                 shutil.copytree(CONFIG_DIR, config_dir)
+                add_track_page_id(config_dir)
                 for filename in ("lokomotive.sr2", "magnetartikel.sr2",
                                  "gleisbild.sr2", "fahrstrassen.sr2"):
                     path = os.path.join(config_dir, filename)
@@ -253,15 +267,22 @@ class TestNativeLargeStatusStream(unittest.TestCase):
         ack = recv_exact(client, 13)
         self.assertEqual(ack, bytes([0x00, 0x41]) + request[2:])
         self.assertEqual(gw.bus_recv(), frame_to_can(request))
-        header = recv_exact(client, 13)
+        self.assertEqual(gw.bus_recv_packet(), ack)
+        header = recv_exact(client, 13, timeout=60)
+        self.assertEqual(gw.bus_recv_packet(), header)
         self.assertEqual(header[:2], b"\x00\x42")
         stream_length = int.from_bytes(header[5:9], "big")
         self.assertGreater(stream_length, 0x8000)
         padded_length = (stream_length + 7) & ~7
         stream = bytearray()
+        periodic = (M_BOOTLOADER_CAN_BOUND, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING)
         while len(stream) < padded_length:
-            frame = recv_exact(client, 13)
+            frame = recv_exact(client, 13, timeout=180)
+            if frame in periodic:
+                self.assertEqual(gw.bus_recv_packet(), frame)
+                continue
             self.assertEqual(frame[4], 8)
+            self.assertEqual(gw.bus_recv_packet(), frame)
             stream.extend(frame[5:13])
         content = zlib.decompress(stream[4:stream_length])
         self.assertEqual(content.count(b"artikel\n"), 16000)
@@ -440,13 +461,23 @@ class TestNativeLocoNames(unittest.TestCase):
         client.sendall(request)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
         self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041471108") + b"lokliste")
+        self.assertEqual(self.gw.bus_recv_packet(), bytes.fromhex("0041471108") + b"lokliste")
 
-        header = recv_exact(client, 13)
+        header = recv_exact(client, 13, timeout=60)
+        self.assertEqual(self.gw.bus_recv_packet(), header)
         self.assertEqual(header[:5], bytes.fromhex("0042471107"))
         length = int.from_bytes(header[5:9], "big")
         padded_length = (length + 7) & ~7
         self.assertGreater(padded_length // 8 * 13, TCP_TX_QUEUE_MAX)
-        frames = split_frames(recv_exact(client, padded_length // 8 * 13, timeout=15))
+        frames = []
+        periodic = (M_BOOTLOADER_CAN_BOUND, M_SOFTWARE_VERSION_REQUEST_MEMBER_PING)
+        for _ in range(padded_length // 8):
+            frame = recv_exact(client, 13, timeout=180)
+            while frame in periodic:
+                self.assertEqual(self.gw.bus_recv_packet(), frame)
+                frame = recv_exact(client, 13, timeout=180)
+            self.assertEqual(self.gw.bus_recv_packet(), frame)
+            frames.append(frame)
         self.assertTrue(all(frame[:5] == bytes.fromhex("0042471108") for frame in frames))
         payload = b"".join(frame[5:] for frame in frames)
         self.assertEqual(int.from_bytes(header[9:11], "big"), crc_ccitt(payload))
@@ -457,13 +488,15 @@ class TestNativeLocoNames(unittest.TestCase):
         self.assertEqual(payload[:length], expected)
         self.assertEqual(payload[length:], b"\0" * (padded_length - length))
 
-    def test_disconnected_tcp_client_does_not_leave_pending_name_request(self):
+    def test_name_request_survives_disconnect_and_answers_all_clients(self):
         self.start_gateway(["Zug A"])
         client = self.clients[0]
         request = bytes.fromhex("0040471108") + b"loknamen"
         client.sendall(request)
-        self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041471108") + b"loknamen")
+        initial_ack = bytes.fromhex("0041471108") + b"loknamen"
+        self.assertEqual(recv_exact(client, 13), initial_ack)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(request))
+        self.assertEqual(self.gw.bus_recv_packet(), initial_ack)
         client.close()
 
         marker = seq_frame(123)
@@ -473,10 +506,19 @@ class TestNativeLocoNames(unittest.TestCase):
         followup = bytes.fromhex("0040471108") + b"0 1\0\0\0\0\0"
         replacement.sendall(followup)
         self.assertEqual(self.gw.bus_recv(), frame_to_can(followup))
-        self.assertEqual(recv_exact(replacement, 13), bytes.fromhex("0041471108") + followup[5:])
-        replacement.settimeout(0.3)
-        with self.assertRaises(socket.timeout):
-            replacement.recv(1)
+        ack = bytes.fromhex("0041471108") + followup[5:]
+        content = b"[lokomotive]\nlok\n .nr=0\n .name=Zug A\nnumloks\n .wert=1\n"
+        padded = content.ljust((len(content) + 7) // 8 * 8, b"\0")
+        header = (bytes.fromhex("0042471106") + len(content).to_bytes(4, "big")
+                  + crc_ccitt(padded).to_bytes(2, "big") + bytes(2))
+        stream = [header] + [
+            bytes.fromhex("0042471108") + padded[i:i + 8]
+            for i in range(0, len(padded), 8)
+        ]
+        self.assertEqual(recv_exact(self.clients[1], 13), bytes.fromhex("0041471108") + b"loknamen")
+        for recipient in (replacement, self.clients[1]):
+            self.assertEqual(recv_exact(recipient, 13), ack)
+            self.assertEqual(split_frames(recv_exact(recipient, len(stream) * 13)), stream)
 
     def test_slave_does_not_answer_can_name_requests(self):
         names = ["Zug A", "Zug B"]
@@ -619,12 +661,15 @@ class TestNativeLocoNames(unittest.TestCase):
         for name, content in ((b"loks", saved_loco.encode()), (b"mags", magnets.encode())):
             wire = bytes.fromhex("0040123408") + name.ljust(8, b"\0")
             client.sendall(wire)
-            self.assertEqual(recv_exact(client, 13), bytes.fromhex("0041123408") + wire[5:])
+            ack = bytes.fromhex("0041123408") + wire[5:]
+            self.assertEqual(recv_exact(client, 13), ack)
             expected = model_config_stream(content, 0x00401234)
             self.assertEqual(split_frames(recv_exact(client, len(expected) * 13, timeout=10)), expected)
-            self.assertEqual(self.gw.udp_recv(), bytes.fromhex("0041123408") + wire[5:])
+            self.assertEqual(self.gw.udp_recv(), ack)
             self.assertEqual([self.gw.udp_recv() for _ in expected], expected)
             self.assertEqual(self.gw.bus_recv(), frame_to_can(wire))
+            self.assertEqual(self.gw.bus_recv_packet(), ack)
+            self.assertEqual([self.gw.bus_recv_packet() for _ in expected], expected)
 
     def test_mfx_info_without_address_data_is_not_sent(self):
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
@@ -711,38 +756,33 @@ class TestNativeLocoNames(unittest.TestCase):
             with self.subTest(blocks_after_functions=after):
                 self._check_teun_hocks_stream(0, after)
 
-    def test_maginfo_network_routing_and_requester_isolation(self):
+    def test_maginfo_responses_are_distributed_to_all_network_clients(self):
         self.start_gateway(["Zug A"])
         client, other = self.clients
         prefix = bytes.fromhex("0040bf0b08")
-        for data in (b"maginfo\0", b"1 1\0\0\0\0\0"):
-            client.sendall(prefix + data)
-            self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + data))
         ack = bytes.fromhex("00414b0f08") + b"1 1\0\0\0\0\0"
-        self.assertEqual(recv_exact(client, 13), ack)
-        self.assertEqual(self.gw.udp_recv(), ack)
-        header = recv_exact(client, 13)
-        self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
-        count = (int.from_bytes(header[5:9], "big") + 7) // 8
-        frames = [header] + split_frames(recv_exact(client, count * 13, timeout=10))
-        self.assertEqual([self.gw.udp_recv() for _ in frames], frames)
-        self.assertIn(b" .id=1\n", b"".join(frame[5:] for frame in frames[1:]))
-        self.assertIsNone(self.gw.bus_recv(0.2))
-        other.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            other.recv(1)
+
+        def verify_stream():
+            self.assertEqual(self.gw.udp_recv(), ack)
+            self.assertEqual(self.gw.bus_recv_packet(), ack)
+            header = self.gw.udp_recv()
+            self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
+            count = (int.from_bytes(header[5:9], "big") + 7) // 8
+            frames = [header] + [self.gw.udp_recv() for _ in range(count)]
+            self.assertEqual([self.gw.bus_recv_packet() for _ in frames], frames)
+            self.assertIn(b" .id=1\n", b"".join(frame[5:] for frame in frames[1:]))
+            expected = ack + b"".join(frames)
+            self.assertEqual(recv_exact(client, len(expected)), expected)
+            self.assertEqual(recv_exact(other, len(expected)), expected)
+
+        client.sendall(prefix + b"maginfo\0")
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + b"maginfo\0"))
+        client.sendall(prefix + b"1 1\0\0\0\0\0")
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + b"1 1\0\0\0\0\0"))
+        verify_stream()
 
         for data in (b"maginfo\0", b"1 1\0\0\0\0\0"):
             self.gw.udp_send(prefix + data)
             self.assertEqual(self.gw.bus_recv(), frame_to_can(prefix + data))
-        self.assertEqual(self.gw.udp_recv(), ack)
-        header = self.gw.udp_recv()
-        self.assertEqual(header[:5], bytes.fromhex("0042bf0b06"))
-        count = (int.from_bytes(header[5:9], "big") + 7) // 8
-        for _ in range(count):
-            self.gw.udp_recv()
-        for sock in (client, other):
-            sock.settimeout(0.2)
-            with self.assertRaises(socket.timeout):
-                sock.recv(1)
+        verify_stream()
 

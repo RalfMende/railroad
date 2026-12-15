@@ -86,6 +86,19 @@ class TestFrameToCan(unittest.TestCase):
 
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeGenerateHash(LibTestCase):
+    def test_hash_boundaries_and_uid_halves(self):
+        cases = ((0x00000000, 0x0300),
+                 (0xFFFFFFFF, 0x0300),
+                 (0x0000FFFF, 0xFF7F),
+                 (0xFFFF0000, 0xFF7F),
+                 (0x12345678, 0x234C))
+        for uid, expected in cases:
+            with self.subTest(uid=hex(uid)):
+                self.assertEqual(native_support.LIB.generateHash(uid), expected)
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeTcpSendQueue(LibTestCase):
     """Per client send queue in gio.c (net_to_net, tcp_tx_*)."""
 
@@ -214,6 +227,16 @@ class TestNativeFrameToNet(LibTestCase):
             self.assertEqual(self._send(can_id, data, dlc), 0)
             self.assertEqual(self.b.recv(100), frame_to_net(can_id | CAN_EFF_FLAG, data, dlc))
 
+    def test_dlc_above_eight_is_rejected_without_sending(self):
+        for dlc in (9, 0xFF):
+            with self.subTest(dlc=dlc):
+                frame = CanFrame(can_id=0x00473211 | CAN_EFF_FLAG, can_dlc=dlc)
+                self.assertEqual(native_support.LIB.frame_to_net(
+                    self.a.fileno(), None, ctypes.byref(frame)), -1)
+                self.b.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    self.b.recv(100)
+
     def test_tcp_client_gets_frame_through_its_queue(self):
         c = Client(self)
         frame = CanFrame(can_id=0x00473211 | CAN_EFF_FLAG, can_dlc=1)
@@ -321,6 +344,14 @@ class TestNativeCanQueue(LibTestCase):
         self.assertEqual(native_support.LIB.can_tx_enqueue(seq_frame(0)), -1, "full queue must refuse, not overwrite")
         seen = self.run_until_empty()
         self.assertEqual([struct.unpack(">H", f[2][:2])[0] for f in seen], list(range(CAN_TX_QUEUE_LEN)))
+
+    def test_invalid_dlc_is_rejected_without_consuming_queue_slots(self):
+        for dlc in (9, 0xFF):
+            packet = bytearray(seq_frame(dlc))
+            packet[4] = dlc
+            with self.subTest(dlc=dlc):
+                self.assertEqual(native_support.LIB.can_tx_enqueue(bytes(packet)), -1)
+                self.assertEqual(native_support.LIB.can_tx_free(), CAN_TX_QUEUE_LEN)
 
     def test_full_interface_queue_keeps_the_frame_and_retries(self):
         filler = 0

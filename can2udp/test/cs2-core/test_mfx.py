@@ -70,6 +70,16 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
             actual.append(int(types[0].split("=")[1]) if types else 0)
         self.assertEqual(actual, expected)
 
+    def test_function_count_is_bounded_at_supported_maximum(self):
+        self.start_gateway()
+        symbols = [(0x03, 0x03, 0x00)] * 33
+        self.import_decoder(function_symbols=symbols)
+        with open(os.path.join(self.dir, "lokomotive.cs2")) as fp:
+            new_loco = fp.read().split("lokomotive\n")[-1]
+        self.assertEqual(new_loco.count(" .funktionen\n"), 16)
+        self.assertEqual(new_loco.count(" .funktionen_2\n"), 16)
+        self.assertNotIn(" ..nr=32\n", new_loco)
+
     def test_explicit_cs3_symbol_table_and_unrepresentable_icon(self):
         self.start_gateway(args=("-x", "cs3"))
         path = os.path.join(self.dir, "lokomotive.cs2")

@@ -1415,7 +1415,7 @@ int read_magnet_data(char *config_file, int config_type) {
 
 char **cs2_config_read_track_file(char *filename, char **page_name) {
     FILE *fp;
-    int id = 0;
+    int id = MAX_TRACK_PAGE;
     int page = 0;
     char line[MAXLINE];
 
@@ -1425,13 +1425,27 @@ char **cs2_config_read_track_file(char *filename, char **page_name) {
 	while (fgets(line, MAXLINE, fp) != NULL) {
 	    if (strstr(line, "seite") == line) {
 		page = 1;
+		id = MAX_TRACK_PAGE;
 	    } else if (strstr(line, " .id=") == line) {
-		id = strtoul(&line[5], NULL, 0);
+		char *end;
+		unsigned long parsed;
+
+		errno = 0;
+		parsed = strtoul(&line[5], &end, 0);
+		while (*end == '\r' || *end == '\n')
+		    end++;
+		if (errno || end == &line[5] || *end || parsed >= MAX_TRACK_PAGE) {
+		    syslog(LOG_WARNING, "%s: ignoring track page with invalid id in %s\n",
+			   __func__, filename);
+		    id = MAX_TRACK_PAGE;
+		} else {
+		    id = (int)parsed;
+		}
 	    } else if (strstr(line, " .name=") == line) {
 		size_t len = strlen(line);
 		while (len && (line[len - 1] == '\r' || line[len - 1] == '\n'))
 		    line[--len] = '\0';
-		if (page) {
+		if (page && id < MAX_TRACK_PAGE) {
 		    page_name[id] = calloc(strlen(&line[7]) + 5, 1);
 		    if (page_name[id] == NULL) {
 			fprint_syslog_wc(stderr, LOG_ERR, "error calloc failed creating config buffer for", filename);
