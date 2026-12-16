@@ -201,3 +201,571 @@ class TestNativeGatewaySlave(unittest.TestCase):
             client.recv(1)
 
 
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeMS2LocoSync(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-ms2-sync-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
+        self.path = os.path.join(self.dir, "lokomotive.cs2")
+        self.original = (b"[lokomotive]\nversion\n .major=0\n .minor=3\n"
+                         b"lokomotive\n .name=Existing\n .uid=0x4001\n .typ=dcc\n"
+                         b"lokomotive\n .name=Other\n .uid=0x4003\n .typ=dcc\n")
+        with open(self.path, "wb") as file:
+            file.write(self.original)
+        self.gw = Gateway(self, args=("-s",), config_dir=self.dir)
+
+    def start_ms2(self, major):
+        self.gw.bus_send(0x0031634d, bytes([1, 2, 3, 4, major, 55, 0, 0x30]))
+        self.assertEqual(self.gw.bus_recv_packet(), bytes.fromhex("0031634a08000000000402fff0"))
+        self.assertEqual(self.gw.bus_recv_packet(), bytes.fromhex("0031634b080000000003440000"))
+
+    def stream(self, text, canid=0x0042634d, dlc=7, corrupt=False, padded_lines=True):
+        payload = (b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                            for line in text.splitlines(keepends=True))
+                   if padded_lines else text)
+        wire = payload.ljust((len(payload) + 7) // 8 * 8, b"\0")
+        checksum = crc_ccitt(wire) ^ int(corrupt)
+        self.gw.bus_send(canid, len(payload).to_bytes(4, "big") + checksum.to_bytes(2, "big")
+                         + (b"\0" if dlc == 7 else b""), dlc=dlc)
+        for i in range(0, len(wire), 8):
+            self.gw.bus_send(canid, wire[i:i + 8], dlc=8)
+
+    def test_modern_ms2_imports_and_replaces_by_name_even_after_stop(self):
+        self.gw.bus_send(0x00000300, b"\0\0\0\0\0", dlc=5)
+        self.start_ms2(5)
+        self.assertEqual(self.gw.bus_recv_packet(), bytes.fromhex("00404b0f08") + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n .idx=1\n .name=New\n")
+        expected = [bytes.fromhex("00404b0f08") + value for value in
+                    (b"lokinfo\0", b"Existing", bytes(8))]
+        self.assertEqual([self.gw.bus_recv_packet() for _ in expected], expected)
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        expected = [bytes.fromhex("00404b0f08") + value for value in
+                    (b"lokinfo\0", b"New\0\0\0\0\0", bytes(8))]
+        self.assertEqual([self.gw.bus_recv_packet() for _ in expected], expected)
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4004\n .typ=dcc\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .name=New\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertEqual(data.count(b" .name=Existing\n"), 1)
+        self.assertIn(b" .uid=0x4002\n", data)
+        self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
+        self.assertIn(b" .name=New\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_corrupt_lokinfo_does_not_replace_existing_file(self):
+        self.start_ms2(5)
+        self.assertEqual(self.gw.bus_recv_packet(), bytes.fromhex("00404b0f08") + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n",
+                    corrupt=True)
+        time.sleep(0.2)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
+    def test_legacy_ms2_queries_names_then_info(self):
+        self.start_ms2(2)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(2)],
+                         [request + b"loknamen", request + b"0 0\0\0\0\0\0"])
+        self.stream(b"[lokomotive]\nnumloks\n .wert=1\n", canid=0x00424b0f, dlc=6)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(2)],
+                         [request + b"loknamen", request + b"0 1\0\0\0\0\0"])
+        self.stream(b"[lokomotive]\nlok\n .nr=0\n .name=Existing\nnumloks\n .wert=1\n",
+                    canid=0x00424b0f, dlc=6)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n",
+                    canid=0x00424b0f, dlc=6)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4002\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4002\n", data)
+        self.assertIn(b" .name=Other\n", data)
+
+    def test_unsolicited_lokinfo_updates_config_but_speed_does_not(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n"
+                    b" .dv=3\n .fkt\n ..nr=0\n ..typ=1\n .mfxAdr\n ..target=2\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4002\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .dv=3\n", data)
+        self.assertIn(b" .funktionen\n ..nr=0\n ..typ=1\n", data)
+        self.assertIn(b" .mfxAdr\n ..target=2\n", data)
+        self.gw.bus_send(0x0009634d, bytes.fromhex("000040020064"), dlc=6)
+        time.sleep(0.2)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), data)
+
+    def test_mismatched_loco_response_does_not_replace_other_loco(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Other\n .uid=0x4444\n .typ=dcc\n")
+        time.sleep(0.2)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
+    def test_unpadded_text_and_hash_zero_are_accepted(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n",
+                    canid=0x00420000, padded_lines=False)
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n",
+                    canid=0x00420000, padded_lines=False)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4002\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4002\n", data)
+
+    def test_duplicate_existing_names_are_not_overwritten(self):
+        with open(self.path, "ab") as file:
+            file.write(b"lokomotive\n .name=Existing\n .uid=0x4005\n .typ=dcc\n")
+        # The core uses its startup snapshot; restart it to include the duplicate.
+        self.gw.stop()
+        self.gw = Gateway(self, args=("-s",), config_dir=self.dir)
+        with open(self.path, "rb") as file:
+            original = file.read()
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4444\n .typ=dcc\n")
+        time.sleep(0.2)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), original)
+
+    def test_unrelated_section_after_loco_is_preserved(self):
+        with open(self.path, "ab") as file:
+            file.write(b"future-section\n .value=keep\n")
+        self.gw.stop()
+        self.gw = Gateway(self, args=("-s",), config_dir=self.dir)
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Other\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Other\n .uid=0x4444\n .typ=dcc\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4444\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4444\n", data)
+        self.assertIn(b"future-section\n .value=keep\n", data)
+
+    def test_overlapping_stream_skips_current_loco(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n .idx=1\n .name=New\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        header = (48).to_bytes(4, "big") + bytes(3)
+        self.gw.bus_send(0x0042634d, header, dlc=7)
+        self.gw.bus_send(0x0042634d, b"[lokomot", dlc=8)
+        self.gw.bus_send(0x0042634d, header, dlc=7)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4004\n .typ=dcc\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .name=New\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .name=Existing\n .uid=0x4001\n", data)
+        self.assertIn(b" .name=New\n", data)
+
+    def test_unsolicited_loco_list_requests_all_loco_configs(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n"
+                    b" .idx=1\n .name=BR 120 TeunHocks\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n")
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"BR 120 T", request + b"eunHocks"])
+        self.stream(b"[lokomotive]\nlok\n .name=BR 120 TeunHocks\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .mfxuid=0x73f6de98\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4002\n", data)
+        self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
+        self.assertIn(b" .name=BR 120 TeunHocks\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_bind_refreshes_existing_loco_and_later_sid(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        request = bytes.fromhex("00404b0f08")
+        for sid in (1, 6):
+            self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de98") + sid.to_bytes(2, "big"), dlc=6)
+            self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+            self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n"
+                        b" .mfxuid=0x73f6de98\n")
+            self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                             [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
+            self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x"
+                        + f"{0x4000 + sid:x}".encode()
+                        + b"\n .mfxuid=0x73f6de98\n .typ=mfx\n")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with open(self.path, "rb") as file:
+                    data = file.read()
+                if (f" .uid=0x{0x4000 + sid:x}\n".encode() in data
+                        and b" .mfxuid=0x73f6de98\n" in data):
+                    break
+                time.sleep(0.01)
+            self.assertIn(f" .uid=0x{0x4000 + sid:x}\n".encode(), data)
+        self.assertEqual(data.count(b" .name=Existing\n"), 1)
+        self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_bind_during_unsolicited_list_waits_for_stream(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        text = b"[lokliste]\n .idx=0\n .name=New\n .uid=0x4006\n .mfxuid=0x73f6de98\n"
+        wire = text.ljust((len(text) + 7) // 8 * 8, b"\0")
+        self.gw.bus_send(0x0042634d, len(text).to_bytes(4, "big")
+                         + crc_ccitt(wire).to_bytes(2, "big") + b"\0", dlc=7)
+        self.gw.bus_send(0x0042634d, wire[:8], dlc=8)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        for i in range(8, len(wire), 8):
+            self.gw.bus_send(0x0042634d, wire[i:i + 8], dlc=8)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_new_bind_during_lokinfo_rejects_stale_sid_and_retries(self):
+        self.start_ms2(5)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980001"), dlc=6)
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        listing = b"[lokliste]\n .idx=0\n .name=Existing\n .mfxuid=0x73f6de98\n"
+        self.stream(listing)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4001\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+        self.stream(listing)
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4006\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4006\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_bind_before_loco_is_listed_waits_for_later_list(self):
+        self.start_ms2(5)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n")
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n .mfxuid=0x73f6de98\n")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .name=New\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4006\n", data)
+
+    def test_bind_rejects_lokinfo_with_different_mfx_uid(self):
+        self.start_ms2(5)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n .mfxuid=0x73f6de98\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f4865b\n .typ=mfx\n")
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
+    def test_unsolicited_list_during_lokinfo_is_not_lost(self):
+        self.start_ms2(5)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n")
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n")
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n .typ=mfx\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .name=New\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4002\n", data)
+        self.assertIn(b" .name=New\n", data)
+
+    def test_recorded_ms2_list_and_interleaved_bind(self):
+        self.gw.bus_send(0x0031bf0b, bytes.fromhex("4d559ade05060033"))
+        for _ in range(2):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n", canid=0x0042bf0b)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        payload = (
+            b"[loklist" b"e]\n     " b" .dv=117" b"0\n      "
+            b" .idx=0\n" b" .llinde" b"x=0\n    " b" .name=2"
+            b"60 417-1" b" DB\n    " b" .crc=90" b"\n       "
+            b" .uid=0x" b"4005\n   " b" .mfxuid" b"=0x73f48"
+            b"65b\n    " b" .idx=1\n" b" .llinde" b"x=1\n    "
+            b" .name=B" b"R 120 Te" b"unHocks\n" b" .crc=25"
+            b"2\n      " b" .uid=0x" b"4006\n   " b" .mfxuid"
+            b"=0x73f6d" b"e98\n    "
+        )
+        self.assertEqual(len(payload), 240)
+        self.assertEqual(crc_ccitt(payload), 0x9af4)
+        self.gw.bus_send(0x0042bf0b, bytes.fromhex("000000f09af43c"), dlc=7)
+        for i in range(0, 23 * 8, 8):
+            self.gw.bus_send(0x0042bf0b, payload[i:i + 8], dlc=8)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        for i in range(23 * 8, len(payload), 8):
+            self.gw.bus_send(0x0042bf0b, payload[i:i + 8], dlc=8)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"260 417-", request + b"1 DB\0\0\0\0"])
+        self.stream(b"[lokomotive]\nlok\n .name=260 417-1 DB\n .uid=0x4005\n"
+                    b" .mfxuid=0x73f4865b\n .typ=mfx\n", canid=0x0042bf0b)
+        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
+                         [request + b"lokinfo\0", request + b"BR 120 T", request + b"eunHocks"])
+        self.stream(b"[lokomotive]\nlok\n .name=BR 120 TeunHocks\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n", canid=0x0042bf0b)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .mfxuid=0x73f6de98\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .name=BR 120 TeunHocks\n", data)
+        self.assertIn(b" .uid=0x4006\n", data)
+        self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_corrupt_unsolicited_list_does_not_trigger_queries(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n", corrupt=True)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
+    def test_only_valid_bind_responses_schedule_a_refresh(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0004434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de9800"), dlc=5)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980000"), dlc=6)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_zero_mfx_uid_does_not_block_unrelated_loco(self):
+        self.start_ms2(5)
+        request = bytes.fromhex("00404b0f08")
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("000000000006"), dlc=6)
+        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4002\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .uid=0x4002\n", data)
+
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeMS2LocoState(LibTestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="can2lan-ms2-state-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        shutil.copytree(CONFIG_DIR, self.dir, dirs_exist_ok=True)
+        self.path = os.path.join(self.dir, "lokomotive.cs2")
+        with open(self.path, "w") as file:
+            file.write("[lokomotive]\nlokomotive\n .name=Existing\n .uid=0x4001\n"
+                       " .typ=dcc\n .icon=old\n")
+        self.core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(self.core)
+        self.addCleanup(native_support.LIB.test_loco_destroy, self.core)
+
+    def handle(self, frame):
+        native_support.LIB.test_loco_handle_can(self.core, frame)
+
+    def stream(self, text):
+        wire = text.ljust((len(text) + 7) // 8 * 8, b"\0")
+        self.handle(bytes.fromhex("0042634d07") + len(text).to_bytes(4, "big")
+                    + crc_ccitt(wire).to_bytes(2, "big") + b"\0\0")
+        for i in range(0, len(wire), 8):
+            self.handle(bytes.fromhex("0042634d08") + wire[i:i + 8])
+
+    def start_info(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        native_support.LIB.test_loco_service(self.core)
+
+    def test_internal_state_changes_and_live_status_does_not_write_file(self):
+        self.start_info()
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=mfx\n"
+                    b" .icon=new\n .dv=3\n .fkt\n ..nr=0\n ..typ=1\n"
+                    b" .mfxAdr\n ..target=2\n")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4002)
+        self.assertEqual(native_support.LIB.test_loco_config_matches(
+            self.core, 0, 3, b"new", 1, 2), 1)
+        with open(self.path, "rb") as file:
+            saved = file.read()
+        self.handle(bytes.fromhex("0009634d060000400200640000"))
+        self.assertEqual(native_support.LIB.test_loco_velocity(self.core, 0), 100)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), saved)
+
+    def test_external_change_does_not_change_live_state_or_file(self):
+        self.start_info()
+        with open(self.path, "ab") as file:
+            file.write(b"# external edit\n")
+        with open(self.path, "rb") as file:
+            external = file.read()
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), external)
+
+    def test_timeout_skips_one_loco_and_continues(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n .idx=1\n .name=New\n")
+        native_support.LIB.test_loco_service(self.core)
+        self.assertEqual(native_support.LIB.test_loco_expire_ms2(self.core), 0)
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4004\n .typ=dcc\n")
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 2)
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
+        self.assertEqual(native_support.LIB.test_loco_name(self.core, 1), b"New")
+
+    def test_single_bind_imports_loco_into_state_and_file(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        self.handle(bytes.fromhex("0005434d0673f6de9800060000"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n .mfxuid=0x73f6de98\n")
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n"
+                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 2)
+        self.assertEqual(native_support.LIB.test_loco_name(self.core, 1), b"New")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 1), 0x4006)
+        with open(self.path, "rb") as file:
+            data = file.read()
+        self.assertIn(b" .name=Existing\n", data)
+        self.assertIn(b" .name=New\n .uid=0x4006\n .mfxuid=0x73f6de98\n", data)
+
+    def test_lokinfo_without_decoder_type_is_not_rejected(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4002)
+
+    def test_incomplete_unsolicited_stream_times_out_and_recovers(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        self.handle(bytes.fromhex("0042634d070000003000000000"))
+        self.handle(bytes.fromhex("0042634d085b6c6f6b6f6d6f74"))
+        self.assertEqual(native_support.LIB.test_loco_expire_ms2(self.core), 0)
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=dcc\n")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4002)
+
+

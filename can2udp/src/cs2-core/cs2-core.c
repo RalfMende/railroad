@@ -55,6 +55,38 @@ static char *CAN_FORMAT_STRG     = "      CAN->   0x%08X R [%d]";
 
 static char *BROADCAST_C0NFIG_UPDATE = "broadcast_update.cs2";
 
+enum cs2_ms2_stage {
+    MS2_WAIT_VERSION, MS2_SEND_LIST, MS2_WAIT_LIST, MS2_SEND_COUNT,
+    MS2_WAIT_COUNT, MS2_SEND_NAMES, MS2_WAIT_NAMES, MS2_SEND_INFO,
+    MS2_WAIT_INFO, MS2_DONE
+};
+
+struct cs2_ms2_bind {
+    uint32_t uid;
+    uint16_t sid;
+    char name[17];
+    int in_flight;
+    int dirty;
+    struct cs2_ms2_bind *next;
+};
+
+struct cs2_ms2_sync {
+    struct cs2_config_data_t rx;
+    enum cs2_ms2_stage stage;
+    uint16_t hash;
+    int modern;
+    unsigned int total, position;
+    char **names;
+    size_t count, index;
+    time_t deadline;
+    struct cs2_ms2_bind *binds;
+    int refresh_pending;
+};
+
+static void cs2_ms2_service(struct cs2_core_t *core);
+static void cs2_ms2_close(struct cs2_core_t *core);
+static int cs2_ms2_frame(struct cs2_core_t *core, unsigned char *frame, uint32_t canid);
+
 /* master mode: interval of the periodic CAN member ping in seconds */
 #define PING_TIME 10
 
@@ -1050,14 +1082,25 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	return -1;
     track_exists = cs2_core_optional_config_exists(track_file);
     cs2_core_optional_config_exists(route_file);
-    if (!core->slave)
-	core->loco_document = cs2_config_document_load(loco_file, "lokomotive");
-    if ((!core->slave && !core->loco_document) || cs2_core_load_locos(core, loco_file) < 0) {
+    core->loco_document = cs2_config_document_load(loco_file, "lokomotive");
+    if (!core->loco_document || cs2_core_load_locos(core, loco_file) < 0) {
 	cs2_core_close(core);
 	return -1;
     }
-    if (core->slave)
+    if (core->slave) {
+	core->ms2_sync = calloc(1, sizeof(*core->ms2_sync));
+	if (!core->ms2_sync) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 sync:", strerror(errno));
+	    cs2_core_close(core);
+	    return -1;
+	}
+	core->ms2_sync->rx.guihash = core->device_hash;
+	if (cs2_core_enqueue_can_frame(core, core->member_ping) < 0) {
+	    cs2_core_close(core);
+	    return -1;
+	}
 	return 0;
+    }
     core->magnet_document = cs2_config_document_load(magnet_file, "artikel");
     if (!core->loco_document || !core->magnet_document ||
 	core->loco_document->count != core->loco_count) {
@@ -1143,6 +1186,7 @@ int cs2_core_handle_event(struct cs2_core_t *core) {
 
 void cs2_core_close(struct cs2_core_t *core) {
     size_t i;
+    cs2_ms2_close(core);
     mfx_close(core);
     cs2_config_stream_close(core);
     cs2_config_request_close(core);
@@ -1427,9 +1471,575 @@ static int cs2_core_enqueue_config_frames(void *arg, int destination,
     return 0;
 }
 
+static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t length,
+			       const char *expected) {
+    struct cs2_core_t parsed = { 0 };
+    struct cs2_core_loco *locos, *incoming;
+    struct cs2_config_document *document;
+    size_t index;
+    int result = -1;
+
+    if (read_loco_memory_pure(text, length, cs2_core_add_loco, &parsed) != 0 ||
+	parsed.loco_count != 1) {
+	syslog(LOG_ERR, "%s: invalid MS2 locomotive data\n", __func__);
+	goto cleanup;
+    }
+    incoming = &parsed.locos[0];
+    if (!incoming->config.name[0] ||
+	(expected && strcmp(incoming->config.name, expected) != 0)) {
+	syslog(LOG_ERR, "%s: MS2 locomotive does not match the request\n", __func__);
+	goto cleanup;
+    }
+    {
+	struct cs2_ms2_bind *bind;
+	for (bind = core->ms2_sync->binds; bind; bind = bind->next) {
+	    if (expected && bind->in_flight && bind->name[0] &&
+		strcmp(bind->name, expected) == 0 &&
+		incoming->config.mfxuid != bind->uid) {
+		syslog(LOG_WARNING, "%s: MS2 locomotive UID does not match the list\n",
+		       __func__);
+		goto cleanup;
+	    }
+	    if (bind->uid == incoming->config.mfxuid &&
+		(bind->uid || (expected && bind->name[0] &&
+			       strcmp(bind->name, expected) == 0)) &&
+		incoming->config.uid != 0x4000U + bind->sid) {
+		syslog(LOG_WARNING, "%s: stale MS2 locomotive SID for UID 0x%08x\n",
+		       __func__, bind->uid);
+		goto cleanup;
+	    }
+	}
+    }
+    for (index = 0; index < core->loco_count; index++)
+	if (strcmp(core->locos[index].config.name, incoming->config.name) == 0)
+	    break;
+    if (index < core->loco_count) {
+	size_t other;
+	for (other = index + 1; other < core->loco_count; other++)
+	    if (strcmp(core->locos[other].config.name, incoming->config.name) == 0) {
+		syslog(LOG_ERR, "%s: ambiguous locomotive name %s\n",
+		       __func__, incoming->config.name);
+		goto cleanup;
+	    }
+    } else if (core->loco_count == SIZE_MAX / sizeof(*core->locos)) {
+	syslog(LOG_ERR, "%s: too many locomotives\n", __func__);
+	goto cleanup;
+    }
+    if (core->loco_document->count != core->loco_count) {
+	syslog(LOG_ERR, "%s: inconsistent locomotive document\n", __func__);
+	goto cleanup;
+    }
+    document = cs2_config_replace_loco(core->loco_document, index, text);
+    if (!document)
+	goto cleanup;
+    if (index == core->loco_count) {
+	locos = realloc(core->locos, (core->loco_count + 1) * sizeof(*locos));
+	if (!locos) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive state:", strerror(errno));
+	    cs2_config_document_free(document);
+	    goto cleanup;
+	}
+	core->locos = locos;
+    }
+    if (cs2_config_write_loco_file(core, document) < 0) {
+	cs2_config_document_free(document);
+	goto cleanup;
+    }
+    if (index < core->loco_count) {
+	incoming->velocity = core->locos[index].velocity;
+	incoming->direction = core->locos[index].direction;
+	if (incoming->function_count < core->locos[index].function_count)
+	    incoming->function_count = core->locos[index].function_count;
+	memcpy(incoming->function_value, core->locos[index].function_value,
+	       sizeof(incoming->function_value));
+	cs2_core_free_loco(&core->locos[index]);
+    } else {
+	core->loco_count++;
+    }
+    core->locos[index] = *incoming;
+    memset(incoming, 0, sizeof(*incoming));
+    cs2_config_document_free(core->loco_document);
+    core->loco_document = document;
+    delete_loco_by_name(core->locos[index].config.name);
+    if (add_loco(&core->locos[index].config) != 0)
+	syslog(LOG_ERR, "%s: can't update legacy locomotive data\n", __func__);
+    {
+	struct cs2_ms2_bind **link = &core->ms2_sync->binds;
+	while (*link) {
+	    struct cs2_ms2_bind *bind = *link;
+	    if (bind->in_flight && !bind->dirty &&
+		bind->uid == core->locos[index].config.mfxuid &&
+		(bind->uid || (bind->name[0] &&
+			       strcmp(bind->name, core->locos[index].config.name) == 0)) &&
+		core->locos[index].config.uid == 0x4000U + bind->sid) {
+		*link = bind->next;
+		free(bind);
+	    } else {
+		link = &bind->next;
+	    }
+	}
+    }
+    result = 0;
+cleanup:
+    if (parsed.locos) {
+	for (index = 0; index < parsed.loco_count; index++)
+	    cs2_core_free_loco(&parsed.locos[index]);
+	free(parsed.locos);
+    }
+    return result;
+}
+
+static void cs2_ms2_clear_names(struct cs2_ms2_sync *sync) {
+    size_t i;
+    for (i = 0; i < sync->count; i++)
+	free(sync->names[i]);
+    free(sync->names);
+    sync->names = NULL;
+    sync->count = sync->index = 0;
+}
+
+static void cs2_ms2_begin_batch(struct cs2_ms2_sync *sync) {
+    struct cs2_ms2_bind *bind;
+    for (bind = sync->binds; bind; bind = bind->next) {
+	bind->in_flight = 1;
+	bind->dirty = 0;
+	bind->name[0] = '\0';
+    }
+    sync->refresh_pending = 0;
+}
+
+static void cs2_ms2_record_bind(struct cs2_ms2_sync *sync, uint32_t uid, uint16_t sid) {
+    struct cs2_ms2_bind *bind;
+    for (bind = sync->binds; bind && bind->uid != uid; bind = bind->next)
+	;
+    if (!bind) {
+	bind = calloc(1, sizeof(*bind));
+	if (!bind) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't record MS2 bind:", strerror(errno));
+	    return;
+	}
+	bind->uid = uid;
+	bind->next = sync->binds;
+	sync->binds = bind;
+    }
+    bind->sid = sid;
+    bind->dirty = 1;
+    sync->refresh_pending = 1;
+}
+
+static void cs2_ms2_next_loco(struct cs2_ms2_sync *sync) {
+    if (sync->index < sync->count)
+	sync->index++;
+    sync->stage = sync->index < sync->count ? MS2_SEND_INFO : MS2_DONE;
+}
+
+static int cs2_ms2_add_name(struct cs2_ms2_sync *sync, const char *name) {
+    char **names, *copy;
+    size_t i, length = strlen(name);
+
+    if (!length)
+	return 0;
+    if (length > 16) {
+	syslog(LOG_ERR, "%s: MS2 locomotive name exceeds 16 bytes\n", __func__);
+	return -1;
+    }
+    for (i = 0; i < sync->count; i++)
+	if (strcmp(sync->names[i], name) == 0)
+	    return 0;
+    copy = strdup(name);
+    if (!copy) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 locomotive name:", strerror(errno));
+	return -1;
+    }
+    names = realloc(sync->names, (sync->count + 1) * sizeof(*names));
+    if (!names) {
+	free(copy);
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 locomotive names:", strerror(errno));
+	return -1;
+    }
+    sync->names = names;
+    sync->names[sync->count++] = copy;
+    return 0;
+}
+
+static int cs2_ms2_list_name(struct cs2_ms2_sync *sync, const char *name,
+			     int has_uid, uint32_t uid) {
+    struct cs2_ms2_bind *bind;
+    if (!name || !*name)
+	return 0;
+    if (strlen(name) > 16)
+	return cs2_ms2_add_name(sync, name);
+    if (has_uid)
+	for (bind = sync->binds; bind; bind = bind->next)
+	    if (bind->in_flight && bind->uid == uid)
+		strcpy(bind->name, name);
+    return cs2_ms2_add_name(sync, name);
+}
+
+static int cs2_ms2_parse_list(struct cs2_ms2_sync *sync, char *text) {
+    char *line, *save = NULL, *name = NULL;
+    uint32_t uid = 0;
+    int header = 0, has_uid = 0;
+
+    for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+	char *end;
+	while (*line == ' ' || *line == '\t' || *line == '\r')
+	    line++;
+	end = line + strlen(line);
+	while (end > line && end[-1] == '\r')
+	    *--end = '\0';
+	if (strcmp(line, "[lokliste]") == 0) {
+	    header = 1;
+	} else if (strncmp(line, ".idx=", 5) == 0 ||
+		   (name && strncmp(line, ".name=", 6) == 0)) {
+	    if (cs2_ms2_list_name(sync, name, has_uid, uid) < 0)
+		return -1;
+	    name = NULL;
+	    has_uid = 0;
+	    if (strncmp(line, ".name=", 6) == 0)
+		name = line + 6;
+	} else if (strncmp(line, ".name=", 6) == 0) {
+	    name = line + 6;
+	} else if (strncmp(line, ".mfxuid=", 8) == 0) {
+	    char *tail;
+	    unsigned long value;
+	    errno = 0;
+	    value = strtoul(line + 8, &tail, 16);
+	    if (line[8] == '-' || line[8] == '+' || errno || tail == line + 8 ||
+		*tail || value > UINT32_MAX || has_uid) {
+		syslog(LOG_ERR, "%s: invalid MS2 mfx UID\n", __func__);
+		return -1;
+	    }
+	    uid = (uint32_t)value;
+	    has_uid = 1;
+	}
+    }
+    if (!header || cs2_ms2_list_name(sync, name, has_uid, uid) < 0) {
+	syslog(LOG_ERR, "%s: invalid MS2 locomotive list\n", __func__);
+	return -1;
+    }
+    return 0;
+}
+
+static int cs2_ms2_parse_names(struct cs2_ms2_sync *sync, char *text, int need_count) {
+    char *line, *save = NULL;
+    int header = 0, count_found = 0;
+
+    for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+	char *end;
+	while (*line == ' ' || *line == '\t' || *line == '\r')
+	    line++;
+	end = line + strlen(line);
+	while (end > line && end[-1] == '\r')
+	    *--end = '\0';
+	if (strcmp(line, sync->modern ? "[lokliste]" : "[lokomotive]") == 0)
+	    header = 1;
+	else if (!need_count && strncmp(line, ".name=", 6) == 0) {
+	    if (cs2_ms2_add_name(sync, line + 6) < 0)
+		return -1;
+	} else if (need_count && strncmp(line, ".wert=", 6) == 0) {
+	    unsigned long total;
+	    char *tail;
+	    errno = 0;
+	    total = strtoul(line + 6, &tail, 10);
+	    if (errno || tail == line + 6 || *tail || total > 100) {
+		syslog(LOG_ERR, "%s: invalid MS2 locomotive count\n", __func__);
+		return -1;
+	    }
+	    sync->total = total;
+	    count_found = 1;
+	}
+    }
+    if (!header || (need_count && !count_found)) {
+	syslog(LOG_ERR, "%s: invalid MS2 locomotive list\n", __func__);
+	return -1;
+    }
+    return 0;
+}
+
+static size_t cs2_ms2_unpack(char *text, size_t length) {
+    size_t input = 0, output = 0;
+
+    while (input < length) {
+	char byte = text[input++];
+	text[output++] = byte;
+	if (byte == '\n' && input % 8) {
+	    size_t end = (input + 7) & ~(size_t)7;
+	    size_t i;
+	    if (end > length)
+		end = length;
+	    for (i = input; i < end && text[i] == ' '; i++)
+		;
+	    if (i == end)
+		input = end;
+	}
+    }
+    text[output] = '\0';
+    return output;
+}
+
+static int cs2_ms2_complete(struct cs2_config_data_t *rx, cs2_config_send_fn send, void *arg) {
+    struct cs2_core_t *core = arg;
+    struct cs2_ms2_sync *sync = core->ms2_sync;
+    char *text;
+    size_t length = rx->decoded_size;
+    int valid;
+
+    (void)send;
+    text = malloc(length + 1);
+    if (!text) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 config:", strerror(errno));
+	goto failed;
+    }
+    memcpy(text, rx->decoded_data, length);
+    text[length] = '\0';
+    if (memchr(text, '\0', length)) {
+	syslog(LOG_ERR, "%s: NUL in MS2 config data\n", __func__);
+	free(text);
+	goto failed;
+    }
+    length = cs2_ms2_unpack(text, length);
+    if (strncmp(text, "[lokliste]", 10) == 0 && sync->stage != MS2_WAIT_LIST) {
+	if (sync->stage == MS2_DONE || sync->stage == MS2_SEND_LIST) {
+	    cs2_ms2_clear_names(sync);
+	    cs2_ms2_begin_batch(sync);
+	    valid = cs2_ms2_parse_list(sync, text) == 0;
+	    sync->stage = valid && sync->count ? MS2_SEND_INFO : MS2_DONE;
+	} else {
+	    sync->refresh_pending = 1;
+	    valid = 1;
+	}
+    } else if (sync->stage == MS2_WAIT_INFO || sync->stage == MS2_DONE) {
+	const char *expected = sync->stage == MS2_WAIT_INFO ? sync->names[sync->index] : NULL;
+	valid = strncmp(text, "[lokomotive]", 12) == 0 &&
+	    cs2_ms2_import_loco(core, text, length, expected) == 0;
+	if (!valid)
+	    syslog(LOG_ERR, "%s: ignoring invalid MS2 locomotive stream\n", __func__);
+	if (sync->stage == MS2_WAIT_INFO)
+	    cs2_ms2_next_loco(sync);
+    } else {
+	valid = (sync->stage == MS2_WAIT_LIST ?
+		 cs2_ms2_parse_list(sync, text) :
+		 cs2_ms2_parse_names(sync, text, sync->stage == MS2_WAIT_COUNT)) == 0;
+	if (!valid) {
+	    sync->stage = MS2_DONE;
+	} else if (sync->stage == MS2_WAIT_COUNT) {
+	    sync->stage = sync->total ? MS2_SEND_NAMES : MS2_DONE;
+	} else if (sync->stage == MS2_WAIT_NAMES) {
+	    sync->position += sync->position == 0 ? 1 : 2;
+	    sync->stage = sync->position < sync->total ? MS2_SEND_NAMES :
+		(sync->count ? MS2_SEND_INFO : MS2_DONE);
+	} else {
+	    sync->stage = sync->count ? MS2_SEND_INFO : MS2_DONE;
+	}
+    }
+    free(text);
+    return valid;
+failed:
+    if (sync->stage == MS2_WAIT_INFO)
+	cs2_ms2_next_loco(sync);
+    else
+	sync->stage = MS2_DONE;
+    return 0;
+}
+
+static int cs2_ms2_failed(struct cs2_config_data_t *rx, cs2_config_send_fn send, void *arg) {
+    struct cs2_ms2_sync *sync = ((struct cs2_core_t *)arg)->ms2_sync;
+    (void)rx;
+    (void)send;
+    syslog(LOG_ERR, "%s: invalid MS2 config stream\n", __func__);
+    if (sync->stage == MS2_WAIT_INFO)
+	cs2_ms2_next_loco(sync);
+    else
+	sync->stage = MS2_DONE;
+    return 0;
+}
+
+static void cs2_ms2_service(struct cs2_core_t *core) {
+    struct cs2_ms2_sync *sync = core->ms2_sync;
+    unsigned char frame[CAN_ENCAP_SIZE];
+    struct timespec now;
+    int frames, i;
+
+    if (!sync)
+	return;
+    if (sync->deadline) {
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 sync clock:", strerror(errno));
+	    sync->stage = MS2_DONE;
+	    sync->deadline = 0;
+	    return;
+	}
+	if (now.tv_sec >= sync->deadline) {
+	    syslog(LOG_ERR, "%s: MS2 config response timed out\n", __func__);
+	    free(sync->rx.stream_data);
+	    sync->rx.stream_data = NULL;
+	    free(sync->rx.decoded_data);
+	    sync->rx.decoded_data = NULL;
+	    sync->rx.start = sync->rx.stream = 0;
+	    sync->deadline = 0;
+	    if (sync->stage == MS2_WAIT_INFO)
+		cs2_ms2_next_loco(sync);
+	    else
+		sync->stage = MS2_DONE;
+	}
+    }
+    if (sync->rx.start || sync->rx.stream)
+	return;
+    if (sync->stage == MS2_DONE) {
+	struct cs2_ms2_bind *bind;
+	for (bind = sync->binds; bind; bind = bind->next) {
+	    if (bind->in_flight && !bind->dirty)
+		syslog(LOG_WARNING, "%s: MS2 locomotive UID 0x%08x SID %u not synchronized\n",
+		       __func__, bind->uid, bind->sid);
+	    bind->in_flight = 0;
+	}
+    }
+    if (sync->stage == MS2_DONE && sync->refresh_pending) {
+	cs2_ms2_clear_names(sync);
+	sync->total = sync->position = 0;
+	sync->stage = sync->modern ? MS2_SEND_LIST : MS2_SEND_COUNT;
+    }
+    switch (sync->stage) {
+    case MS2_SEND_LIST: frames = 1; break;
+    case MS2_SEND_COUNT:
+    case MS2_SEND_NAMES: frames = 2; break;
+    case MS2_SEND_INFO: frames = 3; break;
+    default: return;
+    }
+    if (core->io.can_free(core->io.arg) < frames)
+	return;
+    for (i = 0; i < frames; i++) {
+	cs2_frame_init(frame, CS2_CMD_CONFIG_REQUEST, 0, core->device_hash, 8);
+	if (sync->stage == MS2_SEND_LIST)
+	    memcpy(frame + 5, "lokliste", 8);
+	else if (sync->stage == MS2_SEND_INFO) {
+	    if (i == 0)
+		memcpy(frame + 5, "lokinfo", 7);
+	    else {
+		const char *name = sync->names[sync->index];
+		size_t length = strlen(name), offset = (i - 1) * 8;
+		if (length > offset)
+		    memcpy(frame + 5, name + offset, length - offset > 8 ? 8 : length - offset);
+	    }
+	} else if (i == 0)
+	    memcpy(frame + 5, "loknamen", 8);
+	else if (sync->stage == MS2_SEND_COUNT)
+	    memcpy(frame + 5, "0 0", 3);
+	else
+	    snprintf((char *)frame + 5, 8, "%u %u", sync->position,
+		     sync->position == 0 ? 1 : 2);
+	if (cs2_core_enqueue_can_frame(core, frame) < 0) {
+	    sync->stage = MS2_DONE;
+	    return;
+	}
+    }
+    if (sync->stage == MS2_SEND_LIST || sync->stage == MS2_SEND_COUNT)
+	cs2_ms2_begin_batch(sync);
+    switch (sync->stage) {
+    case MS2_SEND_LIST: sync->stage = MS2_WAIT_LIST; break;
+    case MS2_SEND_COUNT: sync->stage = MS2_WAIT_COUNT; break;
+    case MS2_SEND_NAMES: sync->stage = MS2_WAIT_NAMES; break;
+    case MS2_SEND_INFO: sync->stage = MS2_WAIT_INFO; break;
+    default: break;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 sync clock:", strerror(errno));
+	sync->stage = MS2_DONE;
+	return;
+    }
+    /* clone-ms2-loco uses a 60-second watchdog for the complete transaction. */
+    sync->deadline = now.tv_sec + 60;
+}
+
+static int cs2_ms2_frame(struct cs2_core_t *core, unsigned char *frame, uint32_t canid) {
+    struct cs2_ms2_sync *sync = core->ms2_sync;
+    uint16_t hash = canid & CS2_CAN_HASH_MASK;
+    unsigned int header = canid & CS2_CAN_ID_HEADER_MASK;
+
+    if (!sync)
+	return 0;
+    if (header == (CS2_CAN_COMMAND_ID(CS2_CMD_MFX_BIND) | CS2_CAN_RESPONSE_BIT) &&
+	frame[4] == 6) {
+	uint32_t uid;
+	uint16_t sid = ((uint16_t)frame[9] << 8) | frame[10];
+	memcpy(&uid, &frame[5], sizeof(uid));
+	if (sid > 0 && sid <= 0x3fff)
+	    cs2_ms2_record_bind(sync, ntohl(uid), sid);
+	return 0;
+    }
+    if (header == CS2_CAN_PING_RESPONSE && frame[4] == 8 &&
+	frame[11] == 0 && frame[12] >= 0x30 && frame[12] <= 0x3f &&
+	sync->stage == MS2_WAIT_VERSION) {
+	sync->hash = hash;
+	sync->modern = frame[9] >= 3;
+	sync->stage = sync->modern ? MS2_SEND_LIST : MS2_SEND_COUNT;
+    } else if (header == CS2_CAN_COMMAND_ID(CS2_CMD_BOOTLOADER_CAN_BOUND) &&
+	       frame[4] == 5 && frame[9] == 0x11 && sync->stage == MS2_WAIT_VERSION) {
+	if (cs2_core_enqueue_can_frame(core, core->member_ping) < 0)
+	    syslog(LOG_ERR, "%s: can't discover MS2 after CAN boot\n", __func__);
+    } else if (header == CS2_CAN_CONFIG_STREAM && sync->stage != MS2_WAIT_VERSION) {
+	if (frame[4] == 7) {
+	    if (hash != sync->hash && !(hash == 0 && sync->stage != MS2_DONE))
+		return 0;
+	} else if (frame[4] == 6) {
+	    if (hash != core->device_hash || sync->stage == MS2_DONE)
+		return 0;
+	} else if (!(sync->rx.start || sync->rx.stream) || hash != sync->rx.stream_hash) {
+	    return 0;
+	}
+	if ((frame[4] == 6 || frame[4] == 7) && (sync->rx.start || sync->rx.stream)) {
+	    syslog(LOG_ERR, "%s: overlapping MS2 config streams\n", __func__);
+	    free(sync->rx.stream_data);
+	    sync->rx.stream_data = NULL;
+	    sync->rx.start = sync->rx.stream = 0;
+	    sync->deadline = 0;
+	    cs2_ms2_failed(&sync->rx, cs2_core_enqueue_config_frames, core);
+	    return 1;
+	}
+	cs2_config_reassemble(&sync->rx, frame, CS2_CONFIG_ENCODING_RAW,
+			      cs2_core_enqueue_config_frames, core,
+			      cs2_ms2_complete, cs2_ms2_failed);
+	if (!(sync->rx.start || sync->rx.stream)) {
+	    if (sync->stage != MS2_WAIT_LIST && sync->stage != MS2_WAIT_COUNT &&
+		sync->stage != MS2_WAIT_NAMES && sync->stage != MS2_WAIT_INFO)
+		sync->deadline = 0;
+	} else if (!sync->deadline) {
+	    struct timespec now;
+	    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+		fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 sync clock:", strerror(errno));
+		free(sync->rx.stream_data);
+		sync->rx.stream_data = NULL;
+		sync->rx.start = sync->rx.stream = 0;
+	    } else {
+		sync->deadline = now.tv_sec + 60;
+	    }
+	}
+	return 1;
+    }
+    return 0;
+}
+
+static void cs2_ms2_close(struct cs2_core_t *core) {
+    struct cs2_ms2_sync *sync = core->ms2_sync;
+    struct cs2_ms2_bind *bind, *next;
+    if (!sync)
+	return;
+    cs2_ms2_clear_names(sync);
+    for (bind = sync->binds; bind; bind = next) {
+	next = bind->next;
+	free(bind);
+    }
+    free(sync->rx.stream_data);
+    free(sync->rx.decoded_data);
+    free(sync);
+    core->ms2_sync = NULL;
+}
+
 void cs2_core_service(struct cs2_core_t *core) {
     mfx_service(core);
     cs2_config_stream_service(core);
+    cs2_ms2_service(core);
 }
 
 /* Process a received CAN frame; network transport and forwarding belong to the gateway. */
@@ -1441,6 +2051,11 @@ void cs2_core_handle_frame(struct cs2_core_t *core, unsigned char *netframe) {
 
     memcpy(&canid, netframe, 4);
     canid = ntohl(canid);
+
+    if (core->slave) {
+	if (cs2_ms2_frame(core, netframe, canid))
+	    return;
+    }
 
     if (!core->slave && (canid & CS2_CAN_COMMAND_RESPONSE_MASK) == CS2_CAN_CONFIG_REQUEST &&
 	netframe[4] == 8) {

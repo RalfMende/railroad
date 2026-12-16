@@ -228,8 +228,15 @@ void shrink_loco_list(char *name) {
 void delete_loco_by_name(char *name) {
     struct loco_data_t *l;
     HASH_FIND_STR(loco_data, name, l);
-    if (l)
+    if (l) {
 	HASH_DEL(loco_data, l);
+	free(l->name);
+	free(l->surname);
+	free(l->icon);
+	free(l->type);
+	free(l->mfxAdr);
+	free(l);
+    }
 }
 
 void delete_all_loco_names(void) {
@@ -775,7 +782,8 @@ void read_track_pages(char *dir) {
 }
 
 static int read_loco_data_internal(char *config_file, int config_type, FILE *input,
-				   int (*callback)(const struct loco_data_t *, void *), void *arg) {
+				   int (*callback)(const struct loco_data_t *, void *), void *arg,
+				   int update_legacy) {
     int l0_token_n, l1_token_n, l2_token_n, loco_complete;
     int result = EXIT_SUCCESS, blocks_seen = 0;
     FILE *fp = input;
@@ -850,7 +858,7 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 			result = EXIT_FAILURE;
 			goto cleanup;
 		    }
-		    if (add_loco(loco) != 0 && callback) {
+		    if (update_legacy && add_loco(loco) != 0 && callback) {
 			result = EXIT_FAILURE;
 			goto cleanup;
 		    }
@@ -1196,7 +1204,7 @@ next_loco_line:
 	result = EXIT_FAILURE;
 	goto cleanup;
     }
-    if (loco->name && add_loco(loco) != 0 && callback)
+    if (update_legacy && loco->name && add_loco(loco) != 0 && callback)
 	result = EXIT_FAILURE;
 cleanup:
     if (name)
@@ -1216,7 +1224,7 @@ cleanup:
 
 int read_loco_data_with_callback(char *config_file, int config_type,
 				 int (*callback)(const struct loco_data_t *, void *), void *arg) {
-    return read_loco_data_internal(config_file, config_type, NULL, callback, arg);
+    return read_loco_data_internal(config_file, config_type, NULL, callback, arg, 1);
 }
 
 int read_loco_memory_with_callback(const char *data, size_t length,
@@ -1226,7 +1234,17 @@ int read_loco_memory_with_callback(const char *data, size_t length,
 	fprintf(stderr, "%s: can't open locomotive snapshot: %s\n", __func__, strerror(errno));
 	return EXIT_FAILURE;
     }
-    return read_loco_data_internal(NULL, CONFIG_FILE, input, callback, arg);
+    return read_loco_data_internal(NULL, CONFIG_FILE, input, callback, arg, 1);
+}
+
+int read_loco_memory_pure(const char *data, size_t length,
+			  int (*callback)(const struct loco_data_t *, void *), void *arg) {
+    FILE *input = fmemopen((void *)data, length, "r");
+    if (!input) {
+	fprintf(stderr, "%s: can't open locomotive snapshot: %s\n", __func__, strerror(errno));
+	return EXIT_FAILURE;
+    }
+    return read_loco_data_internal(NULL, CONFIG_FILE, input, callback, arg, 0);
 }
 
 int read_loco_data(char *config_file, int config_type) {

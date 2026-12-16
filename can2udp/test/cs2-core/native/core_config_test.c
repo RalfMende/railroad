@@ -225,3 +225,17 @@ void test_loco_handle_can(struct test_loco_core *test, unsigned char *frame) {
 void test_loco_handle_udp(struct test_loco_core *test, unsigned char *frame) {
     cs2_core_handle_frame(&test->core, frame);
 }
+
+void test_loco_service(struct test_loco_core *test) {
+    cs2_core_service(&test->core);
+}
+
+int test_loco_expire_ms2(struct test_loco_core *test) {
+    struct timespec now;
+    if (!test->core.ms2_sync || !test->core.ms2_sync->deadline ||
+	clock_gettime(CLOCK_MONOTONIC, &now) < 0 || now.tv_sec < 2)
+	return -1;
+    test->core.ms2_sync->deadline = now.tv_sec - 1;
+    cs2_core_service(&test->core);
+    return 0;
+}

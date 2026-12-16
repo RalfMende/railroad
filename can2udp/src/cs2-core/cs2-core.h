@@ -14,8 +14,8 @@
  * The core contains the CS2 protocol logic and communicates only in CAN
  * frames. The gateway (gateway.c) owns CAN, UDP and TCP transport and routes
  * frames between them.
- * In master mode cs2_core_init() sends the 60113 start
- * sequence and arms the periodic CAN member ping timer.
+ * In master mode cs2_core_init() sends the 60113 start sequence and arms the
+ * periodic CAN member ping timer. Slave mode sends one discovery ping.
  */
 
 #ifndef _CS2_CORE_H_
@@ -50,6 +50,7 @@ struct cs2_config_request;
 struct cs2_config_stream;
 struct cs2_mfx_state;
 struct cs2_config_document;
+struct cs2_ms2_sync;
 
 struct cs2_core_t {
     struct cs2_config_data_t cfg;	/* config clone/stream state */
@@ -70,6 +71,7 @@ struct cs2_core_t {
     struct cs2_config_request *config_requests;
     struct cs2_config_stream *config_streams;
     struct cs2_mfx_state *mfx;
+    struct cs2_ms2_sync *ms2_sync;
     uint32_t device_uid;
     uint16_t device_hash;
     uint16_t mfx_session;		/* master session.id; not sent to GFP at startup */
@@ -85,8 +87,8 @@ struct cs2_core_t {
 
 /* initialize the core context and local CS2 config data; call after parsing options and preparing gateway I/O.
    config_dir is normalized in place. The context must be zero-initialized by the caller. In master mode the
-   60113 start sequence is sent first and the periodic CAN member ping timer is armed. Returns -1 on path or
-   config-read, start-frame or timer errors. */
+   60113 start sequence is sent first and the periodic CAN member ping timer is armed. In slave mode a
+   single discovery ping starts the MS2 locomotive import. Returns -1 on path, config-read or I/O errors. */
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir);
 /* dispatch a ready core event descriptor */
 int cs2_core_handle_event(struct cs2_core_t *core);

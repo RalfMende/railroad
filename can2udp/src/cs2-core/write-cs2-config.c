@@ -371,6 +371,94 @@ struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_docum
     return cs2_config_document_create(data, length, "lokomotive");
 }
 
+struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_document *document,
+						     size_t index, const char *info) {
+    char *data = NULL;
+    const char *line, *next;
+    size_t length = 0, start, end;
+    FILE *output;
+    int failed, in_loco = 0;
+
+    if (index > document->count) {
+	syslog(LOG_ERR, "%s: invalid locomotive index\n", __func__);
+	return NULL;
+    }
+    start = index == document->count ? document->length : document->records[index].start;
+    end = index == document->count ? document->length : document->records[index].end;
+    if (index < document->count) {
+	size_t pos = start;
+	while (pos < end && document->data[pos] != '\n')
+	    pos++;
+	if (pos < end)
+	    pos++;
+	while (pos < end) {
+	    size_t line_start = pos;
+	    while (pos < end && document->data[pos] != '\n')
+		pos++;
+	    if (document->data[line_start] != ' ' && document->data[line_start] != '\t' &&
+		document->data[line_start] != '.' && document->data[line_start] != '\r' &&
+		document->data[line_start] != '\n') {
+		end = line_start;
+		break;
+	    }
+	    if (pos < end)
+		pos++;
+	}
+    }
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't build locomotive configuration:", strerror(errno));
+	return NULL;
+    }
+    failed = fwrite(document->data, 1, start, output) != start;
+    if (!failed && start && document->data[start - 1] != '\n' &&
+	fputc('\n', output) == EOF)
+	failed = 1;
+    for (line = info; *line && !failed; line = next) {
+	const char *content = line;
+	size_t n;
+	next = strchr(line, '\n');
+	if (next)
+	    n = next++ - line;
+	else {
+	    n = strlen(line);
+	    next = line + n;
+	}
+	while (n && line[n - 1] == '\r')
+	    n--;
+	while ((size_t)(content - line) < n && (*content == ' ' || *content == '\t'))
+	    content++;
+	if (!in_loco && ((n - (content - line) == 3 && memcmp(content, "lok", 3) == 0) ||
+			 (n - (content - line) == 10 && memcmp(content, "lokomotive", 10) == 0))) {
+	    in_loco = 1;
+	    failed = fputs("lokomotive\n", output) == EOF;
+	} else if (in_loco) {
+	    size_t content_length = n - (content - line);
+	    if (content_length == 4 && memcmp(content, ".fkt", 4) == 0)
+		failed = fputs(" .funktionen\n", output) == EOF;
+	    else if (content_length == 5 && memcmp(content, ".fkt2", 5) == 0)
+		failed = fputs(" .funktionen_2\n", output) == EOF;
+	    else if (fwrite(line, 1, n, output) != n || fputc('\n', output) == EOF)
+		failed = 1;
+	}
+    }
+    if (!in_loco)
+	failed = 1;
+    if (!failed && fwrite(document->data + end, 1, document->length - end, output) !=
+		    document->length - end)
+	failed = 1;
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	free(data);
+	syslog(LOG_ERR, "%s: can't build locomotive configuration\n", __func__);
+	return NULL;
+    }
+    return cs2_config_document_create(data, length, "lokomotive");
+}
+
 int cs2_config_write_loco_file(struct cs2_core_t *core,
 			       const struct cs2_config_document *document) {
     char filename[MAXLINE], temporary[MAXLINE], buffer[8192];

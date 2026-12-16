@@ -162,6 +162,8 @@ def load_lib():
         ("test_loco_session", [c_void_p], ctypes.c_uint),
         ("test_loco_handle_can", [c_void_p, c_char_p], None),
         ("test_loco_handle_udp", [c_void_p, c_char_p], None),
+        ("test_loco_service", [c_void_p], None),
+        ("test_loco_expire_ms2", [c_void_p], c_int),
     ]:
         func = getattr(LIB, name)
         func.argtypes = argtypes
@@ -298,7 +300,7 @@ class Gateway:
     """The real can2lan binary, with the test acting as CAN bus, UDP peer and TCP client."""
 
     def __init__(self, test, args=(), sndbuf=4096, config_dir=CONFIG_DIR, ports=None,
-                 start_frame=M_GLEISBOX_ALL_PROTO_ENABLE):
+                 start_frame=M_GLEISBOX_ALL_PROTO_ENABLE, consume_slave_ping=True):
         self.test = test
         self.ports = dict(ports) if ports is not None else {}
         if ports is None:
@@ -328,6 +330,9 @@ class Gateway:
         self._wait_until_listening()
         if "-s" not in args:
             test.assertEqual(self.udp_recv(), start_frame)
+        elif consume_slave_ping:
+            test.assertEqual(self.bus_recv_packet(), M_SOFTWARE_VERSION_REQUEST_MEMBER_PING)
+            test.assertEqual(self.udp_recv(), M_SOFTWARE_VERSION_REQUEST_MEMBER_PING)
 
     def _wait_until_listening(self):
         deadline = time.monotonic() + 5
