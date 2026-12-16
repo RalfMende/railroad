@@ -340,6 +340,72 @@ class TestNativeLocoState(LocoStateFixture, LibTestCase):
         finally:
             native_support.LIB.test_loco_destroy(core)
 
+    def test_mfx_functions_without_numbers_reset_for_each_locomotive(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=First\n .uid=0x4005\n"
+                     " .adresse=0x3c\n .typ=mfx\n"
+                     " .funktionen\n ..typ=1\n .funktionen\n ..typ=5\n"
+                     " .funktionen_2\n ..typ2=18\n .mfxAdr\n ..name=3\n"
+                     "lokomotive\n .name=Second\n .uid=0x4006\n .typ=mfx\n"
+                     " .funktionen\n ..typ=8\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            fields = (ctypes.c_uint * 9)()
+            native_support.LIB.test_loco_standard_fields(core, 0, fields)
+            self.assertEqual(list(fields)[:2], [5, 5])
+            self.assertEqual([native_support.LIB.test_loco_function_type(core, 0, n)
+                              for n in (0, 1, 16)], [1, 5, 18])
+            self.assertEqual(native_support.LIB.test_loco_function_type(core, 1, 0), 8)
+            self.assertEqual(native_support.LIB.test_loco_mfx_name_address(core, 0), 3)
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    def test_mfx_address_and_sid_use_only_valid_mfx_uid(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=First\n .uid=0x4005\n"
+                     " .adresse=0x3c\n .typ=mfx\n"
+                     "lokomotive\n .name=Second\n .uid=0x4006\n .typ=mfx\n .sid=0x9\n"
+                     "lokomotive\n .name=Third\n .uid=0xc006\n .typ=mfx\n"
+                     " .adresse=0x3c\n .sid=0x9\n"
+                     "lokomotive\n .name=Fourth\n .uid=0x7fff\n .typ=mfx\n"
+                     " .adresse=0x1\n .sid=0x1\n"
+                     "lokomotive\n .name=Fifth\n .uid=0xc006\n .typ=dcc\n"
+                     " .adresse=0x3c\n .sid=0x9\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            fields = (ctypes.c_uint * 9)()
+            values = []
+            for i in range(5):
+                native_support.LIB.test_loco_standard_fields(core, i, fields)
+                values.append(list(fields)[:2])
+            self.assertEqual(values, [[5, 5], [6, 6], [0x3c, 9],
+                                      [0x3fff, 0x3fff], [0x3c, 9]])
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
+    def test_invalid_mfx_uid_is_not_normalized_on_load(self):
+        for uid in ("0x100004005", "0x", "0x4005\n .uid=0x4006"):
+            with self.subTest(uid=uid):
+                with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+                    fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=%s\n"
+                             " .typ=mfx\n .adresse=0x3c\n" % uid)
+                with quiet_stderr():
+                    self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 1))
+
+    def test_explicit_extended_function_number_is_respected(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=First\n .uid=0x4005\n"
+                     " .typ=mfx\n .funktionen_2\n ..nr2=31\n ..typ2=18\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            self.assertEqual(native_support.LIB.test_loco_function_type(core, 0, 31), 18)
+            self.assertEqual(native_support.LIB.test_loco_function_type(core, 0, 16), 0)
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
     def test_leading_whitespace_before_sections_and_fields_is_ignored(self):
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n\t .name=First\n\t .uid=0x4001\n"
@@ -354,6 +420,14 @@ class TestNativeLocoState(LocoStateFixture, LibTestCase):
                              [0x4001, 0x4002])
         finally:
             native_support.LIB.test_loco_destroy(core)
+
+    def test_invalid_function_duration_is_rejected(self):
+        for duration in ("-2", "not-a-number", "2147483648"):
+            with self.subTest(duration=duration):
+                with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+                    fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=0x4001\n"
+                             " .typ=mfx\n .funktionen\n ..nr=0\n ..dauer=%s\n" % duration)
+                self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 1))
 
     def test_specification_fields_and_first_and_last_functions(self):
         # CS2 CAN protocol 2.0, chapter 8: locomotive fields and functions 0..15.

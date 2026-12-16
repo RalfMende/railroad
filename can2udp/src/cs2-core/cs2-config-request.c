@@ -117,6 +117,134 @@ static int cs2_core_serialize_status(struct cs2_core_t *core, const char *name,
     return 0;
 }
 
+static int cs2_core_loco_field_matches(const char *value, const char *line_end,
+					unsigned int expected, int base) {
+    char *end;
+    unsigned long parsed;
+
+    if (value == line_end || *value == '-' || *value == '+')
+	return 0;
+    errno = 0;
+    parsed = strtoul(value, &end, base);
+    if (errno || end == value || parsed != expected)
+	return 0;
+    while (end < line_end && (*end == ' ' || *end == '\t' || *end == '\r'))
+	end++;
+    return end == line_end;
+}
+
+static int cs2_core_serialize_locos(struct cs2_core_t *core,
+				    struct cs2_config_document *document) {
+    const struct cs2_config_document *source = core->loco_document;
+    FILE *output;
+    size_t i, pos = 0;
+    int failed = 0;
+
+    if (source->count != core->loco_count) {
+	syslog(LOG_ERR, "%s: inconsistent locomotive document\n", __func__);
+	return -1;
+    }
+    output = open_memstream(&document->data, &document->length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate locomotive stream:", strerror(errno));
+	return -1;
+    }
+    for (i = 0; i < source->count && !failed; i++) {
+	size_t start = source->records[i].start, end = source->records[i].end;
+	size_t header_end, scan, record_end;
+	unsigned int address;
+	int has_address = 0, has_sid = 0;
+
+	if (fwrite(source->data + pos, 1, start - pos, output) != start - pos) {
+	    failed = 1;
+	    break;
+	}
+	if (!cs2_mfx_loco_address(&core->locos[i].config, &address)) {
+	    failed = fwrite(source->data + start, 1, end - start, output) != end - start;
+	    pos = end;
+	    continue;
+	}
+	header_end = start;
+	while (header_end < end && source->data[header_end] != '\n')
+	    header_end++;
+	if (header_end < end)
+	    header_end++;
+	record_end = header_end;
+	while (record_end < end) {
+	    size_t line = record_end, content = line;
+	    while (record_end < end && source->data[record_end] != '\n')
+		record_end++;
+	    while (content < record_end &&
+		   (source->data[content] == ' ' || source->data[content] == '\t'))
+		content++;
+	    if (content < record_end && source->data[content] != '.' &&
+		source->data[content] != '\r') {
+		record_end = line;
+		break;
+	    }
+	    if (record_end - content >= 9 &&
+		memcmp(source->data + content, ".adresse=", 9) == 0)
+		has_address = 1;
+	    if (record_end - content >= 5 &&
+		memcmp(source->data + content, ".sid=", 5) == 0)
+		has_sid = 1;
+	    if (record_end < end)
+		record_end++;
+	}
+	failed = fwrite(source->data + start, 1, header_end - start, output) != header_end - start;
+	if (!failed && !has_address)
+	    failed = fprintf(output, " .adresse=0x%x\n", address) < 0;
+	if (!failed && !has_sid)
+	    failed = fprintf(output, " .sid=0x%x\n", address) < 0;
+	for (scan = header_end; scan < record_end && !failed;) {
+	    size_t line = scan, content = line, line_end;
+	    while (scan < record_end && source->data[scan] != '\n')
+		scan++;
+	    line_end = scan;
+	    if (scan < record_end)
+		scan++;
+	    while (content < line_end &&
+		   (source->data[content] == ' ' || source->data[content] == '\t'))
+		content++;
+	    if (line_end - content >= 9 &&
+		memcmp(source->data + content, ".adresse=", 9) == 0) {
+		if (cs2_core_loco_field_matches(source->data + content + 9,
+						source->data + line_end, address, 0))
+		    failed = fwrite(source->data + line, 1, scan - line, output) != scan - line;
+		else
+		    failed = fprintf(output, " .adresse=0x%x\n", address) < 0;
+	    }
+	    else if (line_end - content >= 5 &&
+		     memcmp(source->data + content, ".sid=", 5) == 0) {
+		if (cs2_core_loco_field_matches(source->data + content + 5,
+						source->data + line_end, address, 16))
+		    failed = fwrite(source->data + line, 1, scan - line, output) != scan - line;
+		else
+		    failed = fprintf(output, " .sid=0x%x\n", address) < 0;
+	    }
+	    else
+		failed = fwrite(source->data + line, 1, scan - line, output) != scan - line;
+	}
+	if (!failed)
+	    failed = fwrite(source->data + record_end, 1, end - record_end, output) != end - record_end;
+	pos = end;
+    }
+    if (!failed)
+	failed = fwrite(source->data + pos, 1, source->length - pos, output) != source->length - pos;
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	free(document->data);
+	document->data = NULL;
+	document->length = 0;
+	syslog(LOG_ERR, "%s: can't serialize locomotive stream\n", __func__);
+	return -1;
+    }
+    return 0;
+}
+
 static void cs2_core_send_config(struct cs2_core_t *core, char *name, uint32_t canid) {
     const struct cs2_config_document *document = NULL;
     struct cs2_config_document status_document = { 0 };
@@ -129,9 +257,11 @@ static void cs2_core_send_config(struct cs2_core_t *core, char *name, uint32_t c
 	strcmp(name, "gleisbild.sr2") == 0 ||
 	strcmp(name, "fahrstrassen.sr2") == 0;
 
-    if (!core->slave && strcmp(name, "lokomotive.cs2") == 0)
-	document = core->loco_document;
-    else if (!core->slave && strcmp(name, "magnetartikel.cs2") == 0)
+    if (!core->slave && strcmp(name, "lokomotive.cs2") == 0) {
+	if (cs2_core_serialize_locos(core, &status_document) < 0)
+	    return;
+	document = &status_document;
+    } else if (!core->slave && strcmp(name, "magnetartikel.cs2") == 0)
 	document = core->magnet_document;
     else if (is_status) {
 	if (cs2_core_serialize_status(core, name, &status_document) < 0)
@@ -335,6 +465,28 @@ static int cs2_core_finish_info_function(FILE *output, int extended, int has_num
     return 0;
 }
 
+static int cs2_core_function_has_number(const char *data, size_t pos, size_t end) {
+    while (pos < end) {
+	size_t start = pos, len;
+	while (pos < end && data[pos] != '\n')
+	    pos++;
+	len = pos - start;
+	if (len && data[start + len - 1] == '\r')
+	    len--;
+	if (pos < end)
+	    pos++;
+	if (len && data[start] != ' ')
+	    break;
+	if (len >= 2 && data[start] == ' ' && data[start + 1] == '.' &&
+	    (len < 3 || data[start + 2] != '.'))
+	    break;
+	if (cs2_record_line(data + start, len, " ..nr=") ||
+	    cs2_record_line(data + start, len, " ..nr2="))
+	    return 1;
+    }
+    return 0;
+}
+
 static int cs2_core_write_mfx_addresses(FILE *output, const struct loco_data_t *loco) {
     const unsigned int *blocks = loco->mfx_blocks;
     static const unsigned int required[] = { 4, 5, 7 };
@@ -373,8 +525,11 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
     struct cs2_core_loco *loco = NULL;
     size_t i, index = 0, pos, end, length = 0;
     unsigned int mfx_found = 0, fields_found = 0;
+    unsigned int mfx_address;
     int in_function = 0, extended = 0, in_mfx = 0, saw_mfx = 0, failed = 0;
     int function_number = 0, function_type = 0;
+    unsigned int basic_index = 0, extended_index = 16, fallback_number = 0;
+    int mfx;
     char *data = NULL;
     FILE *output;
 
@@ -395,6 +550,7 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 	syslog(LOG_WARNING, "%s: unknown locomotive %s\n", __func__, name);
 	return NULL;
     }
+    mfx = cs2_mfx_loco_address(&loco->config, &mfx_address);
     output = open_memstream(&data, &length);
     if (!output) {
 	fprint_syslog_wc(stderr, LOG_ERR, "can't create locomotive info stream:", strerror(errno));
@@ -402,6 +558,11 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
     }
     if (fprintf(output, "[lokomotive]\nlok\n") < 0)
 	failed = 1;
+    if (mfx) {
+	if (fprintf(output, " .adresse=0x%x\n", mfx_address) < 0)
+	    failed = 1;
+	fields_found |= 1U << 3;
+    }
     pos = doc->records[index].start;
     end = doc->records[index].end;
     while (pos < end) {
@@ -426,8 +587,17 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 	    function_number = function_type = 0;
 	    in_mfx = 0;
 	    extended = cs2_record_line(line, len, " .funktionen_2");
+	    fallback_number = extended ? extended_index++ :
+		(basic_index < 16 ? basic_index++ : MAX_LOCO_FUNCTIONS);
 	    if (fprintf(output, "%s\n", extended ? " .fkt2" : " .fkt") < 0)
 		failed = 1;
+	    if (!cs2_core_function_has_number(doc->data, pos, end)) {
+		if (fallback_number >= MAX_LOCO_FUNCTIONS ||
+		    fprintf(output, extended ? " ..nr2=%u\n" : " ..nr=%u\n", fallback_number) < 0)
+		    failed = 1;
+		else
+		    function_number = 1;
+	    }
 	    continue;
 	}
 	if (cs2_record_line(line, len, " .mfxAdr") && len == strlen(" .mfxAdr")) {
@@ -444,7 +614,7 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 	    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		if (cs2_record_line(line, len, fields[i])) {
 		    fields_found |= 1U << i;
-		    if (fprintf(output, "%.*s\n", (int)len, line) < 0)
+		    if (!(mfx && i == 3) && fprintf(output, "%.*s\n", (int)len, line) < 0)
 			failed = 1;
 		    break;
 		}
@@ -467,6 +637,20 @@ static struct cs2_config_stream *cs2_core_make_lokinfo_stream(
 		failed = 1;
 	    }
 	} else if (in_mfx) {
+	    if (cs2_record_line(line, len, " ..name") && len > 7 && line[7] != '=') {
+		size_t j;
+		for (j = 7; j < len && isdigit((unsigned char)line[j]); j++)
+		    ;
+		if (j == len) {
+		    mfx_found |= 1U << 1;
+		    if (fprintf(output, " ..name=%.*s\n", (int)(len - 7), line + 7) < 0)
+			failed = 1;
+		} else {
+		    syslog(LOG_WARNING, "%s: invalid mfx address for %s\n", __func__, loco->config.name);
+		    failed = 1;
+		}
+		continue;
+	    }
 	    for (i = 0; i < sizeof(mfx_fields) / sizeof(mfx_fields[0]); i++)
 		if (cs2_record_line(line, len, mfx_fields[i]) && len > strlen(mfx_fields[i])) {
 		    size_t j = strlen(mfx_fields[i]);

@@ -39,7 +39,8 @@ int cs2_config_write(struct cs2_config_data_t *config_data);
 struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_document *document,
 						    struct loco_data_t *loco);
 struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_document *document,
-						     size_t index, const char *info);
+						     size_t index, const char *info,
+						     const struct loco_data_t *loco);
 int cs2_config_write_loco_file(struct cs2_core_t *core,
 			       const struct cs2_config_document *document);
 

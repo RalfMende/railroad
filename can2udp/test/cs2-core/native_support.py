@@ -157,6 +157,8 @@ def load_lib():
         ("test_loco_direction", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_function_value", [c_void_p, ctypes.c_size_t, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_mfx_block_count", [c_void_p, ctypes.c_size_t], ctypes.c_size_t),
+        ("test_loco_function_type", [c_void_p, ctypes.c_size_t, ctypes.c_size_t], ctypes.c_uint),
+        ("test_loco_mfx_name_address", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_mfx_block", [c_void_p, ctypes.c_size_t, ctypes.c_size_t], ctypes.c_uint),
         ("test_core_track_page_name", [ctypes.c_size_t], c_char_p),
         ("test_loco_session", [c_void_p], ctypes.c_uint),

@@ -14,6 +14,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <ctype.h>
+#include <limits.h>
 #include <unistd.h>
 
 #include <sys/types.h>
@@ -781,11 +782,31 @@ void read_track_pages(char *dir) {
     }
 }
 
+int cs2_mfx_loco_address(const struct loco_data_t *loco, unsigned int *address) {
+    if (!loco->type || strncmp(loco->type, "mfx", 3) != 0 ||
+	loco->uid <= 0x4000 || loco->uid > 0x7fff)
+	return 0;
+    *address = loco->uid - 0x4000;
+    return 1;
+}
+
+static int normalize_loco_address(struct loco_data_t *loco, int invalid_uid) {
+    unsigned int address;
+    if (invalid_uid && loco->type && strncmp(loco->type, "mfx", 3) == 0) {
+	fprintf(stderr, "%s: invalid mfx locomotive UID\n", __func__);
+	return -1;
+    }
+    if (cs2_mfx_loco_address(loco, &address))
+	loco->address = loco->sid = address;
+    return 0;
+}
+
 static int read_loco_data_internal(char *config_file, int config_type, FILE *input,
 				   int (*callback)(const struct loco_data_t *, void *), void *arg,
 				   int update_legacy) {
     int l0_token_n, l1_token_n, l2_token_n, loco_complete;
-    int result = EXIT_SUCCESS, blocks_seen = 0;
+    int result = EXIT_SUCCESS, blocks_seen = 0, uid_seen = 0, invalid_uid = 0;
+    unsigned int basic_function_index = 0, extended_function_index = 16;
     FILE *fp = input;
     char line[MAXSIZE];
     char *name = NULL, *type = NULL, *icon = NULL, *sret = NULL;
@@ -853,6 +874,10 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 	    case L0_LOCO:
 		/* TODO: next loco */
 		if (loco_complete) {
+		    if (normalize_loco_address(loco, invalid_uid) < 0) {
+			result = EXIT_FAILURE;
+			goto cleanup;
+		    }
 		    if (callback && (!loco->name || callback(loco, arg) != 0)) {
 			fprintf(stderr, "%s: can't store locomotive data\n", __func__);
 			result = EXIT_FAILURE;
@@ -873,6 +898,11 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		    loco_complete = 1;
 		}
 		blocks_seen = 0;
+		uid_seen = invalid_uid = 0;
+		function = -1;
+		mfx_data = -1;
+		basic_function_index = 0;
+		extended_function_index = 16;
 		break;
 	    default:
 		printf(">>%s\n", line);
@@ -881,17 +911,31 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 	    /* Level 1 */
 	} else if (line[2] != '.') {
 	    l1_token_n = get_char_index(l1_token, line);
+	    if (strcmp(line, " .funktionen_2") == 0)
+		l1_token_n = L1_FUNCTION2;
+	    else if (strcmp(line, " .fkt2") == 0)
+		l1_token_n = L1_FCT2;
 	    switch (l1_token_n) {
 	    case L1_FCT:
-	    case L1_FCT2:
-		mfx_data = -1;
-		function++;
-		break;
 	    case L1_FUNCTION:
+		mfx_data = -1;
+		if (basic_function_index < 16) {
+		    function = basic_function_index++;
+		    loco->basic_function_count++;
+		} else {
+		    function = -1;
+		    fprintf(stderr, "%s: too many basic locomotive functions\n", __func__);
+		}
+		break;
+	    case L1_FCT2:
 	    case L1_FUNCTION2:
 		mfx_data = -1;
-		if (strcmp(line, " .funktionen") == 0)
-		    loco->basic_function_count++;
+		if (extended_function_index < MAX_LOCO_FUNCTIONS)
+		    function = extended_function_index++;
+		else {
+		    function = -1;
+		    fprintf(stderr, "%s: too many extended locomotive functions\n", __func__);
+		}
 		break;
 	    case L1_BLOCKS:
 		mfx_data = -1;
@@ -934,10 +978,25 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		loco->velocity = strtoul(&line[L1_VELOCITY_LENGTH], NULL, 10);
 		debug_print("match velocity:  >%u<\n", loco->velocity);
 		break;
-	    case L1_UID:
-		loco->uid = strtoul(&line[L1_UID_LENGTH], NULL, 16);
+	    case L1_UID: {
+		const char *value = &line[L1_UID_LENGTH];
+		char *end;
+		unsigned long parsed;
+		while (*value == ' ' || *value == '\t')
+		    value++;
+		errno = 0;
+		parsed = strtoul(value, &end, 16);
+		if (uid_seen++ || end == value || *value == '-' || *value == '+' ||
+		    errno || parsed > UINT_MAX)
+		    invalid_uid = 1;
+		while (*end == ' ' || *end == '\t')
+		    end++;
+		if (*end)
+		    invalid_uid = 1;
+		loco->uid = parsed;
 		debug_print("match uid:       >0x%04x<\n", loco->uid);
 		break;
+	    }
 	    case L1_NAME:
 		free(name);
 		name = strdup(&line[L1_NAME_LENGTH]);
@@ -1076,6 +1135,9 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 	    case L2_NUMBER:
 		function = strtoul(&line[L2_NUMBER_LENGTH], NULL, 10) & 0x1f;
 		break;
+	    case L2_NUMBER2:
+		function = strtoul(&line[L2_NUMBER_LENGTH + 1], NULL, 10) & 0x1f;
+		break;
 	    case L2_TYPE:
 		if (function >= 0) {
 		    temp = strtoul(&line[L2_TYPE_LENGTH], NULL, 10);
@@ -1091,17 +1153,21 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		}
 		break;
 	    case L2_DURATION:
-		if (function >= 0) {
-		    temp = strtoul(&line[L2_DURATION_LENGTH], NULL, 10);
-		    loco->function[function].duration = temp;
-		    debug_print(" loco function %2d duration %3d\n", function, temp);
-		}
-		break;
 	    case L2_DURATION2:
 		if (function >= 0) {
-		    temp = strtoul(&line[L2_DURATION2_LENGTH], NULL, 10);
-		    loco->function[function].duration = temp;
-		    debug_print(" loco function %2d duration %3d\n", function, temp);
+		    const char *value = &line[l2_token_n == L2_DURATION ?
+					      L2_DURATION_LENGTH : L2_DURATION2_LENGTH];
+		    char *end;
+		    long duration;
+		    errno = 0;
+		    duration = strtol(value, &end, 10);
+		    if (errno || end == value || *end || duration < -1 || duration > INT32_MAX) {
+			fprintf(stderr, "%s: invalid locomotive function duration\n", __func__);
+			result = EXIT_FAILURE;
+			goto cleanup;
+		    }
+		    loco->function[function].duration = duration;
+		    debug_print(" loco function %2d duration %3ld\n", function, duration);
 		}
 		break;
 	    case L2_VALUE:
@@ -1141,7 +1207,10 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		break;
 	    case L2_NAME:
 		if (mfx_data >= 0) {
-		    loco->mfxAdr->name = strtoul(&line[L2_NAME_LENGTH], NULL, 10);
+		    const char *value = &line[L2_NAME_LENGTH];
+		    if (*value == '=')
+			value++;
+		    loco->mfxAdr->name = strtoul(value, NULL, 10);
 		    debug_print(" mfxAdr name %u\n", loco->mfxAdr->name);
 		}
 		break;
@@ -1196,6 +1265,10 @@ next_loco_line:
     }
     if (fp && ferror(fp)) {
 	fprintf(stderr, "%s: can't read locomotive data: %s\n", __func__, strerror(errno));
+	result = EXIT_FAILURE;
+	goto cleanup;
+    }
+    if (loco_complete && normalize_loco_address(loco, invalid_uid) < 0) {
 	result = EXIT_FAILURE;
 	goto cleanup;
     }

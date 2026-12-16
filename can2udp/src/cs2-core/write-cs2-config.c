@@ -11,6 +11,7 @@
 #include "cs2-core-internal.h"
 #include "write-cs2-config.h"
 #include <fcntl.h>
+#include <limits.h>
 
 extern struct track_page_t *track_page;
 extern struct track_data_t *track_data;
@@ -52,6 +53,11 @@ void print_tracks(void) {
 
 void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
     int extended_present, functions, i;
+    unsigned int address = l->address, sid = l->sid, mfx_address;
+    int mfx = cs2_mfx_loco_address(l, &mfx_address);
+
+    if (mfx)
+	address = sid = mfx_address;
 
     if (mask & MS2FKT)
 	fprintf(file, "lok\n");
@@ -61,13 +67,13 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
     if (l->direction) fprintf(file, " .richtung=%u\n", l->direction);
     fprintf(file, " .uid=0x%x\n", l->uid);
     if (mask & MFXDEC)
-	fprintf(file, " .adresse=%u\n", l->uid & 0xff);
+	fprintf(file, " .adresse=%u\n", mfx ? address : l->uid & 0xff);
     else if (mask & MFXHEX)
-	fprintf(file, " .adresse=0x%x\n", l->uid & 0xff);
+	fprintf(file, " .adresse=0x%x\n", mfx ? address : l->uid & 0xff);
     else
-	fprintf(file, " .adresse=0x%x\n", l->address);
+	fprintf(file, " .adresse=0x%x\n", address);
     fprintf(file, " .typ=%s\n", l->type);
-    if (l->sid)		fprintf(file, " .sid=0x%x\n", l->sid);
+    if (sid)		fprintf(file, " .sid=0x%x\n", sid);
     if (l->mfxuid)	fprintf(file, " .mfxuid=0x%x\n", l->mfxuid);
     if (l->icon)	fprintf(file, " .icon=%s\n", l->icon);
     if (l->symbol)	fprintf(file, " .symbol=%u\n", l->symbol);
@@ -109,13 +115,13 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
 	if ((mask & MS2FKT) && !(mask & TCWA) && (i >= 16)) {
 	    if (l->function[i].type) fprintf(file, " ..typ2=%u\n", l->function[i].type);
 	    if (l->function[i].value) fprintf(file, " ..wert2=%u\n", l->function[i].value);
-	    if (l->function[i].duration) fprintf(file, " ..dauer2=%u\n", l->function[i].duration);
+	    if (l->function[i].duration) fprintf(file, " ..dauer2=%ld\n", (long)l->function[i].duration);
 	    if (l->function[i].forward) fprintf(file, " ..vorwaerts=0x%x\n", l->function[i].forward);
 	    if (l->function[i].backward) fprintf(file, " ..rueckwaerts=0x%x\n", l->function[i].backward);
 	} else {
 	    if (l->function[i].type) fprintf(file, " ..typ=%u\n", l->function[i].type);
 	    if (l->function[i].value) fprintf(file, " ..wert=%u\n", l->function[i].value);
-	    if (l->function[i].duration) fprintf(file, " ..dauer=%u\n", l->function[i].duration);
+	    if (l->function[i].duration) fprintf(file, " ..dauer=%ld\n", (long)l->function[i].duration);
 	    if (l->function[i].forward) fprintf(file, " ..vorwaerts=0x%x\n", l->function[i].forward);
 	    if (l->function[i].backward) fprintf(file, " ..rueckwaerts=0x%x\n", l->function[i].backward);
 	}
@@ -371,14 +377,155 @@ struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_docum
     return cs2_config_document_create(data, length, "lokomotive");
 }
 
+static const char *loco_line_content(const char *line) {
+    while (*line == ' ' || *line == '\t')
+	line++;
+    return line;
+}
+
+static int loco_info_has_field(const char *info, const char *field) {
+    const char *line = info;
+    size_t len = strlen(field);
+
+    while (*line) {
+	const char *content = loco_line_content(line);
+	const char *next = strchr(line, '\n');
+	if (strncmp(content, field, len) == 0)
+	    return 1;
+	if (!next)
+	    break;
+	line = next + 1;
+    }
+    return 0;
+}
+
+static int loco_info_valid_uid(const char *info, unsigned int uid) {
+    const char *line = info;
+    int found = 0;
+
+    while (*line) {
+	const char *content = loco_line_content(line);
+	const char *next = strchr(line, '\n');
+	if (strncmp(content, ".uid=", 5) == 0) {
+	    const char *value = content + 5;
+	    char *end;
+	    unsigned long parsed;
+	    int invalid;
+	    errno = 0;
+	    parsed = strtoul(value, &end, 16);
+	    invalid = end == value || *value == '-' || *value == '+';
+	    while (*end == ' ' || *end == '\t' || *end == '\r')
+		end++;
+	    if (found || invalid || errno ||
+		(*end && *end != '\n') || parsed > 0xffff || parsed != uid)
+		return -1;
+	    found = 1;
+	}
+	if (!next)
+	    break;
+	line = next + 1;
+    }
+    return found;
+}
+
+static int loco_missing_address(const char *info, const struct loco_data_t *loco,
+				unsigned int *address) {
+    unsigned int base;
+    int valid_uid;
+
+    if (loco_info_has_field(info, ".adresse="))
+	return 0;
+    valid_uid = loco_info_valid_uid(info, loco->uid);
+    if (valid_uid < 0) {
+	syslog(LOG_ERR, "%s: invalid locomotive UID\n", __func__);
+	return -1;
+    }
+    if (!valid_uid || !loco->type)
+	goto unknown;
+    if (loco->uid <= 0x03ff && strncmp(loco->type, "mm", 2) == 0)
+	base = 0;
+    else if (loco->uid >= 0x0800 && loco->uid <= 0x0bff &&
+	     strcmp(loco->type, "sx1") == 0)
+	base = 0x0800;
+    else if (loco->uid > 0x4000 && loco->uid <= 0x7fff &&
+	     strncmp(loco->type, "mfx", 3) == 0)
+	base = 0x4000;
+    else if (loco->uid >= 0x8000 && loco->uid <= 0xbfff &&
+	     strcmp(loco->type, "sx2") == 0)
+	base = 0x8000;
+    else if (loco->uid >= 0xc000 && loco->uid <= 0xffff &&
+	     strcmp(loco->type, "dcc") == 0)
+	base = 0xc000;
+    else
+	goto unknown;
+    *address = loco->uid - base;
+    return 1;
+
+unknown:
+    syslog(LOG_WARNING, "%s: cannot derive missing locomotive address from UID and type\n",
+	   __func__);
+    return 0;
+}
+
+static int loco_section_number(const char *line, unsigned int fallback,
+			       unsigned int *number) {
+    int found = 0;
+
+    *number = fallback;
+    while (*line) {
+	const char *content = loco_line_content(line);
+	const char *next = strchr(line, '\n');
+	const char *value;
+	char *end;
+	unsigned long parsed;
+
+	if (*content != '\n' && *content != '\r' && *content &&
+	    (content[0] != '.' || content[1] != '.'))
+	    break;
+	if (strncmp(content, "..nr=", 5) == 0)
+	    value = content + 5;
+	else if (strncmp(content, "..nr2=", 6) == 0)
+	    value = content + 6;
+	else
+	    value = NULL;
+	if (value) {
+	    if (found || *value < '0' || *value > '9')
+		return -1;
+	    errno = 0;
+	    parsed = strtoul(value, &end, 10);
+	    while (*end == ' ' || *end == '\t' || *end == '\r')
+		end++;
+	    if (errno || (*end && *end != '\n') || parsed >= MAX_LOCO_FUNCTIONS)
+		return -1;
+	    *number = parsed;
+	    found = 1;
+	}
+	if (!next)
+	    break;
+	line = next + 1;
+    }
+    return *number < MAX_LOCO_FUNCTIONS ? 0 : -1;
+}
+
 struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_document *document,
-						     size_t index, const char *info) {
+						     size_t index, const char *info,
+						     const struct loco_data_t *loco) {
     char *data = NULL;
     const char *line, *next;
     size_t length = 0, start, end;
     FILE *output;
-    int failed, in_loco = 0;
+    unsigned int address = 0, mfx_address, basic = 0, extended = 16, used = 0;
+    int failed, in_loco = 0, in_function = 0, in_mfx = 0, address_seen = 0, sid_seen = 0;
+    int mfx = cs2_mfx_loco_address(loco, &mfx_address);
+    int add_address = loco_missing_address(info, loco, &address);
 
+    if (add_address < 0)
+	return NULL;
+    if (loco->type && strncmp(loco->type, "mfx", 3) == 0 &&
+	loco_info_valid_uid(info, loco->uid) < 0) {
+	syslog(LOG_ERR, "%s: invalid locomotive UID\n", __func__);
+	return NULL;
+    }
     if (index > document->count) {
 	syslog(LOG_ERR, "%s: invalid locomotive index\n", __func__);
 	return NULL;
@@ -432,14 +579,98 @@ struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_docu
 			 (n - (content - line) == 10 && memcmp(content, "lokomotive", 10) == 0))) {
 	    in_loco = 1;
 	    failed = fputs("lokomotive\n", output) == EOF;
+	    if (!failed && mfx)
+		failed = fprintf(output, " .adresse=0x%x\n .sid=0x%x\n",
+				 mfx_address, mfx_address) < 0;
+	    else if (!failed && add_address)
+		failed = fprintf(output, " .adresse=0x%x\n", address) < 0;
 	} else if (in_loco) {
 	    size_t content_length = n - (content - line);
-	    if (content_length == 4 && memcmp(content, ".fkt", 4) == 0)
-		failed = fputs(" .funktionen\n", output) == EOF;
-	    else if (content_length == 5 && memcmp(content, ".fkt2", 5) == 0)
-		failed = fputs(" .funktionen_2\n", output) == EOF;
-	    else if (fwrite(line, 1, n, output) != n || fputc('\n', output) == EOF)
+	    int is_basic = (content_length == 4 && memcmp(content, ".fkt", 4) == 0) ||
+			   (content_length == 11 && memcmp(content, ".funktionen", 11) == 0);
+	    int is_extended = (content_length == 5 && memcmp(content, ".fkt2", 5) == 0) ||
+			      (content_length == 13 && memcmp(content, ".funktionen_2", 13) == 0);
+	    if (content_length >= 9 && memcmp(content, ".adresse=", 9) == 0) {
+		const char *value = content + 9;
+		char *end;
+		unsigned long parsed;
+		errno = 0;
+		parsed = strtoul(value, &end, 0);
+		while (end < line + n && (*end == ' ' || *end == '\t'))
+		    end++;
+		if (address_seen || *value < '0' || *value > '9' || errno ||
+		    end != line + n || parsed > UINT_MAX) {
+		    syslog(LOG_ERR, "%s: invalid locomotive address\n", __func__);
+		    failed = 1;
+		} else {
+		    address_seen = 1;
+		    if (!mfx)
+			failed = fprintf(output, " .adresse=0x%lx\n", parsed) < 0;
+		}
+	    } else if (mfx && content_length >= 5 && memcmp(content, ".sid=", 5) == 0) {
+		const char *value = content + 5;
+		char *end;
+		unsigned long parsed;
+		int invalid;
+		errno = 0;
+		parsed = strtoul(value, &end, 16);
+		invalid = end == value || *value == '-' || *value == '+';
+		while (end < line + n && (*end == ' ' || *end == '\t'))
+		    end++;
+		if (sid_seen || invalid || errno ||
+		    end != line + n || parsed > UINT_MAX) {
+		    syslog(LOG_ERR, "%s: invalid locomotive SID\n", __func__);
+		    failed = 1;
+		} else
+		    sid_seen = 1;
+	    } else if (is_basic || is_extended) {
+		unsigned int number, fallback = is_basic ? basic++ : extended++;
+		in_function = 1;
+		if ((is_basic && fallback >= 16) ||
+		    (is_extended && fallback >= MAX_LOCO_FUNCTIONS) ||
+		    loco_section_number(next, fallback, &number) < 0 ||
+		    (is_basic && number >= 16) ||
+		    (is_extended && number < 16) ||
+		    (used & (1U << number))) {
+		    syslog(LOG_ERR, "%s: invalid or duplicate locomotive function number\n", __func__);
+		    failed = 1;
+		} else {
+		    used |= 1U << number;
+		    failed = fprintf(output, " .%s\n ..nr=%u\n",
+				     is_basic ? "funktionen" : "funktionen_2", number) < 0;
+		}
+	    } else if (in_function &&
+		       (strncmp(content, "..nr=", 5) == 0 ||
+			strncmp(content, "..nr2=", 6) == 0)) {
+		continue;
+	    } else if (in_function && content[0] == '.' && content[1] == '.' &&
+		       ((content_length >= 7 && memcmp(content, "..typ2=", 7) == 0) ||
+			(content_length >= 8 && memcmp(content, "..wert2=", 8) == 0) ||
+			(content_length >= 9 && memcmp(content, "..dauer2=", 9) == 0))) {
+		const char *equals = memchr(content, '=', content_length);
+		size_t prefix = equals - content;
+		failed = fputs(" ", output) == EOF ||
+			 fwrite(content, 1, prefix - 1, output) != prefix - 1 ||
+			 fwrite(equals, 1, content_length - prefix, output) != content_length - prefix ||
+			 fputc('\n', output) == EOF;
+	    }
+	    else if (in_mfx && content_length > 6 && memcmp(content, "..name", 6) == 0 &&
+		     content[6] >= '0' && content[6] <= '9') {
+		size_t i;
+		for (i = 6; i < content_length && content[i] >= '0' && content[i] <= '9'; i++)
+		    ;
+		if (i == content_length)
+		    failed = fprintf(output, " ..name=%.*s\n", (int)(content_length - 6),
+				     content + 6) < 0;
+		else if (fwrite(line, 1, n, output) != n || fputc('\n', output) == EOF)
+		    failed = 1;
+	    } else if (fwrite(line, 1, n, output) != n || fputc('\n', output) == EOF)
 		failed = 1;
+	    if (content[0] == '.' && content[1] != '.') {
+		in_mfx = content_length == 7 && memcmp(content, ".mfxAdr", 7) == 0;
+		if (!is_basic && !is_extended)
+		    in_function = 0;
+	    }
 	}
     }
     if (!in_loco)

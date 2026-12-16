@@ -758,6 +758,181 @@ class TestNativeMS2LocoState(LibTestCase):
         self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n")
         self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4002)
 
+    def test_unnumbered_ms2_functions_survive_import_and_reload(self):
+        self.start_info()
+        text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4005\n"
+                b" .adresse=0x3c\n .typ=mfx\n .mfxuid=0x73f4865b\n"
+                b" .fkt\n ..typ=1\n .fkt\n ..typ=5\n"
+                b" .fkt2\n ..typ2=18\n .mfxAdr\n ..name3\n ..func=65\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        with open(self.path, "rb") as file:
+            data = file.read()
+        self.assertIn(b" .mfxAdr\n ..name=3\n ..func=65\n", data)
+        self.assertIn(b" .adresse=0x5\n", data)
+        self.assertIn(b" .sid=0x5\n", data)
+        self.assertNotIn(b" .adresse=0x3c\n", data)
+
+        def verify(core):
+            fields = (ctypes.c_uint * 9)()
+            native_support.LIB.test_loco_standard_fields(core, 0, fields)
+            self.assertEqual(list(fields)[:3], [5, 5, 0x73f4865b])
+            self.assertEqual([native_support.LIB.test_loco_function_type(core, 0, n)
+                              for n in (0, 1, 16)], [1, 5, 18])
+            self.assertEqual(native_support.LIB.test_loco_mfx_name_address(core, 0), 3)
+            self.assertEqual(native_support.LIB.test_loco_mfx_block_count(core, 0), 0)
+
+        verify(self.core)
+        restarted = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(restarted)
+        try:
+            verify(restarted)
+        finally:
+            native_support.LIB.test_loco_destroy(restarted)
+
+    def test_missing_address_and_function_numbers_are_written_to_loco_file(self):
+        self.start_info()
+        text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4005\n .typ=mfx\n"
+                b" .mfxuid=0x73f4865b\n .fkt\n ..typ=1\n"
+                b" .fkt\n ..typ=5\n ..nr=7\n"
+                b" .fkt2\n ..typ2=18\n ..nr2=17\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        with open(self.path, "rb") as file:
+            data = file.read()
+        self.assertIn(b" .adresse=0x5\n", data)
+        self.assertIn(b" .sid=0x5\n", data)
+        self.assertIn(b" .funktionen\n ..nr=0\n ..typ=1\n", data)
+        self.assertIn(b" .funktionen\n ..nr=7\n ..typ=5\n", data)
+        self.assertIn(b" .funktionen_2\n ..nr=17\n ..typ=18\n", data)
+        self.assertNotIn(b" ..nr2=", data)
+        fields = (ctypes.c_uint * 9)()
+        native_support.LIB.test_loco_standard_fields(self.core, 0, fields)
+        self.assertEqual(list(fields)[:2], [5, 5])
+        self.assertEqual(native_support.LIB.test_loco_function_type(self.core, 0, 7), 5)
+        self.assertEqual(native_support.LIB.test_loco_function_type(self.core, 0, 17), 18)
+        restarted = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(restarted)
+        try:
+            native_support.LIB.test_loco_standard_fields(restarted, 0, fields)
+            self.assertEqual(list(fields)[:2], [5, 5])
+            self.assertEqual(native_support.LIB.test_loco_function_type(restarted, 0, 7), 5)
+            self.assertEqual(native_support.LIB.test_loco_function_type(restarted, 0, 17), 18)
+        finally:
+            native_support.LIB.test_loco_destroy(restarted)
+
+    def test_missing_address_uses_loc_id_only_for_matching_loco_protocol(self):
+        self.start_info()
+        fields = (ctypes.c_uint * 9)()
+        cases = [
+            (b"0x4006", b"mfx", None, b"0x6", 6),
+            (b"0x7fff", b"mfx", None, b"0x3fff", 0x3fff),
+            (b"0x03ff", b"mm2_prg", None, b"0x3ff", 0x3ff),
+            (b"0x0bff", b"sx1", None, b"0x3ff", 0x3ff),
+            (b"0xffff", b"dcc", None, b"0x3fff", 0x3fff),
+            (b"0x4006", b"mfx", b"0", b"0x6", 6),
+            (b"0x4006", b"mfx", b"60", b"0x6", 6),
+            (b"0xc006", b"dcc", b"60", b"0x3c", 60),
+            (b"0x4006", b"dcc", None, None, 0),
+            (b"0x3001", b"mm2_prg", None, None, 0),
+        ]
+        for uid, kind, supplied, expected, value in cases:
+            with self.subTest(uid=uid, kind=kind, supplied=supplied):
+                text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=" + uid +
+                        b"\n .typ=" + kind + b"\n")
+                if supplied is not None:
+                    text += b" .adresse=" + supplied + b"\n"
+                self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                                     for line in text.splitlines(keepends=True)))
+                with open(self.path, "rb") as file:
+                    data = file.read()
+                if expected is None:
+                    self.assertNotIn(b" .adresse=", data)
+                else:
+                    self.assertIn(b" .adresse=" + expected + b"\n", data)
+                native_support.LIB.test_loco_standard_fields(self.core, 0, fields)
+                self.assertEqual(fields[0], value)
+
+    def test_import_replaces_explicit_mfx_sid_once(self):
+        self.start_info()
+        text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4123\n"
+                b" .adresse=0x3c\n .sid=0x9\n .typ=mfx\n"
+                b" .future=keep\n .mfxAdr\n ..addr=2\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        with open(self.path, "rb") as file:
+            data = file.read()
+        self.assertEqual(data.count(b" .adresse="), 1)
+        self.assertEqual(data.count(b" .sid="), 1)
+        self.assertIn(b" .adresse=0x123\n", data)
+        self.assertIn(b" .sid=0x123\n", data)
+        self.assertIn(b" .future=keep\n .mfxAdr\n ..addr=2\n", data)
+        fields = (ctypes.c_uint * 9)()
+        native_support.LIB.test_loco_standard_fields(self.core, 0, fields)
+        self.assertEqual(list(fields)[:2], [0x123, 0x123])
+
+    def test_complete_unnumbered_ms2_function_list_is_saved(self):
+        self.start_info()
+        text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4006\n .typ=mfx\n"
+                + b" .fkt\n ..typ=1\n" * 16
+                + b" .fkt2\n ..typ2=2\n" * 16
+                + b" .future=keep\n .prg\n ..adresse=100\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        with open(self.path, "rb") as file:
+            data = file.read()
+        for number in range(32):
+            section = b".funktionen" if number < 16 else b".funktionen_2"
+            self.assertIn(b" " + section + b"\n ..nr=" + str(number).encode() + b"\n", data)
+            self.assertEqual(native_support.LIB.test_loco_function_type(self.core, 0, number),
+                             1 if number < 16 else 2)
+        self.assertIn(b" .adresse=0x6\n", data)
+        self.assertIn(b" .future=keep\n .prg\n ..adresse=100\n", data)
+
+    def test_invalid_function_number_does_not_replace_loco(self):
+        self.start_info()
+        with open(self.path, "rb") as file:
+            original = file.read()
+        for sections in (
+                b" .fkt\n ..nr=32\n ..typ=1\n",
+                b" .fkt\n ..nr=1\n ..nr=2\n ..typ=1\n",
+                b" .fkt\n ..nr=0\n .fkt\n ..nr=0\n",
+                b" .fkt\n ..typ=1\n" * 17):
+            with self.subTest(sections=sections):
+                self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4005\n"
+                            b" .typ=mfx\n" + sections)
+                with open(self.path, "rb") as file:
+                    self.assertEqual(file.read(), original)
+                self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
+
+    def test_invalid_address_does_not_replace_loco(self):
+        self.start_info()
+        with open(self.path, "rb") as file:
+            original = file.read()
+        for address in (b"0x", b"4294967296", b"1\n .adresse=2"):
+            with self.subTest(address=address):
+                text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4005\n"
+                        b" .typ=mfx\n .adresse=" + address + b"\n")
+                self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                                     for line in text.splitlines(keepends=True)))
+                with open(self.path, "rb") as file:
+                    self.assertEqual(file.read(), original)
+                self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
+
+    def test_invalid_uid_is_not_used_to_derive_address(self):
+        self.start_info()
+        with open(self.path, "rb") as file:
+            original = file.read()
+        for uid in (b"0x100004005", b"0x", b"0x4005\n .uid=0x4006"):
+            with self.subTest(uid=uid):
+                text = (b"[lokomotive]\nlok\n .name=Existing\n .uid=" + uid +
+                        b"\n .typ=mfx\n")
+                self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                                     for line in text.splitlines(keepends=True)))
+                with open(self.path, "rb") as file:
+                    self.assertEqual(file.read(), original)
+                self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
+
     def test_incomplete_unsolicited_stream_times_out_and_recovers(self):
         self.handle(bytes.fromhex("0031634d080102030405370030"))
         native_support.LIB.test_loco_service(self.core)

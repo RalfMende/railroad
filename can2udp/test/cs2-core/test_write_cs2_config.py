@@ -252,6 +252,11 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
         self.assertIn("..typ=138", saved)
         self.assertIn(" .blocks=0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0\n", saved)
         imported = saved[len(original):]
+        self.assertIn(" .adresse=0x2\n", imported)
+        self.assertIn(" .funktionen\n ..nr=0\n", imported)
+        self.assertEqual(imported.count(" .funktionen\n"), 16)
+        for index in range(16):
+            self.assertIn(" .funktionen\n ..nr=%d\n" % index, imported)
         self.assertGreater(imported.index(" .blocks="), imported.rindex(" .funktionen"))
 
         self.inject_can_frame(discovery, verify)
@@ -320,6 +325,24 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoWriting(LocoStateFixture, LibTestCase):
+    def test_mfx_export_uses_loc_id_for_address_and_sid(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=0x4123\n"
+                     " .adresse=0x3c\n .sid=0x9\n .typ=mfx\n")
+        for slave in (0, 1):
+            with self.subTest(slave=slave):
+                core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+                self.assertTrue(core)
+                try:
+                    path = os.path.join(self.dir, "roundtrip.cs2")
+                    self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
+                    with open(path) as fp:
+                        output = fp.read()
+                    self.assertIn(" .adresse=0x123\n", output)
+                    self.assertIn(" .sid=0x123\n", output)
+                finally:
+                    native_support.LIB.test_loco_destroy(core)
+
     def test_blocks_follow_all_functions_when_serializing(self):
         for extended, sound_block in ((False, 0), (True, 300)):
             with self.subTest(extended=extended, sound_block=sound_block):
@@ -342,18 +365,22 @@ class TestNativeLocoWriting(LocoStateFixture, LibTestCase):
                 finally:
                     native_support.LIB.test_loco_destroy(core)
 
-    @unittest.expectedFailure
     def test_momentary_function_duration_survives_roundtrip(self):
         # Chapter 8 specifies -1 for a momentary function.
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n .name=Moment\n .uid=0x4001\n"
-                     " .typ=dcc\n .funktionen\n ..nr=0\n ..typ=1\n ..dauer=-1\n")
+                     " .typ=dcc\n .funktionen\n ..nr=0\n ..typ=1\n ..dauer=-1\n"
+                     " .funktionen\n ..nr=1\n ..typ=2\n ..dauer=65535\n"
+                     " .funktionen_2\n ..nr2=31\n ..typ2=2\n ..dauer2=-1\n")
         core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
         self.assertTrue(core)
         try:
             path = os.path.join(self.dir, "roundtrip.cs2")
             self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
             with open(path) as fp:
-                self.assertIn(" ..dauer=-1\n", fp.read())
+                output = fp.read()
+            self.assertIn(" ..dauer=-1\n", output)
+            self.assertIn(" ..dauer=65535\n", output)
+            self.assertIn(" .funktionen_2\n ..nr=31\n ..typ=2\n ..dauer=-1\n", output)
         finally:
             native_support.LIB.test_loco_destroy(core)

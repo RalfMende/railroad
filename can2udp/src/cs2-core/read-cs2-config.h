@@ -49,6 +49,7 @@ int read_loco_memory_with_callback(const char *data, size_t length,
 				   int (*callback)(const struct loco_data_t *, void *), void *arg);
 int read_loco_memory_pure(const char *data, size_t length,
 			  int (*callback)(const struct loco_data_t *, void *), void *arg);
+int cs2_mfx_loco_address(const struct loco_data_t *loco, unsigned int *address);
 int read_loco_names(char *config_file);
 int get_loco_max(void);
 int get_loco_uid(char *name);

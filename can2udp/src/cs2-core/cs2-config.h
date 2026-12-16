@@ -66,7 +66,7 @@ struct loco_func {
     uint8_t type;
     uint8_t forward;
     uint8_t backward;
-    uint16_t duration;
+    int32_t duration;
     uint16_t value;
 };
  

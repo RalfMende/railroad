@@ -563,9 +563,49 @@ class TestNativeLocoNames(unittest.TestCase):
         self.assertIsNone(self.gw.bus_recv(0.2))
         self.assertIsNone(self.gw.udp_recv(0.2))
 
+    def test_ms2_unnumbered_functions_and_mfx_name_can_be_served(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=MS2\n .uid=0x4005\n"
+                     " .adresse=0x3c\n .typ=mfx\n .mfxuid=0x73f4865b\n"
+                     " .funktionen\n ..typ=1\n .funktionen\n ..typ=5\n"
+                     " .funktionen_2\n ..typ2=18\n"
+                     " .mfxAdr\n ..target=2\n ..name3\n ..addr=2\n"
+                     " ..xcel=178\n ..speedtable=179\n ..volume=301\n"
+                     " ..numfunc=0\n ..func=65\n")
+        self.gw = Gateway(self, config_dir=self.dir)
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        self.clients = [self.gw.connect(), self.gw.connect()]
+        for data in (b"lokinfo\0", b"MS2\0\0\0\0\0"):
+            self.gw.bus_send(0x00404711, data)
+            wire = bytes.fromhex("0040471108") + data
+            self.assertEqual(self.gw.udp_recv(), wire)
+            for client in self.clients:
+                self.assertEqual(recv_exact(client, 13), wire)
+        wire = bytes.fromhex("0040471108") + bytes(8)
+        ack = bytes.fromhex("00414b0f08") + bytes(8)
+        self.gw.bus_send(0x00404711, bytes(8))
+        self.assertEqual(self.gw.bus_recv(), frame_to_can(ack))
+        self.assertEqual(self.gw.udp_recv(), ack)
+        self.assertEqual(self.gw.udp_recv(), wire)
+        for client in self.clients:
+            self.assertEqual(recv_exact(client, 26), ack + wire)
+        header = self.gw.udp_recv()
+        self.assertEqual(header[:5], bytes.fromhex("0042471106"))
+        length = int.from_bytes(header[5:9], "big")
+        frames = [header] + [self.gw.udp_recv() for _ in range((length + 7) // 8)]
+        self.assertEqual([self.gw.bus_recv(5) for _ in frames], [frame_to_can(f) for f in frames])
+        payload = b"".join(frame[5:] for frame in frames[1:])
+        self.assertEqual(int.from_bytes(header[9:11], "big"), crc_ccitt(payload))
+        self.assertIn(b" .adresse=0x5\n", payload)
+        self.assertNotIn(b" .adresse=0x3c\n", payload)
+        self.assertIn(b" .fkt\n ..nr=0\n ..typ=1\n", payload)
+        self.assertIn(b" .fkt\n ..nr=1\n ..typ=5\n", payload)
+        self.assertIn(b" .fkt2\n ..nr2=16\n ..typ2=18\n", payload)
+        self.assertIn(b" ..name=3\n", payload)
+
     def test_info_streams_use_startup_snapshot(self):
         loco = ("[lokomotive]\nlokomotive\n .name=lokliste Express\n .uid=0x4005\n"
-                " .adresse=0x5\n .typ=mfx\n .mfxuid=0x1234\n .av=25\n"
+                " .adresse=0x3c\n .sid=0x9\n .typ=mfx\n .mfxuid=0x1234\n .av=25\n"
                 " .blocks=0 0 12 16 24 100 124 204 196\n"
                 " .funktionen\n ..nr=0\n ..typ=43\n"
                 " .funktionen\n ..nr=1\n"
@@ -576,10 +616,13 @@ class TestNativeLocoNames(unittest.TestCase):
                 " .blocks=0 0 12 16 64 176 124 312 300 0 0 0 0 0 0 0\n")
         loco += "".join(f" .funktionen\n ..nr={i}\n ..typ=1\n" for i in range(16))
         loco += (" .funktionen_2\n ..nr=16\n ..typ=12\n"
-                "lokomotive\n .name=187 004-7\n .uid=0x4007\n .adresse=7\n .typ=mfx\n"
+                "lokomotive\n .name=187 004-7\n .uid=0x4007\n .typ=mfx\n"
                 " .blocks=0 0 12 16 24 100 124 204 196 0 0 0 0 0 0 0\n"
                 " .funktionen\n ..nr=0\n ..typ=1\n"
-                " .funktionen_2\n ..nr=16\n ..typ=12\n")
+                " .funktionen_2\n ..nr=16\n ..typ=12\n"
+                " .prg\n ..adresse=100\n ..sid=3\n")
+        loco += ("lokomotive\n .name=DCC\n .uid=0xc006\n .adresse=0x3c\n"
+                 " .sid=0x9\n .typ=dcc\n .future=keep\n")
         magnets = ("[magnetartikel]\nartikel\n .id=1\n .name=Weiche 1\n"
                    " .typ=rechtsweiche\n .stellung=0\n .schaltzeit=200\n .dectyp=mm2\n"
                    "artikel\n .id=3\n .name=Weiche 3\n .typ=linksweiche\n"
@@ -627,6 +670,7 @@ class TestNativeLocoNames(unittest.TestCase):
         request(b" Express", ack=True)
         info = stream()
         self.assertIn(b" .name=lokliste Express\n", info)
+        self.assertIn(b" .adresse=0x5\n", info)
         self.assertIn(b" .fkt\n ..nr=0\n ..typ=43\n", info)
         self.assertIn(b" .fkt\n ..nr=1\n ..typ=0\n", info)
         self.assertIn(b" .fkt2\n ..nr2=16\n ..typ2=12\n", info)
@@ -646,6 +690,7 @@ class TestNativeLocoNames(unittest.TestCase):
         request(b"187 004-")
         request(b"7\0\0\0\0\0\0\0", ack=True)
         info = stream()
+        self.assertIn(b" .adresse=0x7\n", info)
         self.assertIn(
             b" .mfxAdr\n ..target=2\n ..name=3\n ..addr=216\n ..xcel=102\n"
             b" ..speedtable=103\n ..volume=197\n ..numfunc=1\n ..func=25\n", info)
@@ -658,6 +703,13 @@ class TestNativeLocoNames(unittest.TestCase):
 
         client = self.clients[0]
         saved_loco = loco.replace("[lokomotive]\n", "[lokomotive]\nsession\n .id=1\n", 1)
+        saved_loco = saved_loco.replace(" .adresse=0x3c\n .sid=0x9\n .typ=mfx\n",
+                                        " .adresse=0x5\n .sid=0x5\n .typ=mfx\n")
+        saved_loco = saved_loco.replace("lokomotive\n .name=260 417-1 DB\n",
+                                        "lokomotive\n .sid=0x6\n .name=260 417-1 DB\n")
+        saved_loco = saved_loco.replace("lokomotive\n .name=187 004-7\n",
+                                        "lokomotive\n .adresse=0x7\n .sid=0x7\n"
+                                        " .name=187 004-7\n")
         for name, content in ((b"loks", saved_loco.encode()), (b"mags", magnets.encode())):
             wire = bytes.fromhex("0040123408") + name.ljust(8, b"\0")
             client.sendall(wire)

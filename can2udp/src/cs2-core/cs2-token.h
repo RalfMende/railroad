@@ -396,7 +396,8 @@ enum {
     L2_NUMFUNCTION,
     L2_FUNCTION,
     L2_FORWARD,
-    L2_BACKWARD
+    L2_BACKWARD,
+    L2_NUMBER2
 };
     
 const char *l2_token [] = {
@@ -417,6 +418,7 @@ const char *l2_token [] = {
     " ..func=",
     " ..vorwaerts=",
     " ..rueckwaerts=",
+    " ..nr2=",
     "\0"
 };
 

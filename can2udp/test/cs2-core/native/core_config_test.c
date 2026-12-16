@@ -201,6 +201,15 @@ unsigned int test_loco_function_value(struct test_loco_core *test, size_t index,
     return test->core.locos[index].function_value[function];
 }
 
+unsigned int test_loco_function_type(struct test_loco_core *test, size_t index,
+				     size_t function) {
+    return test->core.locos[index].config.function[function].type;
+}
+
+unsigned int test_loco_mfx_name_address(struct test_loco_core *test, size_t index) {
+    return test->core.locos[index].config.mfxAdr->name;
+}
+
 size_t test_loco_mfx_block_count(struct test_loco_core *test, size_t index) {
     return test->core.locos[index].config.mfx_block_count;
 }

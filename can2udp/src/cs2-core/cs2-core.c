@@ -214,8 +214,6 @@ static int cs2_core_add_loco(const struct loco_data_t *config, void *arg) {
 	return -1;
     }
     core->locos = locos;
-    if (!loco.config.sid && config->type && strncmp(config->type, "mfx", 3) == 0)
-	loco.config.sid = config->uid & 0x3FFF;
     loco.direction = 1;
     loco.function_count = config->basic_function_count > MAX_LOCO_FUNCTIONS ?
 	MAX_LOCO_FUNCTIONS : config->basic_function_count;
@@ -1529,9 +1527,31 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
 	syslog(LOG_ERR, "%s: inconsistent locomotive document\n", __func__);
 	goto cleanup;
     }
-    document = cs2_config_replace_loco(core->loco_document, index, text);
+    document = cs2_config_replace_loco(core->loco_document, index, text, &incoming->config);
     if (!document)
 	goto cleanup;
+    if (document->count != core->loco_count + (index == core->loco_count)) {
+	syslog(LOG_ERR, "%s: inconsistent normalized locomotive document\n", __func__);
+	cs2_config_document_free(document);
+	goto cleanup;
+    }
+    {
+	struct cs2_core_t normalized = { 0 };
+	const struct cs2_config_record *record = &document->records[index];
+	if (read_loco_memory_pure(document->data + record->start, record->end - record->start,
+				  cs2_core_add_loco, &normalized) != 0 ||
+	    normalized.loco_count != 1) {
+	    syslog(LOG_ERR, "%s: invalid normalized locomotive data\n", __func__);
+	    for (size_t i = 0; i < normalized.loco_count; i++)
+		cs2_core_free_loco(&normalized.locos[i]);
+	    free(normalized.locos);
+	    cs2_config_document_free(document);
+	    goto cleanup;
+	}
+	cs2_core_free_loco(incoming);
+	*incoming = normalized.locos[0];
+	free(normalized.locos);
+    }
     if (index == core->loco_count) {
 	locos = realloc(core->locos, (core->loco_count + 1) * sizeof(*locos));
 	if (!locos) {
