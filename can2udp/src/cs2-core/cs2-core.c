@@ -23,6 +23,7 @@
 #include "cs2-config-request.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <strings.h>
 #include <sys/timerfd.h>
@@ -301,6 +302,51 @@ static struct cs2_config_document *cs2_config_document_load(const char *filename
 	return NULL;
     }
     return cs2_config_document_create(data, length, entry);
+}
+
+static int cs2_core_create_missing_config(const char *filename, const char *content) {
+    size_t length = strlen(content), written = 0;
+    int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int error = 0;
+
+    if (fd < 0) {
+	if (errno == EEXIST)
+	    return 0;
+	syslog(LOG_ERR, "%s: can't create %s: %s\n", __func__, filename, strerror(errno));
+	return -1;
+    }
+    while (written < length) {
+	ssize_t result = write(fd, content + written, length - written);
+	if (result < 0 && errno == EINTR)
+	    continue;
+	if (result <= 0) {
+	    error = result < 0 ? errno : EIO;
+	    break;
+	}
+	written += (size_t)result;
+    }
+    if (close(fd) < 0 && !error)
+	error = errno;
+    if (error) {
+	syslog(LOG_ERR, "%s: can't write %s: %s\n", __func__, filename, strerror(error));
+	if (unlink(filename) < 0)
+	    syslog(LOG_ERR, "%s: can't remove incomplete %s: %s\n",
+		   __func__, filename, strerror(errno));
+	return -1;
+    }
+    syslog(LOG_NOTICE, "%s: created empty configuration %s\n", __func__, filename);
+    return 0;
+}
+
+static int cs2_core_optional_config_exists(const char *filename) {
+    int error;
+
+    if (access(filename, F_OK) == 0)
+	return 1;
+    error = errno;
+    fprintf(stderr, "%s: can't access %s: %s\n", __func__, filename, strerror(error));
+    syslog(LOG_ERR, "%s: can't access %s: %s\n", __func__, filename, strerror(error));
+    return 0;
 }
 
 static int cs2_core_load_locos(struct cs2_core_t *core, char *filename) {
@@ -946,14 +992,16 @@ static void cs2_core_update_loco(struct cs2_core_t *core, uint32_t canid, unsign
  * Master mode: the 60113 start frame is sent to CAN, UDP and TCP first and
  * the periodic CAN member ping timer (PING_TIME seconds) is armed. Slave
  * mode: neither happens. Returns -1 if paths
- * are too long, start frames could not be sent, or the timer could not start.
+ * are too long, configuration cannot be created or loaded, start frames
+ * could not be sent, or the timer could not start.
  */
 int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *config_dir) {
     char track_file[MAXLINE];
+    char route_file[MAXLINE];
     char loco_file[MAXLINE];
     char magnet_file[MAXLINE];
     size_t dir_len;
-    int path_len;
+    int path_len, track_exists;
     struct itimerspec timer = { { PING_TIME, 0 }, { PING_TIME, 0 } };
 
     core->io = *io;
@@ -980,11 +1028,28 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	fprint_syslog(stderr, LOG_ERR, "track config file path is too long");
 	return -1;
     }
+    path_len = snprintf(route_file, sizeof(route_file), "%sfahrstrassen.cs2", config_dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(route_file)) {
+	fprint_syslog(stderr, LOG_ERR, "route config file path is too long");
+	return -1;
+    }
     path_len = snprintf(loco_file, sizeof(loco_file), "%slokomotive.cs2", config_dir);
     if (path_len < 0 || (size_t)path_len >= sizeof(loco_file)) {
 	fprint_syslog(stderr, LOG_ERR, "config file path is too long");
 	return -1;
     }
+    path_len = snprintf(magnet_file, sizeof(magnet_file), "%smagnetartikel.cs2", config_dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(magnet_file)) {
+	fprint_syslog(stderr, LOG_ERR, "magnet config file path is too long");
+	return -1;
+    }
+    if (cs2_core_create_missing_config(loco_file,
+	    "[lokomotive]\nversion\n .major=0\n .minor=3\nsession\n .id=1\n") < 0 ||
+	cs2_core_create_missing_config(magnet_file,
+	    "[magnetartikel]\nversion\n .major=0\n .minor=1\n") < 0)
+	return -1;
+    track_exists = cs2_core_optional_config_exists(track_file);
+    cs2_core_optional_config_exists(route_file);
     if (!core->slave)
 	core->loco_document = cs2_config_document_load(loco_file, "lokomotive");
     if ((!core->slave && !core->loco_document) || cs2_core_load_locos(core, loco_file) < 0) {
@@ -993,12 +1058,6 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
     }
     if (core->slave)
 	return 0;
-    path_len = snprintf(magnet_file, sizeof(magnet_file), "%smagnetartikel.cs2", config_dir);
-    if (path_len < 0 || (size_t)path_len >= sizeof(magnet_file)) {
-	fprint_syslog(stderr, LOG_ERR, "magnet config file path is too long");
-	cs2_core_close(core);
-	return -1;
-    }
     core->magnet_document = cs2_config_document_load(magnet_file, "artikel");
     if (!core->loco_document || !core->magnet_document ||
 	core->loco_document->count != core->loco_count) {
@@ -1030,7 +1089,11 @@ int cs2_core_init(struct cs2_core_t *core, const struct cs2_core_io *io, char *c
 	return -1;
     }
     core->cfg.dir = config_dir;
-    page_name = cs2_config_read_track_file(track_file, page_name);
+    if (track_exists) {
+	char **loaded_pages = cs2_config_read_track_file(track_file, page_name);
+	if (loaded_pages)
+	    page_name = loaded_pages;
+    }
     if (cs2_core_load_status(core) < 0) {
 	cs2_core_close(core);
 	return -1;

@@ -630,6 +630,62 @@ class TestNativeGateway(unittest.TestCase):
         self.assertEqual(seq_of(recv_exact(client, 13)), 3)
 
     # ---- config data
+    def test_missing_track_and_route_configs_are_logged_and_do_not_prevent_startup(self):
+        names = (("gbs", "gleisbild.cs2"), ("fs", "fahrstrassen.cs2"))
+        for slave in (False, True):
+            for missing in ((0,), (1,), (0, 1)):
+                with self.subTest(slave=slave, missing=missing):
+                    config_dir = tempfile.mkdtemp(prefix="can2lan-optional-config-")
+                    self.addCleanup(shutil.rmtree, config_dir)
+                    shutil.copytree(CONFIG_DIR, config_dir, dirs_exist_ok=True)
+                    for index in missing:
+                        os.unlink(os.path.join(config_dir, names[index][1]))
+                    gw = Gateway(self, args=("-s",) if slave else (), config_dir=config_dir)
+                    if not slave:
+                        self.assertEqual(gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+                    output = gw.output()
+                    for index, (_, filename) in enumerate(names):
+                        message = "can't access " + os.path.join(config_dir, filename)
+                        if index in missing:
+                            self.assertIn(message, output)
+                            self.assertFalse(os.path.exists(os.path.join(config_dir, filename)))
+                        else:
+                            self.assertNotIn(message, output)
+                    if not slave:
+                        for index in missing:
+                            name, filename = names[index]
+                            request = bytes.fromhex("0040123408") + name.encode().ljust(8, b"\0")
+                            ack = bytes.fromhex("0041123408") + name.encode().ljust(8, b"\0")
+                            gw.udp_send(request)
+                            self.assertEqual(gw.udp_recv(), ack)
+                            self.assertEqual(gw.bus_recv(), frame_to_can(request))
+                            self.assertEqual(gw.bus_recv_packet(), ack)
+                            self.assertIsNone(gw.udp_recv(0.2))
+                            self.assertIsNone(gw.bus_recv(0.2))
+                            content = b"[test]\n"
+                            with open(os.path.join(config_dir, filename), "wb") as fp:
+                                fp.write(content)
+                            self.assertEqual(request_udp_config_content(self, gw, name), content)
+                    self.assertTrue(gw.alive())
+                    gw.stop()
+                    self.assertEqual(gw.proc.returncode, 0)
+
+    def test_missing_configs_are_served_after_startup(self):
+        config_dir = tempfile.mkdtemp(prefix="can2lan-empty-config-")
+        self.addCleanup(shutil.rmtree, config_dir)
+        shutil.copytree(CONFIG_DIR, config_dir, dirs_exist_ok=True)
+        for filename in ("lokomotive.cs2", "magnetartikel.cs2"):
+            os.unlink(os.path.join(config_dir, filename))
+        gw = Gateway(self, config_dir=config_dir)
+        self.assertEqual(gw.bus_recv(), frame_to_can(M_GLEISBOX_ALL_PROTO_ENABLE))
+        client = gw.connect()
+        for name, filename in (("loks", "lokomotive.cs2"), ("mags", "magnetartikel.cs2")):
+            with self.subTest(name=name):
+                content = request_udp_config_content(self, gw, name, tcp_clients=(client,))
+                with open(os.path.join(config_dir, filename), "rb") as fp:
+                    self.assertEqual(content, fp.read())
+        self.assertTrue(gw.alive())
+
     def test_udp_config_requests_are_answered_as_datagrams(self):
         config_dir = tempfile.mkdtemp(prefix="can2lan-track-test-")
         self.addCleanup(shutil.rmtree, config_dir)

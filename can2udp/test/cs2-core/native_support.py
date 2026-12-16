@@ -146,6 +146,7 @@ def load_lib():
         ("test_loco_create", [c_char_p, c_int], c_void_p),
         ("test_loco_destroy", [c_void_p], None),
         ("test_loco_count", [c_void_p], ctypes.c_size_t),
+        ("test_magnet_count", [c_void_p], ctypes.c_size_t),
         ("test_loco_name", [c_void_p, ctypes.c_size_t], c_char_p),
         ("test_loco_uid", [c_void_p, ctypes.c_size_t], ctypes.c_uint),
         ("test_loco_config_matches", [c_void_p, ctypes.c_size_t, ctypes.c_uint, c_char_p,
@@ -501,6 +502,8 @@ class LocoStateFixture:
         self.addCleanup(shutil.rmtree, self.dir, True)
         with open(os.path.join(self.dir, "gleisbild.cs2"), "w") as fp:
             fp.write("[gleisbild]\n")
+        with open(os.path.join(self.dir, "fahrstrassen.cs2"), "w") as fp:
+            fp.write("[fahrstrassen]\n")
         with open(os.path.join(self.dir, "magnetartikel.cs2"), "w") as fp:
             fp.write("[magnetartikel]\n")
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:

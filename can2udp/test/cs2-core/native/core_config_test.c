@@ -145,6 +145,10 @@ size_t test_loco_count(struct test_loco_core *test) {
     return test->core.loco_count;
 }
 
+size_t test_magnet_count(struct test_loco_core *test) {
+    return test->core.magnet_document ? test->core.magnet_document->count : 0;
+}
+
 const char *test_loco_name(struct test_loco_core *test, size_t index) {
     return test->core.locos[index].config.name;
 }

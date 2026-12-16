@@ -8,6 +8,57 @@ setUpModule = native_support.setUpModule
 tearDownModule = native_support.tearDownModule
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
+class TestNativeMissingConfig(LocoStateFixture, LibTestCase):
+    def test_missing_files_are_created_without_replacing_existing_files(self):
+        names = ("lokomotive.cs2", "magnetartikel.cs2")
+        original = (b"[lokomotive]\nsession\n .id=7\n"
+                    b"lokomotive\n .name=Existing\n .uid=0x4001\n")
+        magnet = b"[magnetartikel]\nartikel\n .id=1\n .name=Existing\n"
+        empty = (b"[lokomotive]\nversion\n .major=0\n .minor=3\nsession\n .id=1\n",
+                 b"[magnetartikel]\nversion\n .major=0\n .minor=1\n")
+        for slave in (0, 1):
+            for missing in ((0,), (1,), (0, 1)):
+                with self.subTest(slave=slave, missing=missing):
+                    for index, content in enumerate((original, magnet)):
+                        path = os.path.join(self.dir, names[index])
+                        with open(path, "wb") as fp:
+                            fp.write(content)
+                        if index in missing:
+                            os.unlink(path)
+                    for _ in range(2):
+                        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), slave)
+                        self.assertTrue(core)
+                        try:
+                            self.assertEqual(native_support.LIB.test_loco_count(core),
+                                             0 if 0 in missing else 1)
+                            if not slave:
+                                self.assertEqual(native_support.LIB.test_magnet_count(core),
+                                                 0 if 1 in missing else 1)
+                        finally:
+                            native_support.LIB.test_loco_destroy(core)
+                        for index, content in enumerate((original, magnet)):
+                            with open(os.path.join(self.dir, names[index]), "rb") as fp:
+                                self.assertEqual(fp.read(), empty[index] if index in missing else content)
+
+    def test_unreadable_existing_file_is_not_replaced(self):
+        path = os.path.join(self.dir, "lokomotive.cs2")
+        os.unlink(path)
+        os.mkdir(path)
+        magnet = os.path.join(self.dir, "magnetartikel.cs2")
+        with open(magnet, "rb") as fp:
+            original = fp.read()
+        with quiet_stderr():
+            self.assertFalse(native_support.LIB.test_loco_create(os.fsencode(self.dir), 0))
+        with open(magnet, "rb") as fp:
+            self.assertEqual(fp.read(), original)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_missing_directory_fails_startup(self):
+        with quiet_stderr():
+            self.assertFalse(native_support.LIB.test_loco_create(
+                os.fsencode(os.path.join(self.dir, "missing")), 0))
+
+@unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeMfxSession(LocoStateFixture, LibTestCase):
     def set_config(self, content):
         path = os.path.join(self.dir, "lokomotive.cs2")
