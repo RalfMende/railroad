@@ -10,6 +10,7 @@ struct cs2_core_loco {
     unsigned int direction;
     unsigned int function_count;
     unsigned int function_value[MAX_LOCO_FUNCTIONS];
+    int ms2_delete_stage;
 };
 
 struct cs2_core_status_value {

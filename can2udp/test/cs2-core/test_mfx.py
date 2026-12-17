@@ -69,6 +69,8 @@ class TestNativeMfxRegistration(MfxRegistrationFixture, unittest.TestCase):
             types = [line for line in function.splitlines() if line.startswith(" ..typ=")]
             actual.append(int(types[0].split("=")[1]) if types else 0)
         self.assertEqual(actual, expected)
+        self.assertIn(" ..dauer=-1\n", functions[7])
+        self.assertIn(" ..dauer=-1\n", functions[12])
 
     def test_function_count_is_bounded_at_supported_maximum(self):
         self.start_gateway()

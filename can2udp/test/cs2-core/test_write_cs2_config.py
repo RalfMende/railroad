@@ -325,6 +325,20 @@ class TestNativeLocoPersistence(MfxRegistrationFixture, unittest.TestCase):
 
 @unittest.skipUnless(native_support.native_available(), "native tests need Linux, gcc, zlib and SocketCAN headers")
 class TestNativeLocoWriting(LocoStateFixture, LibTestCase):
+    def test_observed_negative_direction_survives_roundtrip(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
+            fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=0x4005\n"
+                     " .typ=mfx\n .richtung=-1\n")
+        core = native_support.LIB.test_loco_create(os.fsencode(self.dir), 1)
+        self.assertTrue(core)
+        try:
+            path = os.path.join(self.dir, "roundtrip.cs2")
+            self.assertEqual(native_support.LIB.test_loco_print(core, 0, os.fsencode(path)), 0)
+            with open(path) as fp:
+                self.assertIn(" .richtung=-1\n", fp.read())
+        finally:
+            native_support.LIB.test_loco_destroy(core)
+
     def test_mfx_export_uses_loc_id_for_address_and_sid(self):
         with open(os.path.join(self.dir, "lokomotive.cs2"), "w") as fp:
             fp.write("[lokomotive]\nlokomotive\n .name=Test\n .uid=0x4123\n"

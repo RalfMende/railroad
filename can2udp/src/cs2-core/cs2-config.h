@@ -98,7 +98,7 @@ struct loco_data_t {
     unsigned int minor;
     unsigned int id;
     unsigned int uid;
-    unsigned int direction;
+    int32_t direction;
     int number;
     unsigned int velocity;
     unsigned int long_uid;

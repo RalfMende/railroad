@@ -966,10 +966,22 @@ static int read_loco_data_internal(char *config_file, int config_type, FILE *inp
 		loco->minor = strtoul(&line[L1_MINOR_LENGTH], NULL, 10);
 		debug_print("match minor:     >%u<\n", loco->minor);
 		break;
-	    case L1_DIRECTION:
-		loco->direction = strtoul(&line[L1_DIRECTION_LENGTH], NULL, 10);
-		debug_print("match direction: >%u<\n", loco->direction);
+	    case L1_DIRECTION: {
+		const char *value = &line[L1_DIRECTION_LENGTH];
+		char *end;
+		long direction;
+		errno = 0;
+		direction = strtol(value, &end, 10);
+		if (errno || end == value || *end ||
+		    direction < INT32_MIN || direction > INT32_MAX) {
+		    fprintf(stderr, "%s: invalid locomotive direction\n", __func__);
+		    syslog(LOG_ERR, "%s: invalid locomotive direction\n", __func__);
+		    goto cleanup;
+		}
+		loco->direction = (int32_t)direction;
+		debug_print("match direction: >%ld<\n", (long)loco->direction);
 		break;
+	    }
 	    case L1_VALUE:
 		loco->number = strtoul(&line[L1_VALUE_LENGTH], NULL, 10);
 		debug_print("match value:  >%d<\n", loco->number);

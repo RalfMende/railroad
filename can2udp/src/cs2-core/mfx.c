@@ -249,6 +249,7 @@ static int mfx_save_loco(struct cs2_core_t *core) {
 	    return -1;
 	loco.function[i].number = (uint8_t)i;
 	loco.function[i].type = (uint8_t)icon;
+	loco.function[i].duration = (core->mfx->function_symbols[i][0] & 0x80) ? -1 : 0;
 	if (!loco.function[i].type && (core->mfx->function_symbols[i][1] || core->mfx->function_symbols[i][2]))
 	    syslog(LOG_WARNING, "%s: no known %s icon for MFX function symbol %02x %02x %02x\n", __func__,
 		   core->mfx_symbol_set == CS2_MFX_SYMBOLS_CS2 ? "CS2" : "CS3",

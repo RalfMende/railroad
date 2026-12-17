@@ -95,6 +95,8 @@ struct cs2_ms2_sync {
     time_t deadline;
     struct cs2_ms2_bind *binds;
     int refresh_pending;
+    uint32_t *listed_uids;
+    size_t listed_count;
 };
 
 static void cs2_ms2_service(struct cs2_core_t *core);
@@ -1484,8 +1486,118 @@ static int cs2_core_enqueue_config_frames(void *arg, int destination,
     return 0;
 }
 
+static int cs2_ms2_info_has_field(const char *text, const char *field, size_t length) {
+    const char *line = text;
+    while (*line) {
+	const char *end = strchr(line, '\n');
+	const char *content = line;
+	size_t n = end ? (size_t)(end - line) : strlen(line);
+	if (n && line[n - 1] == '\r')
+	    n--;
+	while (n && (*content == ' ' || *content == '\t')) {
+	    content++;
+	    n--;
+	}
+	if (n >= length && memcmp(content, field, length) == 0 &&
+	    (n == length || content[length] == '='))
+	    return 1;
+	if (!end)
+	    break;
+	line = end + 1;
+    }
+    return 0;
+}
+
+static int cs2_ms2_preserved_section(const char *content, size_t length) {
+    return (length == 4 && memcmp(content, ".fkt", 4) == 0) ||
+	(length == 5 && memcmp(content, ".fkt2", 5) == 0) ||
+	(length == 11 && memcmp(content, ".funktionen", 11) == 0) ||
+	(length == 13 && memcmp(content, ".funktionen_2", 13) == 0) ||
+	(length == 7 && memcmp(content, ".mfxAdr", 7) == 0);
+}
+
+static char *cs2_ms2_preserve_captured(const struct cs2_config_document *document,
+				       size_t index, const char *info) {
+    const struct cs2_config_record *record = &document->records[index];
+    char *result = NULL;
+    size_t length = 0, pos;
+    FILE *output = open_memstream(&result, &length);
+    int skip = 0, copy = 0, failed = 0;
+    const char *line;
+
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't preserve captured locomotive:", strerror(errno));
+	return NULL;
+    }
+    for (line = info; *line && !failed;) {
+	const char *next = strchr(line, '\n');
+	const char *content = line;
+	size_t n = next ? (size_t)(next - line) : strlen(line);
+	size_t content_length;
+	if (n && line[n - 1] == '\r')
+	    n--;
+	while ((size_t)(content - line) < n && (*content == ' ' || *content == '\t'))
+	    content++;
+	content_length = n - (size_t)(content - line);
+	if (content_length && content[0] == '.' &&
+	    (content_length == 1 || content[1] != '.'))
+	    skip = cs2_ms2_preserved_section(content, content_length) ||
+		(content_length >= 8 && memcmp(content, ".blocks=", 8) == 0);
+	if (!skip && (fwrite(line, 1, n, output) != n || fputc('\n', output) == EOF))
+	    failed = 1;
+	if (!next)
+	    break;
+	line = next + 1;
+    }
+    pos = record->start;
+    while (pos < record->end && document->data[pos] != '\n')
+	pos++;
+    if (pos < record->end)
+	pos++;
+    while (pos < record->end && !failed) {
+	size_t start = pos, content, n, key_length;
+	while (pos < record->end && document->data[pos] != '\n')
+	    pos++;
+	n = pos - start;
+	if (pos < record->end)
+	    pos++;
+	if (n && document->data[start + n - 1] == '\r')
+	    n--;
+	content = start;
+	while (content < start + n &&
+	       (document->data[content] == ' ' || document->data[content] == '\t'))
+	    content++;
+	if (content < start + n && document->data[content] != '.')
+	    break;
+	if (content < start + n && document->data[content] == '.' &&
+	    (content + 1 == start + n || document->data[content + 1] != '.')) {
+	    key_length = 0;
+	    while (content + key_length < start + n &&
+		   document->data[content + key_length] != '=')
+		key_length++;
+	    copy = (key_length == 7 &&
+		    memcmp(document->data + content, ".blocks", 7) == 0) ||
+		cs2_ms2_preserved_section(document->data + content, n - (content - start)) ||
+		!cs2_ms2_info_has_field(info, document->data + content, key_length);
+	}
+	if (copy && (fwrite(document->data + start, 1, n, output) != n ||
+		     fputc('\n', output) == EOF))
+	    failed = 1;
+    }
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	syslog(LOG_ERR, "%s: can't preserve captured locomotive\n", __func__);
+	free(result);
+	return NULL;
+    }
+    return result;
+}
+
 static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t length,
-			       const char *expected) {
+			       const char *expected, int from_ms2) {
     struct cs2_core_t parsed = { 0 };
     struct cs2_core_loco *locos, *incoming;
     struct cs2_config_document *document;
@@ -1601,7 +1713,20 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
 	    goto cleanup;
 	}
     }
-    if (index < core->loco_count && incoming->config.type &&
+    if (from_ms2 && index < core->loco_count &&
+	(!incoming->config.type || strcmp(incoming->config.type, "mfx") == 0) &&
+	core->locos[index].config.type &&
+	strcmp(core->locos[index].config.type, "mfx") == 0 &&
+	core->locos[index].config.mfxuid &&
+	(incoming->config.mfxuid == core->locos[index].config.mfxuid ||
+	 (!incoming->config.mfxuid && incoming->config.uid == core->locos[index].config.uid)) &&
+	core->locos[index].config.mfx_block_count) {
+	merged_text = cs2_ms2_preserve_captured(core->loco_document, index, text);
+	if (!merged_text)
+	    goto cleanup;
+	text = merged_text;
+	length = strlen(text);
+    } else if (index < core->loco_count && incoming->config.type &&
 	strcmp(incoming->config.type, "mfx") == 0 &&
 	core->locos[index].config.type &&
 	strcmp(core->locos[index].config.type, "mfx") == 0 &&
@@ -1676,6 +1801,7 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
     if (index < core->loco_count) {
 	incoming->velocity = core->locos[index].velocity;
 	incoming->direction = core->locos[index].direction;
+	incoming->ms2_delete_stage = core->locos[index].ms2_delete_stage;
 	if (incoming->function_count < core->locos[index].function_count)
 	    incoming->function_count = core->locos[index].function_count;
 	memcpy(incoming->function_value, core->locos[index].function_value,
@@ -1897,6 +2023,7 @@ static int cs2_ms2_capture_import(struct cs2_core_t *core, struct cs2_ms2_bind *
 	}
 	loco.function[i].number = i;
 	loco.function[i].type = icon;
+	loco.function[i].duration = (symbol[0] & 0x80) ? -1 : 0;
 	functions |= UINT32_C(1) << i;
     }
     for (index = 0; index < core->loco_count; index++)
@@ -1969,7 +2096,8 @@ static int cs2_ms2_capture_import(struct cs2_core_t *core, struct cs2_ms2_bind *
 		 old->mfxAdr->volume == (starts[8] ? starts[8] + 1 : 0));
 	for (i = 0; i < MAX_LOCO_FUNCTIONS && same; i++)
 	    if ((functions & (UINT32_C(1) << i)) &&
-		old->function[i].type != loco.function[i].type)
+		(old->function[i].type != loco.function[i].type ||
+		 old->function[i].duration != loco.function[i].duration))
 		same = 0;
 	if (same && bind->captured) {
 	    return 1;
@@ -1979,7 +2107,7 @@ static int cs2_ms2_capture_import(struct cs2_core_t *core, struct cs2_ms2_bind *
     if (!info)
 	return -1;
     bind->dirty = 1;
-    result = cs2_ms2_import_loco(core, info, strlen(info), NULL);
+    result = cs2_ms2_import_loco(core, info, strlen(info), NULL, 0);
     free(info);
     if (result < 0)
 	return -1;
@@ -2025,7 +2153,7 @@ static int cs2_ms2_update_bound_sid(struct cs2_core_t *core, struct cs2_ms2_bind
     if (!info)
 	return -1;
     bind->dirty = 1;
-    result = cs2_ms2_import_loco(core, info, strlen(info), NULL);
+    result = cs2_ms2_import_loco(core, info, strlen(info), NULL, 0);
     free(info);
     return result;
 }
@@ -2256,6 +2384,179 @@ static int cs2_ms2_parse_list(struct cs2_ms2_sync *sync, char *text) {
     return 0;
 }
 
+static int cs2_ms2_remove_loco(struct cs2_core_t *core, size_t index) {
+    struct cs2_config_document *old = core->loco_document, *document;
+    struct cs2_ms2_bind **link;
+    size_t start, end, pos, length;
+    char *data;
+    uint32_t uid;
+
+    if (index >= core->loco_count || old->count != core->loco_count) {
+	syslog(LOG_ERR, "%s: inconsistent locomotive document\n", __func__);
+	return -1;
+    }
+    start = old->records[index].start;
+    end = old->records[index].end;
+    pos = start;
+    while (pos < end && old->data[pos] != '\n')
+	pos++;
+    if (pos < end)
+	pos++;
+    while (pos < end) {
+	size_t line = pos;
+	while (pos < end && old->data[pos] != '\n')
+	    pos++;
+	if (old->data[line] != ' ' && old->data[line] != '\t' &&
+	    old->data[line] != '.' && old->data[line] != '\r' &&
+	    old->data[line] != '\n') {
+	    end = line;
+	    break;
+	}
+	if (pos < end)
+	    pos++;
+    }
+    length = old->length - (end - start);
+    data = malloc(length + 1);
+    if (!data) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't remove MS2 locomotive:", strerror(errno));
+	return -1;
+    }
+    memcpy(data, old->data, start);
+    memcpy(data + start, old->data + end, old->length - end);
+    data[length] = '\0';
+    document = cs2_config_document_create(data, length, "lokomotive");
+    if (!document)
+	return -1;
+    if (document->count != core->loco_count - 1 ||
+	cs2_config_write_loco_file(core, document) < 0) {
+	syslog(LOG_ERR, "%s: can't persist MS2 locomotive removal\n", __func__);
+	cs2_config_document_free(document);
+	return -1;
+    }
+    uid = core->locos[index].config.mfxuid;
+    delete_loco_by_name(core->locos[index].config.name);
+    cs2_core_free_loco(&core->locos[index]);
+    memmove(&core->locos[index], &core->locos[index + 1],
+	    (core->loco_count - index - 1) * sizeof(*core->locos));
+    core->loco_count--;
+    core->loco_document = document;
+    cs2_config_document_free(old);
+    link = &core->ms2_sync->binds;
+    while (*link) {
+	struct cs2_ms2_bind *bind = *link;
+	if (bind->uid == uid) {
+	    *link = bind->next;
+	    cs2_ms2_free_bind(bind);
+	} else {
+	    link = &bind->next;
+	}
+    }
+    return 0;
+}
+
+struct cs2_ms2_list_entry {
+    char *name;
+    uint32_t uid;
+    int has_uid;
+};
+
+static int cs2_ms2_apply_list(struct cs2_core_t *core, char *text) {
+    struct cs2_ms2_sync *sync = core->ms2_sync;
+    struct cs2_ms2_list_entry *entries = NULL, *expanded;
+    size_t count = 0, i, j, uid_count = 0;
+    uint32_t *uids = NULL;
+    char *line, *save = NULL, *name = NULL;
+    uint32_t uid = 0;
+    int has_uid = 0, result = -1;
+
+    for (line = strtok_r(text, "\n", &save);; line = strtok_r(NULL, "\n", &save)) {
+	char *end;
+	while (line && (*line == ' ' || *line == '\t' || *line == '\r'))
+	    line++;
+	if (line) {
+	    end = line + strlen(line);
+	    while (end > line && end[-1] == '\r')
+		*--end = '\0';
+	}
+	if (!line || strncmp(line, ".idx=", 5) == 0 ||
+	    (name && strncmp(line, ".name=", 6) == 0)) {
+	    if (name && *name) {
+		if (count == SIZE_MAX / sizeof(*entries))
+		    goto failed;
+		expanded = realloc(entries, (count + 1) * sizeof(*entries));
+		if (!expanded)
+		    goto failed;
+		entries = expanded;
+		entries[count++] = (struct cs2_ms2_list_entry){ name, uid, has_uid };
+	    }
+	    name = NULL;
+	    uid = 0;
+	    has_uid = 0;
+	}
+	if (!line)
+	    break;
+	if (strncmp(line, ".name=", 6) == 0)
+	    name = line + 6;
+	else if (strncmp(line, ".mfxuid=", 8) == 0) {
+	    uid = (uint32_t)strtoul(line + 8, NULL, 16);
+	    has_uid = 1;
+	}
+    }
+    if (count) {
+	uids = malloc(count * sizeof(*uids));
+	if (!uids)
+	    goto failed;
+    }
+    for (i = 0; i < count; i++)
+	if (entries[i].has_uid && entries[i].uid)
+	    uids[uid_count++] = entries[i].uid;
+    for (i = 0; i < core->loco_count;) {
+	struct cs2_core_loco *loco = &core->locos[i];
+	int found = 0;
+	if (loco->ms2_delete_stage == 2) {
+	    for (j = 0; j < count; j++)
+		if ((entries[j].has_uid && entries[j].uid == loco->config.mfxuid) ||
+		    strcmp(entries[j].name, loco->config.name) == 0) {
+		    found = 1;
+		    break;
+		}
+	    if (!found) {
+		if (cs2_ms2_remove_loco(core, i) < 0)
+		    goto cleanup;
+		continue;
+	    }
+	}
+	loco->ms2_delete_stage = 0;
+	i++;
+    }
+    free(sync->listed_uids);
+    sync->listed_uids = uids;
+    sync->listed_count = uid_count;
+    uids = NULL;
+    result = 0;
+    goto cleanup;
+failed:
+    fprint_syslog_wc(stderr, LOG_ERR, "can't record MS2 locomotive list:", strerror(errno));
+cleanup:
+    free(uids);
+    free(entries);
+    return result;
+}
+
+static int cs2_ms2_process_list(struct cs2_core_t *core, char *text) {
+    char *copy = strdup(text);
+    int result;
+    if (!copy) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't copy MS2 locomotive list:", strerror(errno));
+	return -1;
+    }
+    result = cs2_ms2_parse_list(core->ms2_sync, copy);
+    free(copy);
+    if (result == 0)
+	result = cs2_ms2_apply_list(core, text);
+    return result;
+}
+
 static int cs2_ms2_parse_names(struct cs2_ms2_sync *sync, char *text, int need_count) {
     char *line, *save = NULL;
     int header = 0, count_found = 0;
@@ -2338,7 +2639,7 @@ static int cs2_ms2_complete(struct cs2_config_data_t *rx, cs2_config_send_fn sen
 	if (sync->stage == MS2_DONE || sync->stage == MS2_SEND_LIST) {
 	    cs2_ms2_clear_names(sync);
 	    cs2_ms2_begin_batch(sync);
-	    valid = cs2_ms2_parse_list(sync, text) == 0;
+	    valid = cs2_ms2_process_list(core, text) == 0;
 	    sync->stage = valid && sync->count ? MS2_SEND_INFO : MS2_DONE;
 	} else {
 	    sync->refresh_pending = 1;
@@ -2347,14 +2648,14 @@ static int cs2_ms2_complete(struct cs2_config_data_t *rx, cs2_config_send_fn sen
     } else if (sync->stage == MS2_WAIT_INFO || sync->stage == MS2_DONE) {
 	const char *expected = sync->stage == MS2_WAIT_INFO ? sync->names[sync->index] : NULL;
 	valid = strncmp(text, "[lokomotive]", 12) == 0 &&
-	    cs2_ms2_import_loco(core, text, length, expected) == 0;
+	    cs2_ms2_import_loco(core, text, length, expected, 1) == 0;
 	if (!valid)
 	    syslog(LOG_ERR, "%s: ignoring invalid MS2 locomotive stream\n", __func__);
 	if (sync->stage == MS2_WAIT_INFO)
 	    cs2_ms2_next_loco(sync);
     } else {
 	valid = (sync->stage == MS2_WAIT_LIST ?
-		 cs2_ms2_parse_list(sync, text) :
+		 cs2_ms2_process_list(core, text) :
 		 cs2_ms2_parse_names(sync, text, sync->stage == MS2_WAIT_COUNT)) == 0;
 	if (!valid) {
 	    sync->stage = MS2_DONE;
@@ -2520,13 +2821,53 @@ static int cs2_ms2_frame(struct cs2_core_t *core, unsigned char *frame, uint32_t
 
     if (!sync)
 	return 0;
+    if (hash == sync->hash &&
+	header == CS2_CAN_COMMAND_ID(CS2_CMD_MFX_VERIFY) && frame[4] == 6 &&
+	frame[5] == 0 && frame[6] == 0 && frame[7] == 0 && frame[8] == 0) {
+	uint16_t sid = ((uint16_t)frame[9] << 8) | frame[10];
+	size_t i, j, match = SIZE_MAX;
+	for (i = 0; i < core->loco_count; i++) {
+	    struct cs2_core_loco *loco = &core->locos[i];
+	    if (!sid || !loco->config.type || strcmp(loco->config.type, "mfx") != 0 ||
+		loco->config.uid != 0x4000U + sid || !loco->config.mfxuid)
+		continue;
+	    if (match != SIZE_MAX) {
+		syslog(LOG_WARNING, "%s: ambiguous MS2 locomotive SID %u\n", __func__, sid);
+		return 0;
+	    }
+	    match = i;
+	}
+	if (match != SIZE_MAX) {
+	    struct cs2_core_loco *loco = &core->locos[match];
+	    for (j = 0; j < sync->listed_count; j++)
+		if (sync->listed_uids[j] == loco->config.mfxuid) {
+		    loco->ms2_delete_stage = 1;
+		    break;
+		}
+	}
+    } else if (hash == sync->hash && header == CS2_CAN_SYSTEM_REQUEST &&
+	       frame[4] == 5 && frame[9] == CS2_SUBCMD_LOCO_CYCLE_STOP) {
+	uint32_t loc_id;
+	size_t i;
+	memcpy(&loc_id, frame + 5, sizeof(loc_id));
+	loc_id = ntohl(loc_id);
+	for (i = 0; i < core->loco_count; i++)
+	    if (core->locos[i].ms2_delete_stage == 1 &&
+		core->locos[i].config.uid == loc_id)
+		core->locos[i].ms2_delete_stage = 2;
+    }
     if (header == (CS2_CAN_COMMAND_ID(CS2_CMD_MFX_BIND) | CS2_CAN_RESPONSE_BIT) &&
 	frame[4] == 6) {
 	uint32_t uid;
 	uint16_t sid = ((uint16_t)frame[9] << 8) | frame[10];
+	size_t i;
 	memcpy(&uid, &frame[5], sizeof(uid));
+	uid = ntohl(uid);
+	for (i = 0; i < core->loco_count; i++)
+	    if (core->locos[i].config.mfxuid == uid)
+		core->locos[i].ms2_delete_stage = 0;
 	if (sid > 0 && sid <= 0x3fff)
-	    cs2_ms2_record_bind(core, ntohl(uid), sid);
+	    cs2_ms2_record_bind(core, uid, sid);
 	return 0;
     }
     if ((canid & (0xffU << CS2_CAN_COMMAND_SHIFT)) ==
@@ -2596,6 +2937,7 @@ static void cs2_ms2_close(struct cs2_core_t *core) {
     }
     free(sync->rx.stream_data);
     free(sync->rx.decoded_data);
+    free(sync->listed_uids);
     free(sync);
     core->ms2_sync = NULL;
 }

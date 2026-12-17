@@ -64,7 +64,7 @@ void print_loco(FILE *file, struct loco_data_t *l, unsigned int mask) {
     else
 	fprintf(file, "lokomotive\n");
     fprintf(file, " .name=%s\n", l->name);
-    if (l->direction) fprintf(file, " .richtung=%u\n", l->direction);
+    if (l->direction) fprintf(file, " .richtung=%ld\n", (long)l->direction);
     fprintf(file, " .uid=0x%x\n", l->uid);
     if (mask & MFXDEC)
 	fprintf(file, " .adresse=%u\n", mfx ? address : l->uid & 0xff);
@@ -592,7 +592,9 @@ char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
 	    if (fwrite(document->data + start, 1, n, output) != n ||
 		fputc('\n', output) == EOF ||
 		((functions & (1U << number)) &&
-		 fprintf(output, " ..typ=%u\n", loco->function[number].type) < 0))
+		 fprintf(output, " ..typ=%u\n ..dauer=%ld\n",
+			 loco->function[number].type,
+			 (long)loco->function[number].duration) < 0))
 		failed = 1;
 	    continue;
 	}
@@ -603,6 +605,12 @@ char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
 		memcmp(document->data + content, ".mfxAdr", 7) == 0;
 	}
 	if (in_mfx && functions) {
+	    if (n - (content - start) >= 10 &&
+		memcmp(document->data + content, "..numfunc=", 10) == 0) {
+		if (fprintf(output, " ..numfunc=16\n") < 0)
+		    failed = 1;
+		continue;
+	    }
 	    for (field = 0; field < sizeof(addresses) / sizeof(addresses[0]); field++) {
 		size_t field_length = strlen(addresses[field].name);
 		unsigned int block = addresses[field].block;
@@ -633,8 +641,10 @@ char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
 	    (n - (content - start) >= 8 &&
 	     memcmp(document->data + content, ".blocks=", 8) == 0) ||
 	    (in_function && (functions & (1U << number)) &&
-	     n - (content - start) >= 6 &&
-	     memcmp(document->data + content, "..typ=", 6) == 0))
+	     ((n - (content - start) >= 6 &&
+	       memcmp(document->data + content, "..typ=", 6) == 0) ||
+	      (n - (content - start) >= 8 &&
+	       memcmp(document->data + content, "..dauer=", 8) == 0))))
 	    continue;
 	if (fwrite(document->data + start, 1, n, output) != n ||
 	    fputc('\n', output) == EOF)
@@ -656,9 +666,10 @@ char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
     }
     for (number = 0; number < MAX_LOCO_FUNCTIONS && !failed; number++) {
 	if ((functions & (1U << number)) && !(used & (1U << number)) &&
-	    fprintf(output, " .%s\n ..nr=%u\n ..typ=%u\n",
+	    fprintf(output, " .%s\n ..nr=%u\n ..typ=%u\n ..dauer=%ld\n",
 		    number < 16 ? "funktionen" : "funktionen_2",
-		    number, loco->function[number].type) < 0)
+		    number, loco->function[number].type,
+		    (long)loco->function[number].duration) < 0)
 	    failed = 1;
     }
     if (ferror(output))

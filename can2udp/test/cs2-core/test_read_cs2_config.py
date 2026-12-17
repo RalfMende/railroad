@@ -227,7 +227,8 @@ class TestNativeLocoState(LocoStateFixture, LibTestCase):
         finally:
             native_support.LIB.test_loco_destroy(maximum)
 
-        invalid = ("1024", "-1", "1x", " ".join(str(i) for i in range(65)))
+        invalid = ("1024", "0 0 12 16 64 176 124 312 65535 0",
+                   "-1", "1x", " ".join(str(i) for i in range(65)))
         for blocks in invalid:
             with self.subTest(blocks=blocks[:32]):
                 core = create_with_blocks(blocks)
