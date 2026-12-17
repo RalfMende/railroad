@@ -90,11 +90,15 @@ int test_core_identity_frames(uint32_t uid, int can) {
 struct test_loco_core {
     struct cs2_core_t core;
     char dir[MAXLINE];
+    unsigned int config_requests;
 };
 
 static int test_loco_can(void *arg, unsigned char *frame) {
-    (void)arg;
-    (void)frame;
+    struct test_loco_core *test = arg;
+    uint32_t canid;
+    memcpy(&canid, frame, sizeof(canid));
+    if (((ntohl(canid) >> 17) & 0xff) == CS2_CMD_CONFIG_REQUEST)
+	test->config_requests++;
     return 0;
 }
 
@@ -113,6 +117,7 @@ struct test_loco_core *test_loco_create(const char *dir, int slave) {
 	return NULL;
     }
     test->core.slave = slave;
+    io.arg = test;
     io.can_enqueue = test_loco_can;
     io.can_free = test_loco_can_free;
     if (cs2_core_init(&test->core, &io, test->dir) < 0) {
@@ -237,6 +242,24 @@ void test_loco_handle_udp(struct test_loco_core *test, unsigned char *frame) {
 
 void test_loco_service(struct test_loco_core *test) {
     cs2_core_service(&test->core);
+}
+
+unsigned int test_loco_config_requests(struct test_loco_core *test) {
+    return test->config_requests;
+}
+
+int test_loco_expire_capture(struct test_loco_core *test) {
+    struct timespec now;
+    struct cs2_ms2_bind *bind;
+    if (!test->core.ms2_sync || clock_gettime(CLOCK_MONOTONIC, &now) < 0 ||
+	now.tv_sec < 2)
+	return -1;
+    bind = test->core.ms2_sync->binds;
+    if (!bind || !bind->capture_deadline)
+	return -1;
+    bind->capture_deadline = now.tv_sec - 1;
+    cs2_core_service(&test->core);
+    return 0;
 }
 
 int test_loco_expire_ms2(struct test_loco_core *test) {

@@ -177,7 +177,7 @@ static int mfx_name_in_use(struct cs2_core_t *core, const char *name) {
     return 0;
 }
 
-static int mfx_function_icon(enum cs2_mfx_symbol_set set, const uint8_t symbol[3]) {
+int mfx_function_icon(enum cs2_mfx_symbol_set set, const uint8_t symbol[3]) {
     size_t i;
     int pass;
 

@@ -165,6 +165,8 @@ def load_lib():
         ("test_loco_handle_can", [c_void_p, c_char_p], None),
         ("test_loco_handle_udp", [c_void_p, c_char_p], None),
         ("test_loco_service", [c_void_p], None),
+        ("test_loco_config_requests", [c_void_p], ctypes.c_uint),
+        ("test_loco_expire_capture", [c_void_p], c_int),
         ("test_loco_expire_ms2", [c_void_p], c_int),
     ]:
         func = getattr(LIB, name)

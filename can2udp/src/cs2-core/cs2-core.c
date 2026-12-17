@@ -61,12 +61,26 @@ enum cs2_ms2_stage {
     MS2_WAIT_INFO, MS2_DONE
 };
 
+struct cs2_ms2_cv {
+    uint16_t number;
+    uint64_t requested, received;
+    uint8_t values[64];
+    int function_request;
+    struct cs2_ms2_cv *next;
+};
+
 struct cs2_ms2_bind {
     uint32_t uid;
     uint16_t sid;
     char name[17];
     int in_flight;
     int dirty;
+    int captured;
+    int capture_failed;
+    int list_seen;
+    int discard_info;
+    time_t capture_deadline;
+    struct cs2_ms2_cv *cvs;
     struct cs2_ms2_bind *next;
 };
 
@@ -86,6 +100,7 @@ struct cs2_ms2_sync {
 static void cs2_ms2_service(struct cs2_core_t *core);
 static void cs2_ms2_close(struct cs2_core_t *core);
 static int cs2_ms2_frame(struct cs2_core_t *core, unsigned char *frame, uint32_t canid);
+static void cs2_ms2_free_bind(struct cs2_ms2_bind *bind);
 
 /* master mode: interval of the periodic CAN member ping in seconds */
 #define PING_TIME 10
@@ -1475,6 +1490,7 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
     struct cs2_core_loco *locos, *incoming;
     struct cs2_config_document *document;
     size_t index;
+    char *merged_text = NULL, *old_name = NULL;
     int result = -1;
 
     if (read_loco_memory_pure(text, length, cs2_core_add_loco, &parsed) != 0 ||
@@ -1487,6 +1503,16 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
 	(expected && strcmp(incoming->config.name, expected) != 0)) {
 	syslog(LOG_ERR, "%s: MS2 locomotive does not match the request\n", __func__);
 	goto cleanup;
+    }
+    if (expected && incoming->config.type &&
+	strcmp(incoming->config.type, "mfx") == 0 && incoming->config.mfxuid) {
+	struct cs2_ms2_bind *bind;
+	for (bind = core->ms2_sync->binds; bind; bind = bind->next)
+	    if (bind->uid == incoming->config.mfxuid && bind->discard_info) {
+		syslog(LOG_NOTICE, "%s: ignoring stale MS2 locomotive response\n", __func__);
+		result = 0;
+		goto cleanup;
+	    }
     }
     {
 	struct cs2_ms2_bind *bind;
@@ -1511,6 +1537,35 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
     for (index = 0; index < core->loco_count; index++)
 	if (strcmp(core->locos[index].config.name, incoming->config.name) == 0)
 	    break;
+    if (incoming->config.type && strcmp(incoming->config.type, "mfx") == 0 &&
+	incoming->config.mfxuid) {
+	size_t other, uid_index = core->loco_count;
+	for (other = 0; other < core->loco_count; other++) {
+	    const struct loco_data_t *config = &core->locos[other].config;
+	    if (config->type && strcmp(config->type, "mfx") == 0 &&
+		config->mfxuid == incoming->config.mfxuid) {
+		if (uid_index != core->loco_count) {
+		    syslog(LOG_ERR, "%s: ambiguous MS2 decoder UID 0x%08x\n",
+			   __func__, incoming->config.mfxuid);
+		    goto cleanup;
+		}
+		uid_index = other;
+	    }
+	}
+	if (uid_index != core->loco_count) {
+	    if (index != core->loco_count && index != uid_index) {
+		syslog(LOG_ERR, "%s: MS2 locomotive name belongs to another decoder\n", __func__);
+		goto cleanup;
+	    }
+	    index = uid_index;
+	} else if (index < core->loco_count && core->locos[index].config.type &&
+		   strcmp(core->locos[index].config.type, "mfx") == 0 &&
+		   core->locos[index].config.mfxuid &&
+		   core->locos[index].config.mfxuid != incoming->config.mfxuid) {
+	    syslog(LOG_ERR, "%s: MS2 locomotive name belongs to another decoder\n", __func__);
+	    goto cleanup;
+	}
+    }
     if (index < core->loco_count) {
 	size_t other;
 	for (other = index + 1; other < core->loco_count; other++)
@@ -1523,9 +1578,62 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
 	syslog(LOG_ERR, "%s: too many locomotives\n", __func__);
 	goto cleanup;
     }
+    {
+	unsigned int address;
+	size_t other;
+	if (cs2_mfx_loco_address(&incoming->config, &address))
+	    for (other = 0; other < core->loco_count; other++)
+		if (other != index && core->locos[other].config.uid == incoming->config.uid) {
+		    syslog(LOG_WARNING, "%s: locomotive UID 0x%x is already assigned\n",
+			   __func__, incoming->config.uid);
+		    goto cleanup;
+		}
+    }
     if (core->loco_document->count != core->loco_count) {
 	syslog(LOG_ERR, "%s: inconsistent locomotive document\n", __func__);
 	goto cleanup;
+    }
+    if (index < core->loco_count &&
+	strcmp(core->locos[index].config.name, incoming->config.name) != 0) {
+	old_name = strdup(core->locos[index].config.name);
+	if (!old_name) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't preserve locomotive name:", strerror(errno));
+	    goto cleanup;
+	}
+    }
+    if (index < core->loco_count && incoming->config.type &&
+	strcmp(incoming->config.type, "mfx") == 0 &&
+	core->locos[index].config.type &&
+	strcmp(core->locos[index].config.type, "mfx") == 0 &&
+	incoming->config.mfxuid &&
+	incoming->config.mfxuid == core->locos[index].config.mfxuid &&
+	!incoming->config.mfx_block_count && core->locos[index].config.mfx_block_count) {
+	size_t merged_length = 0, i;
+	FILE *output = open_memstream(&merged_text, &merged_length);
+	int failed;
+	if (!output) {
+	    fprint_syslog_wc(stderr, LOG_ERR, "can't preserve MFX blocks:", strerror(errno));
+	    goto cleanup;
+	}
+	failed = fwrite(text, 1, length, output) != length;
+	if (!failed && length && text[length - 1] != '\n')
+	    failed = fputc('\n', output) == EOF;
+	if (!failed)
+	    failed = fputs(" .blocks=", output) == EOF;
+	for (i = 0; i < core->locos[index].config.mfx_block_count && !failed; i++)
+	    failed = fprintf(output, "%s%u", i ? " " : "",
+			     core->locos[index].config.mfx_blocks[i]) < 0;
+	if (!failed)
+	    failed = fputc('\n', output) == EOF;
+	if (ferror(output))
+	    failed = 1;
+	if (fclose(output) != 0)
+	    failed = 1;
+	if (failed) {
+	    syslog(LOG_ERR, "%s: can't preserve MFX blocks\n", __func__);
+	    goto cleanup;
+	}
+	text = merged_text;
     }
     document = cs2_config_replace_loco(core->loco_document, index, text, &incoming->config);
     if (!document)
@@ -1580,7 +1688,7 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
     memset(incoming, 0, sizeof(*incoming));
     cs2_config_document_free(core->loco_document);
     core->loco_document = document;
-    delete_loco_by_name(core->locos[index].config.name);
+    delete_loco_by_name(old_name ? old_name : core->locos[index].config.name);
     if (add_loco(&core->locos[index].config) != 0)
 	syslog(LOG_ERR, "%s: can't update legacy locomotive data\n", __func__);
     {
@@ -1593,7 +1701,7 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
 			       strcmp(bind->name, core->locos[index].config.name) == 0)) &&
 		core->locos[index].config.uid == 0x4000U + bind->sid) {
 		*link = bind->next;
-		free(bind);
+		cs2_ms2_free_bind(bind);
 	    } else {
 		link = &bind->next;
 	    }
@@ -1601,12 +1709,392 @@ static int cs2_ms2_import_loco(struct cs2_core_t *core, const char *text, size_t
     }
     result = 0;
 cleanup:
+    free(merged_text);
+    free(old_name);
     if (parsed.locos) {
 	for (index = 0; index < parsed.loco_count; index++)
 	    cs2_core_free_loco(&parsed.locos[index]);
 	free(parsed.locos);
     }
     return result;
+}
+
+static struct cs2_ms2_cv *cs2_ms2_cv(struct cs2_ms2_bind *bind, uint16_t number,
+				     int create) {
+    struct cs2_ms2_cv *cv;
+    for (cv = bind->cvs; cv; cv = cv->next)
+	if (cv->number == number)
+	    return cv;
+    if (!create)
+	return NULL;
+    cv = calloc(1, sizeof(*cv));
+    if (!cv) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't allocate MS2 decoder CV:", strerror(errno));
+	return NULL;
+    }
+    cv->number = number;
+    cv->next = bind->cvs;
+    bind->cvs = cv;
+    return cv;
+}
+
+static void cs2_ms2_clear_cvs(struct cs2_ms2_bind *bind) {
+    struct cs2_ms2_cv *cv = bind->cvs;
+    while (cv) {
+	struct cs2_ms2_cv *next = cv->next;
+	free(cv);
+	cv = next;
+    }
+    bind->cvs = NULL;
+}
+
+static void cs2_ms2_free_bind(struct cs2_ms2_bind *bind) {
+    cs2_ms2_clear_cvs(bind);
+    free(bind);
+}
+
+static void cs2_ms2_capture_fail(struct cs2_ms2_bind *bind) {
+    if (!bind->capture_failed)
+	syslog(LOG_WARNING, "%s: MS2 MFX capture failed for UID 0x%08x\n",
+	       __func__, bind->uid);
+    bind->capture_failed = 1;
+    cs2_ms2_clear_cvs(bind);
+}
+
+static int cs2_ms2_capture_deadline(struct cs2_ms2_bind *bind) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 capture clock:", strerror(errno));
+	return -1;
+    }
+    /* Use the existing clone-ms2-loco transaction watchdog. */
+    bind->capture_deadline = now.tv_sec + 60;
+    return 0;
+}
+
+static int cs2_ms2_cv_has(const struct cs2_ms2_cv *cv, unsigned int index) {
+    return cv && (cv->received & (UINT64_C(1) << index));
+}
+
+static void cs2_ms2_capture_complete(struct cs2_core_t *core, struct cs2_ms2_bind *bind) {
+    if (!bind->captured && core->ms2_sync->stage == MS2_WAIT_INFO)
+	bind->discard_info = 1;
+    bind->captured = 1;
+}
+
+static int cs2_ms2_capture_import(struct cs2_core_t *core, struct cs2_ms2_bind *bind) {
+    struct cs2_ms2_cv *table = cs2_ms2_cv(bind, 4, 0);
+    struct cs2_ms2_cv *name_cv = cs2_ms2_cv(bind, 3, 0);
+    struct loco_data_t loco = { 0 };
+    unsigned int starts[MAX_MFX_BLOCKS] = { 0 }, i, count = 16;
+    uint32_t functions = 0;
+    unsigned int fields = 0;
+    char name[64], *info;
+    size_t index, name_length = 0;
+    int result;
+
+    if (!cs2_ms2_cv_has(table, 0) || table->values[0] != 0x17 ||
+	!cs2_ms2_cv_has(name_cv, 0) || name_cv->values[0] != 0x18)
+	return 0;
+    for (i = 1; i <= 16; i++) {
+	uint8_t value;
+	if (!cs2_ms2_cv_has(name_cv, i))
+	    return 0;
+	value = name_cv->values[i];
+	if (!value)
+	    break;
+	if (value < 0x20 || value == 0x7f) {
+	    syslog(LOG_WARNING, "%s: invalid MS2 decoder name\n", __func__);
+	    return -1;
+	}
+	name[name_length++] = (char)value;
+    }
+    if (!name_length)
+	return -1;
+    name[name_length] = '\0';
+    for (i = 1; i < 64; i++) {
+	struct cs2_ms2_cv *header;
+	unsigned int start, type;
+	if (!cs2_ms2_cv_has(table, i))
+	    return 0;
+	if (!table->values[i])
+	    break;
+	start = (unsigned int)table->values[i] * 4U;
+	header = cs2_ms2_cv(bind, start, 0);
+	if (!cs2_ms2_cv_has(header, 0) || !cs2_ms2_cv_has(header, 1))
+	    return 0;
+	type = header->values[1];
+	if (header->values[0] != 1 || !type || type >= MAX_MFX_BLOCKS ||
+	    starts[type]) {
+	    syslog(LOG_WARNING, "%s: invalid MS2 decoder block table\n", __func__);
+	    return -1;
+	}
+	starts[type] = start;
+	if (count <= type)
+	    count = type + 1;
+    }
+    if (i == 64)
+	return 0;
+    if (!starts[4])
+	return 0;
+    if (starts[4] > 1022 || starts[5] > 1020 ||
+	starts[7] > 1011 || starts[8] > 1022) {
+	syslog(LOG_WARNING, "%s: MS2 decoder block address out of range\n", __func__);
+	return -1;
+    }
+    if (starts[5]) {
+	struct cs2_ms2_cv *accel = cs2_ms2_cv(bind, starts[5] + 2, 0);
+	struct cs2_ms2_cv *speed = cs2_ms2_cv(bind, starts[5] + 3, 0);
+	struct cs2_ms2_cv *tacho = cs2_ms2_cv(bind, starts[5] + 4, 0);
+	if (cs2_ms2_cv_has(accel, 0) && accel->values[0] == 0x13 &&
+	    cs2_ms2_cv_has(accel, 1) && cs2_ms2_cv_has(accel, 2)) {
+	    loco.acc_delay = accel->values[1];
+	    loco.slow_down_delay = accel->values[2];
+	    fields |= CS2_MFX_CAPTURE_AV | CS2_MFX_CAPTURE_BV;
+	}
+	if (cs2_ms2_cv_has(speed, 0) && speed->values[0] == 0x17 &&
+	    cs2_ms2_cv_has(speed, 1) && cs2_ms2_cv_has(speed, 2)) {
+	    loco.vmin = speed->values[1];
+	    loco.vmax = speed->values[2];
+	    fields |= CS2_MFX_CAPTURE_VMIN | CS2_MFX_CAPTURE_VMAX;
+	}
+	if (cs2_ms2_cv_has(tacho, 0) && tacho->values[0] == 0x18 &&
+	    cs2_ms2_cv_has(tacho, 1) && cs2_ms2_cv_has(tacho, 2)) {
+	    loco.tmax = tacho->values[1] | ((unsigned int)tacho->values[2] << 8);
+	    fields |= CS2_MFX_CAPTURE_TACHOMAX;
+	}
+    }
+    if (starts[8]) {
+	struct cs2_ms2_cv *volume = cs2_ms2_cv(bind, starts[8] + 1, 0);
+	if (cs2_ms2_cv_has(volume, 0) && volume->values[0] == 0x10 &&
+	    cs2_ms2_cv_has(volume, 1)) {
+	    loco.volume = volume->values[1];
+	    fields |= CS2_MFX_CAPTURE_VOLUME;
+	}
+    }
+    /*
+     * The observed MS2 fast registration reads 32 consecutive function
+     * symbols with index 1 and count 3, without reading their CA types.
+     * Other layouts are not imported without a verified mapping.
+     */
+    for (i = 0; i < MAX_LOCO_FUNCTIONS; i++) {
+	struct cs2_ms2_cv *cv = cs2_ms2_cv(bind, starts[4] + 1U + i, 0);
+	uint8_t symbol[3];
+	int icon;
+	if (!cv || !cv->function_request ||
+	    (cs2_ms2_cv_has(cv, 0) && cv->values[0] != 0x10) ||
+	    (cv->requested & UINT64_C(0xe)) != UINT64_C(0xe) ||
+	    (cv->received & UINT64_C(0xe)) != UINT64_C(0xe))
+	    return 0;
+	memcpy(symbol, cv->values + 1, sizeof(symbol));
+	icon = mfx_function_icon(core->mfx_symbol_set, symbol);
+	if (icon < 0)
+	    return -1;
+	if (!icon && (symbol[0] || symbol[1] || symbol[2])) {
+	    syslog(LOG_WARNING, "%s: unknown MS2 MFX function symbol %02x %02x %02x\n",
+		   __func__, symbol[0], symbol[1], symbol[2]);
+	    return -1;
+	}
+	loco.function[i].number = i;
+	loco.function[i].type = icon;
+	functions |= UINT32_C(1) << i;
+    }
+    for (index = 0; index < core->loco_count; index++)
+	if (core->locos[index].config.type &&
+	    strcmp(core->locos[index].config.type, "mfx") == 0 &&
+	    core->locos[index].config.mfxuid == bind->uid)
+	    break;
+    for (i = 0; i < core->loco_count; i++)
+	if (i != index && core->locos[i].config.uid == 0x4000U + bind->sid) {
+	    syslog(LOG_WARNING, "%s: MS2 SID %u is already assigned\n", __func__, bind->sid);
+	    return 0;
+	}
+    if (index < core->loco_count) {
+	size_t other;
+	const struct mfxAdr_t *adr = core->locos[index].config.mfxAdr;
+	for (other = index + 1; other < core->loco_count; other++)
+	    if (core->locos[other].config.type &&
+		strcmp(core->locos[other].config.type, "mfx") == 0 &&
+		core->locos[other].config.mfxuid == bind->uid) {
+		syslog(LOG_ERR, "%s: ambiguous MS2 decoder UID 0x%08x\n", __func__, bind->uid);
+		return -1;
+	    }
+	if (adr && ((!starts[7] && adr->address) ||
+		    (!starts[5] && (adr->xcel || adr->speedtable)))) {
+	    syslog(LOG_WARNING, "%s: incomplete blocks for existing MFX addresses\n", __func__);
+	    return -1;
+	}
+	loco.name = core->locos[index].config.name;
+    } else {
+	unsigned int suffix = 0;
+	char decoder_name[17];
+	strcpy(decoder_name, name);
+	for (;;) {
+	    size_t other;
+	    for (other = 0; other < core->loco_count; other++)
+		if (strcmp(core->locos[other].config.name, name) == 0)
+		    break;
+	    if (other == core->loco_count)
+		break;
+	    if (++suffix > 9999) {
+		syslog(LOG_ERR, "%s: can't generate a unique MFX name\n", __func__);
+		return -1;
+	    }
+	    snprintf(name, sizeof(name), "%s (MFX %u)", decoder_name, suffix);
+	}
+	loco.name = name;
+    }
+    loco.type = "mfx";
+    loco.uid = 0x4000U + bind->sid;
+    loco.sid = loco.address = bind->sid;
+    loco.mfxuid = bind->uid;
+    loco.mfx_block_count = count;
+    memcpy(loco.mfx_blocks, starts, sizeof(starts));
+    if (index < core->loco_count) {
+	const struct loco_data_t *old = &core->locos[index].config;
+	int same = old->uid == loco.uid && old->mfx_block_count == count &&
+	    memcmp(old->mfx_blocks, loco.mfx_blocks, count * sizeof(starts[0])) == 0 &&
+	    (!(fields & CS2_MFX_CAPTURE_AV) || old->acc_delay == loco.acc_delay) &&
+	    (!(fields & CS2_MFX_CAPTURE_BV) || old->slow_down_delay == loco.slow_down_delay) &&
+	    (!(fields & CS2_MFX_CAPTURE_VMIN) || old->vmin == loco.vmin) &&
+	    (!(fields & CS2_MFX_CAPTURE_VMAX) || old->vmax == loco.vmax) &&
+	    (!(fields & CS2_MFX_CAPTURE_VOLUME) || old->volume == loco.volume) &&
+	    (!(fields & CS2_MFX_CAPTURE_TACHOMAX) || old->tmax == loco.tmax);
+	if (same && old->mfxAdr)
+	    same = (!old->mfxAdr->address || old->mfxAdr->address == starts[7] + 12) &&
+		(!old->mfxAdr->xcel || old->mfxAdr->xcel == starts[5] + 2) &&
+		(!old->mfxAdr->speedtable || old->mfxAdr->speedtable == starts[5] + 3) &&
+		(!old->mfxAdr->function || old->mfxAdr->function == starts[4] + 1) &&
+		(!old->mfxAdr->volume ||
+		 old->mfxAdr->volume == (starts[8] ? starts[8] + 1 : 0));
+	for (i = 0; i < MAX_LOCO_FUNCTIONS && same; i++)
+	    if ((functions & (UINT32_C(1) << i)) &&
+		old->function[i].type != loco.function[i].type)
+		same = 0;
+	if (same && bind->captured) {
+	    return 1;
+	}
+    }
+    info = cs2_config_merge_mfx_loco(core->loco_document, index, &loco, functions, fields);
+    if (!info)
+	return -1;
+    bind->dirty = 1;
+    result = cs2_ms2_import_loco(core, info, strlen(info), NULL);
+    free(info);
+    if (result < 0)
+	return -1;
+    cs2_ms2_capture_complete(core, bind);
+    if (cs2_ms2_capture_deadline(bind) < 0)
+	bind->capture_deadline = 0;
+    syslog(LOG_NOTICE, "%s: captured MS2 MFX decoder 0x%08x SID %u\n",
+	   __func__, bind->uid, bind->sid);
+    return 1;
+}
+
+static int cs2_ms2_update_bound_sid(struct cs2_core_t *core, struct cs2_ms2_bind *bind) {
+    size_t index, other;
+    struct loco_data_t loco;
+    char *info;
+    int result;
+
+    for (index = 0; index < core->loco_count; index++)
+	if (core->locos[index].config.type &&
+	    strcmp(core->locos[index].config.type, "mfx") == 0 &&
+	    core->locos[index].config.mfxuid == bind->uid)
+	    break;
+    if (index == core->loco_count)
+	return 0;
+    for (other = 0; other < core->loco_count; other++)
+	if (other != index && core->locos[other].config.uid == 0x4000U + bind->sid) {
+	    syslog(LOG_WARNING, "%s: MS2 SID %u is already assigned\n", __func__, bind->sid);
+	    return -1;
+	}
+    for (other = index + 1; other < core->loco_count; other++)
+	if (core->locos[other].config.type &&
+	    strcmp(core->locos[other].config.type, "mfx") == 0 &&
+	    core->locos[other].config.mfxuid == bind->uid) {
+	    syslog(LOG_ERR, "%s: ambiguous MS2 decoder UID 0x%08x\n", __func__, bind->uid);
+	    return -1;
+	}
+    if (core->locos[index].config.uid == 0x4000U + bind->sid)
+	return 0;
+    loco = core->locos[index].config;
+    loco.uid = 0x4000U + bind->sid;
+    loco.address = loco.sid = bind->sid;
+    info = cs2_config_merge_mfx_loco(core->loco_document, index, &loco, 0, 0);
+    if (!info)
+	return -1;
+    bind->dirty = 1;
+    result = cs2_ms2_import_loco(core, info, strlen(info), NULL);
+    free(info);
+    return result;
+}
+
+static void cs2_ms2_capture_read(struct cs2_core_t *core, uint32_t canid,
+				 const unsigned char *frame) {
+    struct cs2_ms2_bind *bind, *match = NULL;
+    struct cs2_ms2_cv *cv;
+    uint32_t loc_id;
+    uint16_t encoded;
+    unsigned int index;
+    int response = (canid & CS2_CAN_RESPONSE_BIT) != 0;
+
+    if (frame[4] < 6)
+	return;
+    memcpy(&loc_id, frame + 5, sizeof(loc_id));
+    loc_id = ntohl(loc_id);
+    for (bind = core->ms2_sync->binds; bind; bind = bind->next)
+	if (!bind->capture_failed && loc_id == 0x4000U + bind->sid) {
+	    if (match) {
+		syslog(LOG_WARNING, "%s: ambiguous MS2 decoder SID\n", __func__);
+		return;
+	    }
+	    match = bind;
+	}
+    if (!match)
+	return;
+    if ((!response && frame[4] != 7) || (response && frame[4] != 6 && frame[4] != 7))
+	return;
+    encoded = ((uint16_t)frame[9] << 8) | frame[10];
+    index = encoded >> 10;
+    cv = cs2_ms2_cv(match, encoded & 0x3ff, !response);
+    if (!cv) {
+	if (!response)
+	    cs2_ms2_capture_fail(match);
+	return;
+    }
+    if (!response) {
+	unsigned int count = frame[11], i;
+	if (!count || count > 63 || index + count > 64) {
+	    syslog(LOG_WARNING, "%s: invalid MS2 decoder read length\n", __func__);
+	    cs2_ms2_capture_fail(match);
+	    return;
+	}
+	for (i = index; i < index + count; i++)
+	    cv->requested |= UINT64_C(1) << i;
+	if (match->captured)
+	    for (i = index; i < index + count; i++)
+		cv->received &= ~(UINT64_C(1) << i);
+	if (index == 1 && count == 3)
+	    cv->function_request = 1;
+    } else if (cv->requested & (UINT64_C(1) << index)) {
+	if (frame[4] == 6) {
+	    syslog(LOG_WARNING, "%s: MS2 decoder CV read failed\n", __func__);
+	    if (!match->captured)
+		cs2_ms2_capture_fail(match);
+	    return;
+	}
+	cv->values[index] = frame[11];
+	cv->received |= UINT64_C(1) << index;
+	if (cs2_ms2_capture_import(core, match) < 0) {
+	    cs2_ms2_capture_fail(match);
+	    return;
+	}
+    } else {
+	return;
+    }
+    if (!match->captured && cs2_ms2_capture_deadline(match) < 0)
+	cs2_ms2_capture_fail(match);
 }
 
 static void cs2_ms2_clear_names(struct cs2_ms2_sync *sync) {
@@ -1628,8 +2116,10 @@ static void cs2_ms2_begin_batch(struct cs2_ms2_sync *sync) {
     sync->refresh_pending = 0;
 }
 
-static void cs2_ms2_record_bind(struct cs2_ms2_sync *sync, uint32_t uid, uint16_t sid) {
+static void cs2_ms2_record_bind(struct cs2_core_t *core, uint32_t uid, uint16_t sid) {
+    struct cs2_ms2_sync *sync = core->ms2_sync;
     struct cs2_ms2_bind *bind;
+    int changed;
     for (bind = sync->binds; bind && bind->uid != uid; bind = bind->next)
 	;
     if (!bind) {
@@ -1642,12 +2132,30 @@ static void cs2_ms2_record_bind(struct cs2_ms2_sync *sync, uint32_t uid, uint16_
 	bind->next = sync->binds;
 	sync->binds = bind;
     }
+    changed = bind->sid && bind->sid != sid;
     bind->sid = sid;
     bind->dirty = 1;
-    sync->refresh_pending = 1;
+    if (!uid) {
+	cs2_ms2_capture_fail(bind);
+    } else if (changed && bind->captured) {
+	if (cs2_ms2_update_bound_sid(core, bind) < 0 ||
+	    cs2_ms2_capture_import(core, bind) < 0)
+	    cs2_ms2_capture_fail(bind);
+    } else {
+	if (!bind->captured && cs2_ms2_update_bound_sid(core, bind) < 0)
+	    cs2_ms2_capture_fail(bind);
+	if (changed && bind->cvs && !bind->capture_failed &&
+	    cs2_ms2_capture_import(core, bind) < 0)
+	    cs2_ms2_capture_fail(bind);
+	if (cs2_ms2_capture_deadline(bind) < 0)
+	    cs2_ms2_capture_fail(bind);
+    }
 }
 
 static void cs2_ms2_next_loco(struct cs2_ms2_sync *sync) {
+    struct cs2_ms2_bind *bind;
+    for (bind = sync->binds; bind; bind = bind->next)
+	bind->discard_info = 0;
     if (sync->index < sync->count)
 	sync->index++;
     sync->stage = sync->index < sync->count ? MS2_SEND_INFO : MS2_DONE;
@@ -1691,8 +2199,15 @@ static int cs2_ms2_list_name(struct cs2_ms2_sync *sync, const char *name,
 	return cs2_ms2_add_name(sync, name);
     if (has_uid)
 	for (bind = sync->binds; bind; bind = bind->next)
-	    if (bind->in_flight && bind->uid == uid)
-		strcpy(bind->name, name);
+	    if (bind->uid == uid) {
+		if (bind->in_flight)
+		    strcpy(bind->name, name);
+		if (!bind->captured || !bind->list_seen) {
+		    bind->list_seen = 1;
+		    bind->dirty = 1;
+		    return 0;
+		}
+	    }
     return cs2_ms2_add_name(sync, name);
 }
 
@@ -1883,6 +2398,32 @@ static void cs2_ms2_service(struct cs2_core_t *core) {
 
     if (!sync)
 	return;
+    {
+	struct cs2_ms2_bind **link = &sync->binds;
+	while (*link) {
+	    struct cs2_ms2_bind *bind = *link;
+	    if (bind->captured && !bind->in_flight && bind->capture_deadline) {
+		if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+		    fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 capture clock:", strerror(errno));
+		} else if (now.tv_sec >= bind->capture_deadline) {
+		    *link = bind->next;
+		    cs2_ms2_free_bind(bind);
+		    continue;
+		}
+	    }
+	    if (!bind->captured && !bind->capture_failed && bind->capture_deadline) {
+		if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+		    fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 capture clock:", strerror(errno));
+		    cs2_ms2_capture_fail(bind);
+		} else if (now.tv_sec >= bind->capture_deadline) {
+		    syslog(LOG_WARNING, "%s: incomplete MS2 MFX capture for UID 0x%08x\n",
+			   __func__, bind->uid);
+		    cs2_ms2_capture_fail(bind);
+		}
+	    }
+	    link = &bind->next;
+	}
+    }
     if (sync->deadline) {
 	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
 	    fprint_syslog_wc(stderr, LOG_ERR, "can't read MS2 sync clock:", strerror(errno));
@@ -1909,7 +2450,7 @@ static void cs2_ms2_service(struct cs2_core_t *core) {
     if (sync->stage == MS2_DONE) {
 	struct cs2_ms2_bind *bind;
 	for (bind = sync->binds; bind; bind = bind->next) {
-	    if (bind->in_flight && !bind->dirty)
+	    if (bind->in_flight && !bind->dirty && !bind->captured)
 		syslog(LOG_WARNING, "%s: MS2 locomotive UID 0x%08x SID %u not synchronized\n",
 		       __func__, bind->uid, bind->sid);
 	    bind->in_flight = 0;
@@ -1985,9 +2526,12 @@ static int cs2_ms2_frame(struct cs2_core_t *core, unsigned char *frame, uint32_t
 	uint16_t sid = ((uint16_t)frame[9] << 8) | frame[10];
 	memcpy(&uid, &frame[5], sizeof(uid));
 	if (sid > 0 && sid <= 0x3fff)
-	    cs2_ms2_record_bind(sync, ntohl(uid), sid);
+	    cs2_ms2_record_bind(core, ntohl(uid), sid);
 	return 0;
     }
+    if ((canid & (0xffU << CS2_CAN_COMMAND_SHIFT)) ==
+	CS2_CAN_COMMAND_ID(CS2_CMD_READ_CONFIG))
+	cs2_ms2_capture_read(core, canid, frame);
     if (header == CS2_CAN_PING_RESPONSE && frame[4] == 8 &&
 	frame[11] == 0 && frame[12] >= 0x30 && frame[12] <= 0x3f &&
 	sync->stage == MS2_WAIT_VERSION) {
@@ -2048,7 +2592,7 @@ static void cs2_ms2_close(struct cs2_core_t *core) {
     cs2_ms2_clear_names(sync);
     for (bind = sync->binds; bind; bind = next) {
 	next = bind->next;
-	free(bind);
+	cs2_ms2_free_bind(bind);
     }
     free(sync->rx.stream_data);
     free(sync->rx.decoded_data);

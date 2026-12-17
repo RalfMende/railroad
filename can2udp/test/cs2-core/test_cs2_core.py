@@ -231,6 +231,158 @@ class TestNativeMS2LocoSync(unittest.TestCase):
         for i in range(0, len(wire), 8):
             self.gw.bus_send(canid, wire[i:i + 8], dlc=8)
 
+    def passive_cv(self, cv, index, values, sid=1):
+        loc_id = (0x4000 + sid).to_bytes(4, "big")
+        encoded = ((index << 10) | cv).to_bytes(2, "big")
+        self.gw.bus_send(0x000ebf0b, loc_id + encoded + bytes([len(values)]), dlc=7)
+        for offset, value in enumerate(values):
+            encoded = (((index + offset) << 10) | cv).to_bytes(2, "big")
+            self.gw.bus_send(0x000f434d, loc_id + encoded + bytes([value]), dlc=7)
+
+    def fail_passive_read(self, sid):
+        loc_id = (0x4000 + sid).to_bytes(4, "big")
+        self.gw.bus_send(0x000ebf0b, loc_id + b"\0\0\1", dlc=7)
+        self.gw.bus_send(0x000f434d, loc_id + b"\0\0", dlc=6)
+
+    def passive_decoder(self, sid=1):
+        self.passive_cv(0, 0, [1, 1], sid)
+        self.passive_cv(3, 0, [0x18, ord("B")], sid)
+        self.passive_cv(4, 0, [0x17, 3], sid)
+        self.passive_cv(4, 2, [5, 16, 44, 49, 78, 84, 90, 0], sid)
+        for cv, block_type in ((12, 2), (20, 3), (64, 4), (176, 5),
+                               (196, 6), (312, 7), (336, 9), (360, 13)):
+            self.passive_cv(cv, 0, [1, block_type], sid)
+        self.passive_cv(178, 0, [0x13, 20, 20], sid)
+        self.passive_cv(179, 0, [0x17, 4, 180], sid)
+        self.passive_cv(3, 1, b"BR 120 TeunHocks", sid)
+        for n in range(32):
+            symbol = (3, 3, 0) if n == 0 else (11, 11, 0) if n == 3 else (0, 0, 0)
+            self.passive_cv(65 + n, 1, symbol, sid)
+
+    def test_passive_mfx_capture_sid_collision_then_second_bind(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980001"), dlc=6)
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        self.passive_decoder()
+        self.assertIsNone(self.gw.bus_recv(0.2))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.stream(b"[lokliste]\n .idx=0\n .name=BR 120 TeunHocks\n"
+                    b" .uid=0x4006\n .mfxuid=0x73f6de98\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .uid=0x4006\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertEqual(data.count(b" .mfxuid=0x73f6de98\n"), 1)
+        self.assertIn(b" .adresse=0x6\n .sid=0x6\n", data)
+        self.assertIn(b" .blocks=0 0 12 20 64 176 196 312 0 336 0 0 0 360 0 0\n", data)
+        self.assertIn(b" .funktionen\n ..nr=0\n ..typ=2\n", data)
+        self.assertIn(b" .av=20\n .bv=20\n .vmin=4\n .vmax=180\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_passive_mfx_capture_needs_only_one_bind(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.passive_decoder(sid=6)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .mfxuid=0x73f6de98\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .name=BR 120 TeunHocks\n", data)
+        self.assertIn(b" .uid=0x4006\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        self.passive_cv(180, 0, [0x18, 120, 0], sid=6)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .tachomax=120\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .tachomax=120\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+
+    def test_passive_mfx_capture_preserves_existing_fields(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
+        for _ in range(3):
+            self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4001\n"
+                    b" .typ=mfx\n .mfxuid=0x73f6de98\n .icon=retained\n"
+                    b" .future=retained\n .fkt\n ..nr=0\n ..typ=5\n"
+                    b" ..dauer=-1\n ..future=retained\n"
+                    b" .mfxAdr\n ..addr=1\n ..xcel=1\n ..speedtable=1\n"
+                    b" ..volume=5\n ..func=1\n ..future=retained\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980001"), dlc=6)
+        self.passive_decoder()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .blocks=0 0 12 20 64" in data:
+                break
+            time.sleep(0.01)
+        self.assertEqual(data.count(b" .mfxuid=0x73f6de98\n"), 1)
+        self.assertIn(b" .name=Existing\n", data)
+        self.assertIn(b" .icon=retained\n .future=retained\n", data)
+        self.assertIn(b" ..nr=0\n ..typ=2\n ..dauer=-1\n ..future=retained\n", data)
+        self.assertIn(b" .mfxAdr\n ..addr=324\n ..xcel=178\n ..speedtable=179\n"
+                      b" ..volume=0\n ..func=65\n ..future=retained\n", data)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4001\n"
+                    b" .typ=mfx\n .mfxuid=0x73f6de98\n .av=30\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with open(self.path, "rb") as file:
+                data = file.read()
+            if b" .av=30\n" in data:
+                break
+            time.sleep(0.01)
+        self.assertIn(b" .av=30\n", data)
+        self.assertIn(b" .blocks=0 0 12 20 64", data)
+
+    def test_failed_passive_read_does_not_request_lokinfo(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980001"), dlc=6)
+        self.gw.bus_send(0x000ebf0b, bytes.fromhex("00004001000001"), dlc=7)
+        self.gw.bus_send(0x000f434d, bytes.fromhex("000040010000"), dlc=6)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        self.stream(b"[lokliste]\n .idx=0\n .name=New\n .mfxuid=0x73f6de98\n")
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
+    def test_failed_capture_during_list_does_not_request_lokinfo(self):
+        self.start_ms2(5)
+        self.assertIsNotNone(self.gw.bus_recv_packet())
+        self.stream(b"[lokliste]\n")
+        text = b"[lokliste]\n .idx=0\n .name=New\n .uid=0x4006\n .mfxuid=0x73f6de98\n"
+        wire = text.ljust((len(text) + 7) // 8 * 8, b"\0")
+        self.gw.bus_send(0x0042634d, len(text).to_bytes(4, "big")
+                         + crc_ccitt(wire).to_bytes(2, "big") + b"\0", dlc=7)
+        self.gw.bus_send(0x0042634d, wire[:8], dlc=8)
+        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.fail_passive_read(6)
+        for i in range(8, len(wire), 8):
+            self.gw.bus_send(0x0042634d, wire[i:i + 8], dlc=8)
+        self.assertIsNone(self.gw.bus_recv(0.3))
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), self.original)
+
     def test_modern_ms2_imports_and_replaces_by_name_even_after_stop(self):
         self.gw.bus_send(0x00000300, b"\0\0\0\0\0", dlc=5)
         self.start_ms2(5)
@@ -434,127 +586,6 @@ class TestNativeMS2LocoSync(unittest.TestCase):
         self.assertIn(b" .name=BR 120 TeunHocks\n", data)
         self.assertIsNone(self.gw.bus_recv(0.3))
 
-    def test_bind_refreshes_existing_loco_and_later_sid(self):
-        self.start_ms2(5)
-        self.assertIsNotNone(self.gw.bus_recv_packet())
-        self.stream(b"[lokliste]\n")
-        request = bytes.fromhex("00404b0f08")
-        for sid in (1, 6):
-            self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de98") + sid.to_bytes(2, "big"), dlc=6)
-            self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-            self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n"
-                        b" .mfxuid=0x73f6de98\n")
-            self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
-                             [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
-            self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x"
-                        + f"{0x4000 + sid:x}".encode()
-                        + b"\n .mfxuid=0x73f6de98\n .typ=mfx\n")
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                with open(self.path, "rb") as file:
-                    data = file.read()
-                if (f" .uid=0x{0x4000 + sid:x}\n".encode() in data
-                        and b" .mfxuid=0x73f6de98\n" in data):
-                    break
-                time.sleep(0.01)
-            self.assertIn(f" .uid=0x{0x4000 + sid:x}\n".encode(), data)
-        self.assertEqual(data.count(b" .name=Existing\n"), 1)
-        self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
-        self.assertIsNone(self.gw.bus_recv(0.3))
-
-    def test_bind_during_unsolicited_list_waits_for_stream(self):
-        self.start_ms2(5)
-        self.assertIsNotNone(self.gw.bus_recv_packet())
-        self.stream(b"[lokliste]\n")
-        text = b"[lokliste]\n .idx=0\n .name=New\n .uid=0x4006\n .mfxuid=0x73f6de98\n"
-        wire = text.ljust((len(text) + 7) // 8 * 8, b"\0")
-        self.gw.bus_send(0x0042634d, len(text).to_bytes(4, "big")
-                         + crc_ccitt(wire).to_bytes(2, "big") + b"\0", dlc=7)
-        self.gw.bus_send(0x0042634d, wire[:8], dlc=8)
-        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
-        self.assertIsNone(self.gw.bus_recv(0.2))
-        for i in range(8, len(wire), 8):
-            self.gw.bus_send(0x0042634d, wire[i:i + 8], dlc=8)
-        request = bytes.fromhex("00404b0f08")
-        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
-                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
-        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n"
-                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
-        self.assertIsNone(self.gw.bus_recv(0.3))
-
-    def test_new_bind_during_lokinfo_rejects_stale_sid_and_retries(self):
-        self.start_ms2(5)
-        request = bytes.fromhex("00404b0f08")
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        self.stream(b"[lokliste]\n")
-        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980001"), dlc=6)
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        listing = b"[lokliste]\n .idx=0\n .name=Existing\n .mfxuid=0x73f6de98\n"
-        self.stream(listing)
-        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
-                         [request + b"lokinfo\0", request + b"Existing", request + bytes(8)])
-        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
-        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4001\n"
-                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        with open(self.path, "rb") as file:
-            self.assertEqual(file.read(), self.original)
-        self.stream(listing)
-        for _ in range(3):
-            self.assertIsNotNone(self.gw.bus_recv_packet())
-        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4006\n"
-                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            with open(self.path, "rb") as file:
-                data = file.read()
-            if b" .uid=0x4006\n" in data:
-                break
-            time.sleep(0.01)
-        self.assertIn(b" .uid=0x4006\n", data)
-        self.assertIsNone(self.gw.bus_recv(0.3))
-
-    def test_bind_before_loco_is_listed_waits_for_later_list(self):
-        self.start_ms2(5)
-        request = bytes.fromhex("00404b0f08")
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        self.stream(b"[lokliste]\n")
-        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        self.stream(b"[lokliste]\n")
-        self.assertIsNone(self.gw.bus_recv(0.3))
-        with open(self.path, "rb") as file:
-            self.assertEqual(file.read(), self.original)
-        self.stream(b"[lokliste]\n .idx=0\n .name=New\n .mfxuid=0x73f6de98\n")
-        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
-                         [request + b"lokinfo\0", request + b"New\0\0\0\0\0", request + bytes(8)])
-        self.stream(b"[lokomotive]\nlok\n .name=New\n .uid=0x4006\n"
-                    b" .mfxuid=0x73f6de98\n .typ=mfx\n")
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            with open(self.path, "rb") as file:
-                data = file.read()
-            if b" .name=New\n" in data:
-                break
-            time.sleep(0.01)
-        self.assertIn(b" .uid=0x4006\n", data)
-
-    def test_bind_rejects_lokinfo_with_different_mfx_uid(self):
-        self.start_ms2(5)
-        request = bytes.fromhex("00404b0f08")
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        self.stream(b"[lokliste]\n")
-        self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
-        self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n .mfxuid=0x73f6de98\n")
-        for _ in range(3):
-            self.assertIsNotNone(self.gw.bus_recv_packet())
-        self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4006\n"
-                    b" .mfxuid=0x73f4865b\n .typ=mfx\n")
-        self.assertIsNone(self.gw.bus_recv(0.3))
-        with open(self.path, "rb") as file:
-            self.assertEqual(file.read(), self.original)
-
     def test_unsolicited_list_during_lokinfo_is_not_lost(self):
         self.start_ms2(5)
         request = bytes.fromhex("00404b0f08")
@@ -604,25 +635,23 @@ class TestNativeMS2LocoSync(unittest.TestCase):
         for i in range(0, 23 * 8, 8):
             self.gw.bus_send(0x0042bf0b, payload[i:i + 8], dlc=8)
         self.gw.bus_send(0x0005434d, bytes.fromhex("73f6de980006"), dlc=6)
+        self.fail_passive_read(6)
         for i in range(23 * 8, len(payload), 8):
             self.gw.bus_send(0x0042bf0b, payload[i:i + 8], dlc=8)
         self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
                          [request + b"lokinfo\0", request + b"260 417-", request + b"1 DB\0\0\0\0"])
         self.stream(b"[lokomotive]\nlok\n .name=260 417-1 DB\n .uid=0x4005\n"
                     b" .mfxuid=0x73f4865b\n .typ=mfx\n", canid=0x0042bf0b)
-        self.assertEqual([self.gw.bus_recv_packet() for _ in range(3)],
-                         [request + b"lokinfo\0", request + b"BR 120 T", request + b"eunHocks"])
-        self.stream(b"[lokomotive]\nlok\n .name=BR 120 TeunHocks\n .uid=0x4006\n"
-                    b" .mfxuid=0x73f6de98\n .typ=mfx\n", canid=0x0042bf0b)
+        self.assertIsNone(self.gw.bus_recv(0.3))
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             with open(self.path, "rb") as file:
                 data = file.read()
-            if b" .mfxuid=0x73f6de98\n" in data:
+            if b" .mfxuid=0x73f4865b\n" in data:
                 break
             time.sleep(0.01)
-        self.assertIn(b" .name=BR 120 TeunHocks\n", data)
-        self.assertIn(b" .uid=0x4006\n", data)
+        self.assertIn(b" .name=260 417-1 DB\n", data)
+        self.assertNotIn(b" .name=BR 120 TeunHocks\n", data)
         self.assertIn(b" .name=Other\n .uid=0x4003\n", data)
         self.assertIsNone(self.gw.bus_recv(0.3))
 
@@ -650,7 +679,7 @@ class TestNativeMS2LocoSync(unittest.TestCase):
         self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
         self.stream(b"[lokliste]\n")
         self.gw.bus_send(0x0005434d, bytes.fromhex("000000000006"), dlc=6)
-        self.assertEqual(self.gw.bus_recv_packet(), request + b"lokliste")
+        self.assertIsNone(self.gw.bus_recv(0.3))
         self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
         for _ in range(3):
             self.assertIsNotNone(self.gw.bus_recv_packet())
@@ -695,6 +724,75 @@ class TestNativeMS2LocoState(LibTestCase):
         self.stream(b"[lokliste]\n .idx=0\n .name=Existing\n")
         native_support.LIB.test_loco_service(self.core)
 
+    def passive_cv(self, cv, index, values, sid=6):
+        loc_id = (0x4000 + sid).to_bytes(4, "big")
+        encoded = ((index << 10) | cv).to_bytes(2, "big")
+        self.handle(bytes.fromhex("000ebf0b07") + loc_id + encoded + bytes([len(values)]) + b"\0")
+        for offset, value in enumerate(values):
+            encoded = (((index + offset) << 10) | cv).to_bytes(2, "big")
+            self.handle(bytes.fromhex("000f434d07") + loc_id + encoded + bytes([value]) + b"\0")
+
+    def capture_engine(self, first_symbol=(3, 3, 0)):
+        self.handle(bytes.fromhex("0005434d0673f6de9800060000"))
+        self.passive_cv(3, 0, [0x18])
+        self.passive_cv(3, 1, b"Engine\0")
+        self.passive_cv(4, 0, [0x17, 16, 44, 78, 0, 0, 0, 0, 0, 0])
+        for cv, block_type in ((64, 4), (176, 5), (312, 7)):
+            self.passive_cv(cv, 0, [1, block_type])
+        for n in range(32):
+            self.passive_cv(65 + n, 1, first_symbol if n == 0 else (0, 0, 0))
+
+    def test_passive_mfx_capture_updates_live_state_without_status_writes(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        self.capture_engine()
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 2)
+        self.assertEqual(native_support.LIB.test_loco_name(self.core, 1), b"Engine")
+        self.assertEqual(native_support.LIB.test_loco_uid(self.core, 1), 0x4006)
+        self.assertEqual(native_support.LIB.test_loco_function_type(self.core, 1, 0), 2)
+        self.assertEqual(native_support.LIB.test_loco_mfx_block(self.core, 1, 4), 64)
+        with open(self.path, "rb") as file:
+            saved = file.read()
+        self.handle(bytes.fromhex("0009634d060000400600640000"))
+        self.assertEqual(native_support.LIB.test_loco_velocity(self.core, 1), 100)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), saved)
+
+    def test_inflight_lokinfo_does_not_replace_passive_capture(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n .idx=0\n .name=Engine\n")
+        native_support.LIB.test_loco_service(self.core)
+        self.capture_engine()
+        with open(self.path, "rb") as file:
+            captured = file.read()
+        text = (b"[lokomotive]\nlok\n .name=Engine\n .uid=0x4006\n"
+                b" .typ=mfx\n .mfxuid=0x73f6de98\n .fkt\n ..typ=5\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        self.assertEqual(native_support.LIB.test_loco_function_type(self.core, 1, 0), 2)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), captured)
+
+    def test_later_ms2_rename_keeps_captured_loco_and_blocks(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        self.capture_engine()
+        text = (b"[lokomotive]\nlok\n .name=Renamed\n .uid=0x4006\n"
+                b" .typ=mfx\n .mfxuid=0x73f6de98\n .av=30\n")
+        self.stream(b"".join(line.ljust((len(line) + 7) // 8 * 8, b" ")
+                             for line in text.splitlines(keepends=True)))
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 2)
+        self.assertEqual(native_support.LIB.test_loco_name(self.core, 1), b"Renamed")
+        self.assertEqual(native_support.LIB.test_loco_mfx_block(self.core, 1, 4), 64)
+        with open(self.path, "rb") as file:
+            data = file.read()
+        self.assertNotIn(b" .name=Engine\n", data)
+        self.assertIn(b" .name=Renamed\n", data)
+        self.assertIn(b" .blocks=0 0 0 0 64 176 0 312", data)
+
     def test_internal_state_changes_and_live_status_does_not_write_file(self):
         self.start_info()
         self.stream(b"[lokomotive]\nlok\n .name=Existing\n .uid=0x4002\n .typ=mfx\n"
@@ -732,6 +830,51 @@ class TestNativeMS2LocoState(LibTestCase):
         self.assertEqual(native_support.LIB.test_loco_uid(self.core, 0), 0x4001)
         self.assertEqual(native_support.LIB.test_loco_name(self.core, 1), b"New")
 
+    def test_incomplete_passive_mfx_capture_times_out_without_lokinfo(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        requests = native_support.LIB.test_loco_config_requests(self.core)
+        self.handle(bytes.fromhex("0005434d0673f6de9800060000"))
+        self.handle(bytes.fromhex("000ebf0b070000400600000200"))
+        self.handle(bytes.fromhex("000f434d070000400600000100"))
+        native_support.LIB.test_loco_service(self.core)
+        self.assertEqual(native_support.LIB.test_loco_config_requests(self.core), requests)
+        with open(self.path, "rb") as file:
+            original = file.read()
+        self.assertEqual(native_support.LIB.test_loco_expire_capture(self.core), 0)
+        self.assertEqual(native_support.LIB.test_loco_config_requests(self.core), requests)
+        with open(self.path, "rb") as file:
+            self.assertEqual(file.read(), original)
+
+    def test_unterminated_block_table_does_not_replace_loco(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        self.handle(bytes.fromhex("0005434d0673f6de9800060000"))
+        self.passive_cv(3, 0, [0x18])
+        self.passive_cv(3, 1, b"Engine\0")
+        self.passive_cv(4, 0, [0x17, 3, 5, 16, 44, 49, 78, 84, 90, 91])
+        for cv, block_type in ((12, 2), (20, 3), (64, 4), (176, 5),
+                               (196, 6), (312, 7), (336, 9), (360, 13), (364, 14)):
+            self.passive_cv(cv, 0, [1, block_type])
+        for n in range(32):
+            self.passive_cv(65 + n, 1, (3, 3, 0) if n == 0 else (0, 0, 0))
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 1)
+        requests = native_support.LIB.test_loco_config_requests(self.core)
+        self.assertEqual(native_support.LIB.test_loco_expire_capture(self.core), 0)
+        self.assertEqual(native_support.LIB.test_loco_config_requests(self.core), requests)
+
+    def test_unknown_passive_function_symbol_does_not_request_lokinfo(self):
+        self.handle(bytes.fromhex("0031634d080102030405370030"))
+        native_support.LIB.test_loco_service(self.core)
+        self.stream(b"[lokliste]\n")
+        requests = native_support.LIB.test_loco_config_requests(self.core)
+        self.capture_engine(first_symbol=(3, 0xfe, 0xfe))
+        self.assertEqual(native_support.LIB.test_loco_count(self.core), 1)
+        native_support.LIB.test_loco_service(self.core)
+        self.assertEqual(native_support.LIB.test_loco_config_requests(self.core), requests)
+
     def test_single_bind_imports_loco_into_state_and_file(self):
         self.handle(bytes.fromhex("0031634d080102030405370030"))
         native_support.LIB.test_loco_service(self.core)
@@ -748,7 +891,8 @@ class TestNativeMS2LocoState(LibTestCase):
         with open(self.path, "rb") as file:
             data = file.read()
         self.assertIn(b" .name=Existing\n", data)
-        self.assertIn(b" .name=New\n .uid=0x4006\n .mfxuid=0x73f6de98\n", data)
+        self.assertIn(b"lokomotive\n .name=New\n .adresse=0x6\n .sid=0x6\n"
+                      b" .uid=0x4006\n .mfxuid=0x73f6de98\n", data)
 
     def test_lokinfo_without_decoder_type_is_not_rejected(self):
         self.handle(bytes.fromhex("0031634d080102030405370030"))

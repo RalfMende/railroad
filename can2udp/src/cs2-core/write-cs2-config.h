@@ -24,6 +24,15 @@ struct cs2_config_data_t;
 struct cs2_config_document;
 struct cs2_core_t;
 
+enum cs2_mfx_captured_field {
+    CS2_MFX_CAPTURE_AV = 1U << 0,
+    CS2_MFX_CAPTURE_BV = 1U << 1,
+    CS2_MFX_CAPTURE_VMIN = 1U << 2,
+    CS2_MFX_CAPTURE_VMAX = 1U << 3,
+    CS2_MFX_CAPTURE_VOLUME = 1U << 4,
+    CS2_MFX_CAPTURE_TACHOMAX = 1U << 5
+};
+
 void print_track_pages(void);
 void print_gbstats(void);
 void print_tracks(void);
@@ -41,6 +50,9 @@ struct cs2_config_document *cs2_config_append_loco(const struct cs2_config_docum
 struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_document *document,
 						     size_t index, const char *info,
 						     const struct loco_data_t *loco);
+char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
+				size_t index, const struct loco_data_t *loco,
+				uint32_t functions, unsigned int fields);
 int cs2_config_write_loco_file(struct cs2_core_t *core,
 			       const struct cs2_config_document *document);
 

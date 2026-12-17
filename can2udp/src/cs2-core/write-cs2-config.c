@@ -507,6 +507,172 @@ static int loco_section_number(const char *line, unsigned int fallback,
     return *number < MAX_LOCO_FUNCTIONS ? 0 : -1;
 }
 
+char *cs2_config_merge_mfx_loco(const struct cs2_config_document *document,
+				size_t index, const struct loco_data_t *loco,
+				uint32_t functions, unsigned int fields) {
+    const struct {
+	const char *name;
+	unsigned int mask, value;
+    } captured[] = {
+	{ ".av=", CS2_MFX_CAPTURE_AV, loco->acc_delay },
+	{ ".bv=", CS2_MFX_CAPTURE_BV, loco->slow_down_delay },
+	{ ".vmin=", CS2_MFX_CAPTURE_VMIN, loco->vmin },
+	{ ".vmax=", CS2_MFX_CAPTURE_VMAX, loco->vmax },
+	{ ".volume=", CS2_MFX_CAPTURE_VOLUME, loco->volume },
+	{ ".tachomax=", CS2_MFX_CAPTURE_TACHOMAX, loco->tmax }
+    };
+    const struct {
+	const char *name;
+	unsigned int block, offset;
+    } addresses[] = {
+	{ "..addr=", 7, 12 }, { "..xcel=", 5, 2 },
+	{ "..speedtable=", 5, 3 }, { "..volume=", 8, 1 },
+	{ "..func=", 4, 1 }
+    };
+    char *data = NULL;
+    size_t length = 0, pos, end, field;
+    unsigned int basic = 0, extended = 16, number = 0, used = 0;
+    int failed = 0, in_function = 0, in_mfx = 0;
+    FILE *output;
+
+    if (index > document->count) {
+	syslog(LOG_ERR, "%s: invalid locomotive index\n", __func__);
+	return NULL;
+    }
+    output = open_memstream(&data, &length);
+    if (!output) {
+	fprint_syslog_wc(stderr, LOG_ERR, "can't build MFX locomotive:", strerror(errno));
+	return NULL;
+    }
+    if (fprintf(output, "lokomotive\n .uid=0x%x\n", loco->uid) < 0)
+	failed = 1;
+    if (index == document->count) {
+	if (!failed && fprintf(output, " .name=%s\n .typ=mfx\n .mfxuid=0x%x\n",
+			       loco->name, loco->mfxuid) < 0)
+	    failed = 1;
+	pos = end = 0;
+    } else {
+	pos = document->records[index].start;
+	end = document->records[index].end;
+	while (pos < end && document->data[pos] != '\n')
+	    pos++;
+	if (pos < end)
+	    pos++;
+    }
+    while (pos < end && !failed) {
+	size_t start = pos, content, n;
+	int is_basic, is_extended;
+	while (pos < end && document->data[pos] != '\n')
+	    pos++;
+	n = pos - start;
+	if (pos < end)
+	    pos++;
+	content = start;
+	while (content < start + n &&
+	       (document->data[content] == ' ' || document->data[content] == '\t'))
+	    content++;
+	if (content < start + n && document->data[content] != '.')
+	    break;
+	is_basic = n - (content - start) == 11 &&
+	    memcmp(document->data + content, ".funktionen", 11) == 0;
+	is_extended = n - (content - start) == 13 &&
+	    memcmp(document->data + content, ".funktionen_2", 13) == 0;
+	if (is_basic || is_extended) {
+	    unsigned int fallback = is_basic ? basic++ : extended++;
+	    if (loco_section_number(document->data + pos, fallback, &number) < 0 ||
+		(is_basic && number >= 16) || (is_extended && number < 16) ||
+		(used & (1U << number))) {
+		syslog(LOG_ERR, "%s: invalid locomotive function number\n", __func__);
+		failed = 1;
+		break;
+	    }
+	    used |= 1U << number;
+	    in_function = 1;
+	    in_mfx = 0;
+	    if (fwrite(document->data + start, 1, n, output) != n ||
+		fputc('\n', output) == EOF ||
+		((functions & (1U << number)) &&
+		 fprintf(output, " ..typ=%u\n", loco->function[number].type) < 0))
+		failed = 1;
+	    continue;
+	}
+	if (content < start + n && document->data[content] == '.' &&
+	    (content + 1 == start + n || document->data[content + 1] != '.')) {
+	    in_function = 0;
+	    in_mfx = n - (content - start) == 7 &&
+		memcmp(document->data + content, ".mfxAdr", 7) == 0;
+	}
+	if (in_mfx && functions) {
+	    for (field = 0; field < sizeof(addresses) / sizeof(addresses[0]); field++) {
+		size_t field_length = strlen(addresses[field].name);
+		unsigned int block = addresses[field].block;
+		if (n - (content - start) >= field_length &&
+		    memcmp(document->data + content, addresses[field].name, field_length) == 0 &&
+		    block < loco->mfx_block_count &&
+		    (loco->mfx_blocks[block] || block == 8)) {
+		    unsigned int value = loco->mfx_blocks[block] ?
+			loco->mfx_blocks[block] + addresses[field].offset : 0;
+		    if (fprintf(output, " %s%u\n", addresses[field].name, value) < 0)
+			failed = 1;
+		    break;
+		}
+	    }
+	    if (field < sizeof(addresses) / sizeof(addresses[0]))
+		continue;
+	}
+	for (field = 0; field < sizeof(captured) / sizeof(captured[0]); field++) {
+	    size_t field_length = strlen(captured[field].name);
+	    if ((fields & captured[field].mask) && n - (content - start) >= field_length &&
+		memcmp(document->data + content, captured[field].name, field_length) == 0)
+		break;
+	}
+	if (field < sizeof(captured) / sizeof(captured[0]))
+	    continue;
+	if ((n - (content - start) >= 5 &&
+	     memcmp(document->data + content, ".uid=", 5) == 0) ||
+	    (n - (content - start) >= 8 &&
+	     memcmp(document->data + content, ".blocks=", 8) == 0) ||
+	    (in_function && (functions & (1U << number)) &&
+	     n - (content - start) >= 6 &&
+	     memcmp(document->data + content, "..typ=", 6) == 0))
+	    continue;
+	if (fwrite(document->data + start, 1, n, output) != n ||
+	    fputc('\n', output) == EOF)
+	    failed = 1;
+    }
+    for (field = 0; field < sizeof(captured) / sizeof(captured[0]) && !failed; field++)
+	if ((fields & captured[field].mask) &&
+	    fprintf(output, " %s%u\n", captured[field].name, captured[field].value) < 0)
+	    failed = 1;
+    if (!failed && loco->mfx_block_count) {
+	unsigned int i;
+	if (fputs(" .blocks=", output) == EOF)
+	    failed = 1;
+	for (i = 0; i < loco->mfx_block_count && !failed; i++)
+	    if (fprintf(output, "%s%u", i ? " " : "", loco->mfx_blocks[i]) < 0)
+		failed = 1;
+	if (!failed && fputc('\n', output) == EOF)
+	    failed = 1;
+    }
+    for (number = 0; number < MAX_LOCO_FUNCTIONS && !failed; number++) {
+	if ((functions & (1U << number)) && !(used & (1U << number)) &&
+	    fprintf(output, " .%s\n ..nr=%u\n ..typ=%u\n",
+		    number < 16 ? "funktionen" : "funktionen_2",
+		    number, loco->function[number].type) < 0)
+	    failed = 1;
+    }
+    if (ferror(output))
+	failed = 1;
+    if (fclose(output) != 0)
+	failed = 1;
+    if (failed) {
+	free(data);
+	syslog(LOG_ERR, "%s: can't merge MFX locomotive configuration\n", __func__);
+	return NULL;
+    }
+    return data;
+}
+
 struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_document *document,
 						     size_t index, const char *info,
 						     const struct loco_data_t *loco) {
@@ -516,6 +682,7 @@ struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_docu
     FILE *output;
     unsigned int address = 0, mfx_address, basic = 0, extended = 16, used = 0;
     int failed, in_loco = 0, in_function = 0, in_mfx = 0, address_seen = 0, sid_seen = 0;
+    int name_seen = 0;
     int mfx = cs2_mfx_loco_address(loco, &mfx_address);
     int add_address = loco_missing_address(info, loco, &address);
 
@@ -528,6 +695,10 @@ struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_docu
     }
     if (index > document->count) {
 	syslog(LOG_ERR, "%s: invalid locomotive index\n", __func__);
+	return NULL;
+    }
+    if (!loco->name || !*loco->name) {
+	syslog(LOG_ERR, "%s: missing locomotive name\n", __func__);
 	return NULL;
     }
     start = index == document->count ? document->length : document->records[index].start;
@@ -578,7 +749,7 @@ struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_docu
 	if (!in_loco && ((n - (content - line) == 3 && memcmp(content, "lok", 3) == 0) ||
 			 (n - (content - line) == 10 && memcmp(content, "lokomotive", 10) == 0))) {
 	    in_loco = 1;
-	    failed = fputs("lokomotive\n", output) == EOF;
+	    failed = fprintf(output, "lokomotive\n .name=%s\n", loco->name) < 0;
 	    if (!failed && mfx)
 		failed = fprintf(output, " .adresse=0x%x\n .sid=0x%x\n",
 				 mfx_address, mfx_address) < 0;
@@ -590,7 +761,12 @@ struct cs2_config_document *cs2_config_replace_loco(const struct cs2_config_docu
 			   (content_length == 11 && memcmp(content, ".funktionen", 11) == 0);
 	    int is_extended = (content_length == 5 && memcmp(content, ".fkt2", 5) == 0) ||
 			      (content_length == 13 && memcmp(content, ".funktionen_2", 13) == 0);
-	    if (content_length >= 9 && memcmp(content, ".adresse=", 9) == 0) {
+	    if (content_length >= 6 && memcmp(content, ".name=", 6) == 0) {
+		if (name_seen++) {
+		    syslog(LOG_ERR, "%s: duplicate locomotive name\n", __func__);
+		    failed = 1;
+		}
+	    } else if (content_length >= 9 && memcmp(content, ".adresse=", 9) == 0) {
 		const char *value = content + 9;
 		char *end;
 		unsigned long parsed;
