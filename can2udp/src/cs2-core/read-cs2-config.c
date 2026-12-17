@@ -1575,13 +1575,32 @@ uint8_t *cs2_config_read_file(char *filename, char *config_dir, uint32_t * nbyte
     FILE *fp;
     uint8_t *config;
     char *file_name;
+    const char *component;
+    int path_length;
 
+    if (!filename || !config_dir || !nbytes)
+	return NULL;
+    if (filename[0] == '/')
+	return NULL;
+    for (component = filename; *component; component++) {
+	if (component[0] == '.' && component[1] == '.') {
+	    if (component == filename ||
+		component[-1] == '/' ||
+		component[2] == '\0' ||
+		component[2] == '/')
+		return NULL;
+	}
+    }
     file_name = calloc(MAXLINE, 1);
     if (!file_name)
 	return NULL;
 
-    strncat(file_name, config_dir, MAXLINE - 1);
-    strcat(file_name, filename);
+    path_length = snprintf(file_name, MAXLINE, "%s%s", config_dir, filename);
+    if (path_length < 0 || path_length >= MAXLINE) {
+	syslog(LOG_ERR, "%s: config file path is too long\n", __func__);
+	free(file_name);
+	return NULL;
+    }
 
     /* printf("%s: try reading file %s\n", __func__, file_name); */
 
@@ -1589,6 +1608,10 @@ uint8_t *cs2_config_read_file(char *filename, char *config_dir, uint32_t * nbyte
     if (rc < 0) {
 	fprintf(stderr, "%s: error stat failed for file %s\n", __func__, filename);
 	syslog(LOG_ERR, "%s: error stat failed for file %s\n", __func__, filename);
+	goto read_error1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX) {
+	syslog(LOG_ERR, "%s: invalid config file size or type for %s\n", __func__, filename);
 	goto read_error1;
     }
     fp = fopen(file_name, "rb");

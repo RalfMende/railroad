@@ -174,6 +174,18 @@ class TestNativeConfigStream(LibTestCase):
         return native_support.LIB.test_config_send_stream(name, self.dir.encode() + b"/", canid or self.REQ_ID, fds,
                                            len(clients), flags, fill)
 
+    def test_config_file_path_is_bounded_and_confined(self):
+        with open(os.path.join(self.dir, "lokomotive.cs2"), "wb") as fp:
+            fp.write(b"[lokomotive]\n")
+        outside = os.path.join(os.path.dirname(self.dir), "outside.cs2")
+        with open(outside, "wb") as fp:
+            fp.write(b"outside")
+        self.addCleanup(lambda: os.path.exists(outside) and os.unlink(outside))
+
+        self.assertEqual(self.send([], name=b"lokomotive.cs2"), 0)
+        self.assertEqual(self.send([], name=b"../outside.cs2"), -1)
+        self.assertEqual(self.send([], name=b"a" * 2048), -1)
+
     def test_stream_matches_model(self):
         content = b"[lokomotive]\nname\n .name=BR 140\n" * 20
         self.write("lokomotive.cs2", content)

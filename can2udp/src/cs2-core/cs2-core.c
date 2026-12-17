@@ -1394,8 +1394,15 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         config_data->state = CS2_STATE_INACTIVE;
         return 0;
         }
-        strcpy(filename, config_data->dir);
-        strcat(filename, "gleisbild.cs2");
+        {
+        int filename_length = snprintf(filename, MAXLINE, "%sgleisbild.cs2", config_data->dir);
+        if (filename_length < 0 || filename_length >= MAXLINE) {
+            syslog(LOG_ERR, "%s: track config path is too long\n", __func__);
+            config_data->state = CS2_STATE_INACTIVE;
+            free(filename);
+            return 0;
+        }
+        }
         if (config_data->verbose)
         printf("read track file %s dir %s\n", filename, config_data->dir);
         syslog(LOG_NOTICE, "%s: read track file %s dir %s\n", __func__, filename, config_data->dir);
@@ -1411,7 +1418,18 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         syslog(LOG_NOTICE, "%s: track track file %s dir %s (global)\n", __func__, filename, config_data->dir);
         page_name = cs2_config_read_track_file(filename, config_data->page_name);
 
-        strcat(config_data->dir, "gleisbilder/");
+        {
+        size_t dir_length = strnlen(config_data->dir, MAXLINE);
+        static const char track_suffix[] = "gleisbilder/";
+        if (dir_length >= MAXLINE ||
+            sizeof(track_suffix) - 1 > MAXLINE - dir_length - 1) {
+            syslog(LOG_ERR, "%s: track directory path is too long\n", __func__);
+            config_data->state = CS2_STATE_INACTIVE;
+            free(filename);
+            return 0;
+        }
+        memcpy(config_data->dir + dir_length, track_suffix, sizeof(track_suffix));
+        }
         if (config_data->verbose)
         print_pages(config_data->page_name);
         free(filename);

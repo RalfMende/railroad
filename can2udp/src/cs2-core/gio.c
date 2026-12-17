@@ -21,8 +21,10 @@
 char *rmcrlf(char *s, int slen) {
     int l;
 
+    if (!s || slen <= 0)
+	return s;
     s[slen - 1] = '\0';
-    l = strlen(s) - 1;
+    l = strnlen(s, (size_t)slen) - 1;
 
     while (l >= 0 && (s[l] == '\r' || s[l] == '\n'))
 	s[l--] = '\0';
@@ -47,7 +49,14 @@ int time_stamp(char *timestamp) {
     gettimeofday(&tv, NULL);
     tm = localtime(&tv.tv_sec);
 
-    sprintf(timestamp, "%02d:%02d:%02d.%03d", tm->tm_hour, tm->tm_min, tm->tm_sec, (int)tv.tv_usec / 1000);
+    if (!timestamp)
+	return -1;
+    if (!tm)
+	return -1;
+    if (snprintf(timestamp, 16, "%02d:%02d:%02d.%03d",
+		 tm->tm_hour, tm->tm_min, tm->tm_sec,
+		 (int)tv.tv_usec / 1000) >= 16)
+	return -1;
     return 0;
 }
 
@@ -65,11 +74,13 @@ void print_can_frame(char *format_string, unsigned char *netframe, int verbose) 
     int i, dlc;
     char timestamp[16];
 
-    if (!verbose)
+    if (!verbose || !format_string || !netframe)
 	return;
 
     memcpy(&canid, netframe, 4);
     dlc = netframe[4];
+    if (dlc > CAN_MAX_DLEN)
+	dlc = CAN_MAX_DLEN;
     time_stamp(timestamp);
     printf("%s   ", timestamp);
     printf(format_string, ntohl(canid) & CAN_EFF_MASK, netframe[4]);
