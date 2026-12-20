@@ -17,12 +17,12 @@ include $(INCLUDE_DIR)/package.mk
 define Package/can2udp
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=can2udp/can2lan gateway
+  TITLE:=can2udp/cs2-core
   DEPENDS:= +zlib +libpcap
 endef
 
 define Package/can2udp/description
-  can2udp/can2lan bridge CAN frames to UDP/UDP&TCP and vice versa
+  can2udp/cs2-core bridge CAN frames to UDP&TCP and vice versa
 endef
 
 define Build/Prepare

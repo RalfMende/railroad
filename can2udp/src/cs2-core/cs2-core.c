@@ -1361,7 +1361,6 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
     unsigned int state;
     unsigned char newframe[CAN_ENCAP_SIZE];
     char *filename;
-    char *ptr;
 
     state = config_data->state;
     switch (state) {
@@ -1394,14 +1393,12 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         config_data->state = CS2_STATE_INACTIVE;
         return 0;
         }
-        {
         int filename_length = snprintf(filename, MAXLINE, "%sgleisbild.cs2", config_data->dir);
         if (filename_length < 0 || filename_length >= MAXLINE) {
             syslog(LOG_ERR, "%s: track config path is too long\n", __func__);
             config_data->state = CS2_STATE_INACTIVE;
             free(filename);
             return 0;
-        }
         }
         if (config_data->verbose)
         printf("read track file %s dir %s\n", filename, config_data->dir);
@@ -1418,17 +1415,36 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         syslog(LOG_NOTICE, "%s: track track file %s dir %s (global)\n", __func__, filename, config_data->dir);
         page_name = cs2_config_read_track_file(filename, config_data->page_name);
 
-        {
-        size_t dir_length = strnlen(config_data->dir, MAXLINE);
-        static const char track_suffix[] = "gleisbilder/";
-        if (dir_length >= MAXLINE ||
-            sizeof(track_suffix) - 1 > MAXLINE - dir_length - 1) {
-            syslog(LOG_ERR, "%s: track directory path is too long\n", __func__);
-            config_data->state = CS2_STATE_INACTIVE;
-            free(filename);
-            return 0;
+        if (config_data->page_name) {
+        size_t page;
+        static const char track_prefix[] = "gleisbilder/";
+        for (page = 0; page < MAX_TRACK_PAGE; page++) {
+            char *name = config_data->page_name[page];
+            char *relative;
+            size_t name_length, relative_length;
+            if (!name)
+                continue;
+            name_length = strnlen(name, MAXLINE);
+            if (name_length >= MAXLINE) {
+                syslog(LOG_ERR, "%s: track page name is too long\n", __func__);
+                config_data->state = CS2_STATE_INACTIVE;
+                free(filename);
+                return 0;
+            }
+            relative_length = sizeof(track_prefix) - 1 + name_length;
+            if (relative_length >= MAXLINE)
+                continue;
+            relative = malloc(relative_length + 1);
+            if (!relative) {
+                fprint_syslog_wc(stderr, LOG_ERR, "can't allocate track page name:", strerror(errno));
+                config_data->state = CS2_STATE_INACTIVE;
+                free(filename);
+                return 0;
+            }
+            snprintf(relative, relative_length + 1, "%s%s", track_prefix, name);
+            free(name);
+            config_data->page_name[page] = relative;
         }
-        memcpy(config_data->dir + dir_length, track_suffix, sizeof(track_suffix));
         }
         if (config_data->verbose)
         print_pages(config_data->page_name);
@@ -1437,10 +1453,18 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         config_data->state = CS2_STATE_GET_TRACKS;
         /* falls through */
     case CS2_STATE_GET_TRACKS:
-        if (config_data->page_name[config_data->track_index]) {
+        if (config_data->track_index < MAX_TRACK_PAGE &&
+            config_data->page_name &&
+            config_data->page_name[config_data->track_index]) {
         cs2_frame_init(newframe, CS2_CMD_CONFIG_REQUEST, 0, config_data->guihash, 8);
         config_data->name = config_data->page_name[config_data->track_index];
-        sprintf((char *)&newframe[5], "gbs-%d", config_data->track_index);
+        int request_length = snprintf((char *)&newframe[5], CAN_ENCAP_SIZE - 5,
+                                      "gbs-%u", (unsigned int)config_data->track_index);
+        if (request_length < 0 || request_length >= (int)(CAN_ENCAP_SIZE - 5)) {
+            syslog(LOG_ERR, "%s: track request name is too long\n", __func__);
+            config_data->state = CS2_STATE_INACTIVE;
+            return 0;
+        }
         if (config_data->verbose)
             printf("getting track %s filename %s\n", &newframe[5], config_data->name);
         syslog(LOG_NOTICE, "%s: getting track %s filename %s\n", __func__, &newframe[5], config_data->name);
@@ -1451,10 +1475,6 @@ static int cs2_core_config_copy_advance(struct cs2_config_data_t *config_data,
         }
         config_data->track_index++;
         } else {
-        /* reset dir */
-        ptr = strstr(config_data->dir, "gleisbilder/");
-        if (ptr)
-            *ptr = 0;
         config_data->state = CS2_STATE_INACTIVE;
         }
         break;
