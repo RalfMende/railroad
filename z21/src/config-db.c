@@ -6,7 +6,7 @@
 
 #include "config-db.h"
 #include "Empty_Z21_sqlite.h"
-#include "fmapping.h"
+#include "fmapping-cs2-icons.h"
 #include "loco-address.h"
 
 struct magnet_config {
@@ -156,7 +156,8 @@ static int bind_text(sqlite3_stmt *stmt, int index, const char *value) {
 }
 
 const char *config_function_image(unsigned int type) {
-    return type < sizeof fmapping / sizeof fmapping[0] ? fmapping[type] : "none";
+    return type < sizeof cs2_icon_mapping / sizeof cs2_icon_mapping[0] &&
+           cs2_icon_mapping[type] ? cs2_icon_mapping[type] : "none";
 }
 
 enum config_protocol config_protocol_from_cs2(const char *type) {
@@ -255,8 +256,12 @@ int config_db_replace_locos(const struct loco_data_t *locos) {
                 continue;
             snprintf(duration, sizeof duration, "%u.0", (unsigned int)f->duration);
             /* Keep the source function type in the opaque primary key for conversion. */
+            if (function_id >= INT32_MAX) {
+                fprintf(stderr, "too many locomotive functions in configuration\n");
+                goto cleanup;
+            }
             function_id++;
-            rc = sqlite3_bind_int64(function, 1, (function_id << 8) | f->type);
+            rc = sqlite3_bind_int64(function, 1, (function_id << 32) | f->type);
             rc |= sqlite3_bind_int64(function, 2, loco_id);
             rc |= sqlite3_bind_int(function, 3, f->duration ? 2 : 0);
             rc |= bind_text(function, 4, duration);
@@ -378,7 +383,7 @@ int config_loco_iter_next(struct config_loco_iter *iter, const struct loco_data_
         }
         f = &iter->loco.function[n];
         f->number = n;
-        f->type = sqlite3_column_int64(iter->functions, 1) & 0xff;
+        f->type = (uint32_t)sqlite3_column_int64(iter->functions, 1);
         f->duration = sqlite3_column_int(iter->functions, 2);
     }
     if (rc != SQLITE_DONE || sqlite3_reset(iter->functions) != SQLITE_OK ||

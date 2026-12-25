@@ -1125,17 +1125,21 @@ static int parse_loco_data(char *config_file, int config_type, struct loco_state
 		function = strtoul(&line[L2_NUMBER_LENGTH], NULL, 10) & 0x1f;
 		break;
 	    case L2_TYPE:
-		if (function >= 0) {
-		    temp = strtoul(&line[L2_TYPE_LENGTH], NULL, 10);
-		    loco->function[function].type = temp;
-		    debug_print(" loco function %2d type %3d\n", function, temp);
-		}
-		break;
 	    case L2_TYPE2:
 		if (function >= 0) {
-		    temp = strtoul(&line[L2_TYPE2_LENGTH], NULL, 10);
-		    loco->function[function].type = temp;
-		    debug_print(" loco function %2d type %3d\n", function, temp);
+		    const char *value = &line[l2_token_n == L2_TYPE ? L2_TYPE_LENGTH : L2_TYPE2_LENGTH];
+		    char *end;
+		    unsigned long parsed;
+		    errno = 0;
+		    parsed = strtoul(value, &end, 10);
+		    if (*value < '0' || *value > '9' || *end != '\0' ||
+			errno == ERANGE || parsed > UINT32_MAX) {
+			fprintf(stderr, "invalid CS2 function icon index: %s\n", value);
+			result = EXIT_FAILURE;
+			goto cleanup;
+		    }
+		    loco->function[function].type = (uint32_t)parsed;
+		    debug_print(" loco function %2d type %3u\n", function, loco->function[function].type);
 		}
 		break;
 	    case L2_DURATION:

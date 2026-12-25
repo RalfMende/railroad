@@ -10,6 +10,7 @@
 #ifndef _CS2_CONFIG_H
 #define _CS2_CONFIG_H
 
+#include <stdint.h>
 #include "uthash.h"
 
 enum config_protocol {
@@ -69,7 +70,7 @@ struct track_data_t {
 
 struct loco_func {
     uint8_t number;
-    uint8_t type;
+    uint32_t type;
     uint8_t forward;
     uint8_t backward;
     uint16_t duration;
