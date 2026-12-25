@@ -55,19 +55,7 @@ struct track_page_t *track_page = NULL;
 struct track_data_t *track_data = NULL;
 static struct loco_data_t *loco_data = NULL, *loco_data_by_uid = NULL;
 struct loco_names_t *loco_names = NULL;
-struct magnet_data_t *magnet_data = NULL;
-
-const struct loco_data_t *loco_config_first(void) {
-    return loco_data;
-}
-
-const struct loco_data_t *loco_config_next(const struct loco_data_t *loco) {
-    return loco->hh.next;
-}
-
-unsigned int loco_config_count(void) {
-    return HASH_COUNT(loco_data);
-}
+static struct magnet_data_t *magnet_data = NULL;
 
 char *fgets_buffer(char *dest, int max, char *src) {
     if (*src == 0 || max <= 1) {
@@ -143,7 +131,7 @@ void delete_all_track_pages(void) {
     }
 }
 
-void delete_all_magnet_data(void) {
+static void clear_import_magnets(void) {
     struct magnet_data_t *cmagnet, *tmp;
 
     HASH_ITER(hh, magnet_data, cmagnet, tmp) {
@@ -163,7 +151,7 @@ void delete_all_track_data(void) {
     }
 }
 
-void delete_all_loco_data(void) {
+static void clear_import_locos(void) {
     struct loco_data_t *cloco, *tmp;
 
     HASH_ITER(hh, loco_data, cloco, tmp) {
@@ -178,26 +166,23 @@ void delete_all_loco_data(void) {
 }
 
 void shrink_loco_list(char *name) {
-    struct loco_data_t *cloco, *tmp;
-
-    HASH_ITER(hh, loco_data, cloco, tmp) {
-	if ((strncmp(name, cloco->name, strlen(cloco->name)) == 0) && (strlen(cloco->name))) {
-	} else {
-	    HASH_DEL(loco_data, cloco);
-	    check_free(cloco->name);
-	    check_free(cloco->icon);
-	    check_free(cloco->type);
-	    check_free(cloco->mfxAdr);
-	    free(cloco);
-	}
-    }
+    if (config_shrink_locos(name) != EXIT_SUCCESS)
+	fprintf(stderr, "can't shrink locomotive configuration\n");
 }
 
 void delete_loco_by_name(char *name) {
-    struct loco_data_t *l;
-    HASH_FIND_STR(loco_data, name, l);
-    if (l)
-	HASH_DEL(loco_data, l);
+    if (config_delete_loco(name) != EXIT_SUCCESS)
+	fprintf(stderr, "can't delete locomotive configuration\n");
+}
+
+void delete_all_loco_data(void) {
+    if (config_db_replace_locos(NULL) != EXIT_SUCCESS)
+	fprintf(stderr, "can't clear locomotive configuration\n");
+}
+
+void delete_all_magnet_data(void) {
+    if (config_db_replace_magnets(NULL) != EXIT_SUCCESS)
+	fprintf(stderr, "can't clear magnet configuration\n");
 }
 
 void delete_all_loco_names(void) {
@@ -264,8 +249,10 @@ int add_magnet(struct magnet_data_t *magnet) {
 	m->type = magnet->type;
 	m->switchtime = magnet->switchtime;
 	m->direction = magnet->direction;
+	m->decoder = magnet->decoder;
 	m->decoder_type = magnet->decoder_type;
 	m->position = magnet->position;
+	m->odd = magnet->odd;
 	HASH_ADD(hh, magnet_data, id, sizeof(int), m);
     } else {
 	check_modify(magnet->major, m->major);
@@ -274,8 +261,10 @@ int add_magnet(struct magnet_data_t *magnet) {
 	check_modify(magnet->type, m->type);
 	check_modify(magnet->switchtime, m->switchtime);
 	check_modify(magnet->direction, m->direction);
+	check_modify(magnet->decoder, m->decoder);
 	check_modify(magnet->decoder_type, m->decoder_type);
 	check_modify(magnet->position, m->position);
+	check_modify(magnet->odd, m->odd);
     }
     return (EXIT_SUCCESS);
 }
@@ -401,23 +390,36 @@ static int add_loco(struct loco_data_t *loco) {
 }
 
 int get_loco_max(void) {
-    struct loco_data_t *l;
-    int loco_max = -1;
-
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    struct config_loco_iter iter;
+    const struct loco_data_t *l;
+    int result, loco_max = -1;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return -1;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
 	if (l->number > loco_max)
 	    loco_max = l->number;
     }
+    config_loco_iter_close(&iter);
+    if (result < 0)
+	return -1;
     return (loco_max);
 }
 
 int get_loco_uid(char *name) {
-    struct loco_data_t *l;
-    int loco_uid = 0;
-
-    HASH_FIND_STR(loco_data, name, l);
-    if (l)
-	loco_uid = l->uid;
+    struct config_loco_iter iter;
+    const struct loco_data_t *l;
+    int result, loco_uid = 0;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return -1;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
+	if (strcmp(l->name, name) == 0) {
+	    loco_uid = l->uid;
+	    break;
+	}
+    }
+    config_loco_iter_close(&iter);
+    if (result < 0)
+	return -1;
     return (loco_uid);
 }
 
@@ -557,27 +559,32 @@ void print_tracks(void) {
 }
 
 void print_locos(FILE *file) {
-    int i;
-    struct loco_data_t *l;
+    int i, result;
+    struct config_loco_iter iter;
+    const struct loco_data_t *l;
 
-    l = loco_data;
     fprintf(file, "[lokomotive]\n");
-    if (!l)
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
 	return;
+    result = config_loco_iter_next(&iter, &l);
+    if (result <= 0) {
+	config_loco_iter_close(&iter);
+	return;
+    }
     fprintf(file, "version\n");
     if (l->major) fprintf(file, " .major=%u\n", l->major);
     fprintf(file, " .minor=%u\n", l->minor);
     fprintf(file, "session\n");
     fprintf(file, " .id=%u\n", l->id);
 
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    do {
 	const struct loco_state *state = loco_state_find(l->uid);
 	fprintf(file, "lokomotive\n");
 	fprintf(file, " .name=%s\n", l->name);
 	if (state && state->direction) fprintf(file, " .richtung=%u\n", state->direction);
 	fprintf(file, " .uid=0x%x\n", l->uid);
 	fprintf(file, " .adresse=0x%x\n", l->address);
-	fprintf(file, " .typ=%s\n", l->type);
+	if (l->type) fprintf(file, " .typ=%s\n", l->type);
 	if (l->sid)	fprintf(file, " .sid=0x%x\n", l->sid);
 	if (l->mfxuid)	fprintf(file, " .mfxuid=0x%x\n", l->mfxuid);
 	if (l->icon)	fprintf(file, " .icon=%s\n", l->icon);
@@ -611,7 +618,8 @@ void print_locos(FILE *file) {
 	    if (l->function[i].backward) fprintf(file, " ..rueckwaerts=0x%x\n", l->function[i].backward);
 	}
 	if (l->intraction) fprintf(file, " .inTraktion=0x%08x\n", l->intraction);
-    }
+    } while ((result = config_loco_iter_next(&iter, &l)) > 0);
+    config_loco_iter_close(&iter);
 }
 
 void print_loco_names(FILE *file) {
@@ -625,11 +633,15 @@ void print_loco_names(FILE *file) {
 }
 
 void print_locos_short(FILE *file) {
-    struct loco_data_t *l;
-
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    struct config_loco_iter iter;
+    const struct loco_data_t *l;
+    int result;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
 	fprintf(file, "%16s 0x%04x\n", l->name, l->uid);
     }
+    config_loco_iter_close(&iter);
 }
 
 int read_track_data(char *config_file) {
@@ -1259,33 +1271,48 @@ cleanup:
 }
 
 int read_loco_data(char *config_file, int config_type) {
-    struct loco_data_t *old = loco_data, *old_by_uid = loco_data_by_uid;
-    struct loco_data_t *fresh, *fresh_by_uid, *l, *match;
+    struct removed_uid { unsigned int uid; struct removed_uid *next; };
+    struct removed_uid *removed = NULL, *entry;
+    struct config_loco_iter iter;
+    const struct loco_data_t *old;
+    struct loco_data_t *match;
     struct loco_state *staged = NULL;
+    int result = EXIT_FAILURE, next;
 
-    loco_data = NULL;
-    loco_data_by_uid = NULL;
-    if (parse_loco_data(config_file, config_type, &staged) != EXIT_SUCCESS) {
-	delete_all_loco_data();
-	loco_data = old;
-	loco_data_by_uid = old_by_uid;
-	loco_state_discard(&staged);
-	return EXIT_FAILURE;
+    if (parse_loco_data(config_file, config_type, &staged) != EXIT_SUCCESS)
+	goto cleanup;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	goto cleanup;
+    while ((next = config_loco_iter_next(&iter, &old)) > 0) {
+	HASH_FIND(hha, loco_data_by_uid, &old->uid, sizeof old->uid, match);
+	if (!match) {
+	    entry = malloc(sizeof *entry);
+	    if (!entry) {
+		fprintf(stderr, "can't record removed locomotive: %s\n", strerror(errno));
+		next = -1;
+		break;
+	    }
+	    entry->uid = old->uid;
+	    entry->next = removed;
+	    removed = entry;
+	}
     }
-    fresh = loco_data;
-    fresh_by_uid = loco_data_by_uid;
-    for (l = old; l; l = l->hh.next) {
-	HASH_FIND(hha, fresh_by_uid, &l->uid, sizeof l->uid, match);
-	if (!match)
-	    loco_state_remove(l->uid);
-    }
+    config_loco_iter_close(&iter);
+    if (next < 0 || config_db_replace_locos(loco_data) != EXIT_SUCCESS)
+	goto cleanup;
+    for (entry = removed; entry; entry = entry->next)
+	loco_state_remove(entry->uid);
     loco_state_commit(&staged);
-    loco_data = old;
-    loco_data_by_uid = old_by_uid;
-    delete_all_loco_data();
-    loco_data = fresh;
-    loco_data_by_uid = fresh_by_uid;
-    return EXIT_SUCCESS;
+    result = EXIT_SUCCESS;
+cleanup:
+    while (removed) {
+	entry = removed->next;
+	free(removed);
+	removed = entry;
+    }
+    clear_import_locos();
+    loco_state_discard(&staged);
+    return result;
 }
 
 int read_loco_names(char *config_file) {
@@ -1344,12 +1371,13 @@ int read_loco_names(char *config_file) {
     return (EXIT_SUCCESS);
 }
 
-int read_magnet_data(char *config_file, int config_type) {
+static int parse_magnet_data(char *config_file, int config_type) {
     int l0_token_n, l1_token_n, magnet_complete;
     FILE *fp = NULL;
     char line[MAXSIZE];
     char *name = NULL, *sret = NULL;
     struct magnet_data_t *magnet;
+    int result = EXIT_SUCCESS;
 
     /* trigger for new entry */
     magnet_complete = 0;
@@ -1364,7 +1392,7 @@ int read_magnet_data(char *config_file, int config_type) {
     magnet = calloc(1, sizeof(struct magnet_data_t));
     if (magnet == NULL) {
 	fprintf(stderr, "can't calloc buffer for magnet data: %s\n", strerror(errno));
-	fclose(fp);
+	if (fp) fclose(fp);
 	return (EXIT_FAILURE);
     }
 
@@ -1388,7 +1416,11 @@ int read_magnet_data(char *config_file, int config_type) {
 	    case L0_ITEM:
 		/* TODO: next magnet */
 		if (magnet_complete) {
-		    add_magnet(magnet);
+		    if (add_magnet(magnet) != EXIT_SUCCESS) {
+			fprintf(stderr, "can't import magnet configuration\n");
+			result = EXIT_FAILURE;
+			goto cleanup;
+		    }
 		    check_free(magnet->name);
 		    name = NULL;
 		    memset(magnet, 0, sizeof(struct magnet_data_t));
@@ -1417,8 +1449,12 @@ int read_magnet_data(char *config_file, int config_type) {
 		magnet->id = magnet->id << 1;
 		break;
 	    case L1_NAME:
-		if (asprintf(&name, "%s", &line[L1_NAME_LENGTH]) < 0)
+		if (asprintf(&name, "%s", &line[L1_NAME_LENGTH]) < 0) {
+		    name = NULL;
 		    fprintf(stderr, "can't alloc memory for magnet->name: %s\n", __func__);
+		    result = EXIT_FAILURE;
+		    goto cleanup;
+		}
 		magnet->name = name;
 		debug_print("match name:      >%s<\n", magnet->name);
 		break;
@@ -1459,14 +1495,28 @@ int read_magnet_data(char *config_file, int config_type) {
 	    config_file = sret;
 	}
     }
-    if (magnet->id)
-	add_magnet(magnet);
+    if (fp && ferror(fp)) {
+	fprintf(stderr, "can't read magnet configuration: %s\n", strerror(errno));
+	result = EXIT_FAILURE;
+    } else if (magnet_complete && add_magnet(magnet) != EXIT_SUCCESS) {
+	fprintf(stderr, "can't import magnet configuration\n");
+	result = EXIT_FAILURE;
+    }
 
+cleanup:
     if (name)
 	free(name);
     if (magnet)
 	free(magnet);
     if (fp)
 	fclose(fp);
-    return (EXIT_SUCCESS);
+    return result;
+}
+
+int read_magnet_data(char *config_file, int config_type) {
+    int result = parse_magnet_data(config_file, config_type);
+    if (result == EXIT_SUCCESS)
+	result = config_db_replace_magnets(magnet_data);
+    clear_import_magnets();
+    return result;
 }

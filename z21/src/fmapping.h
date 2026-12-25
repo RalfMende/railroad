@@ -1,4 +1,4 @@
-char *fmapping [] = {
+static const char *const fmapping[] = {
     "none",
     "main_beam2",
     "interior_light",

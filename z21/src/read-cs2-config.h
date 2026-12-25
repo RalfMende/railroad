@@ -11,6 +11,7 @@
 #define _READ_CS2_CONFIG_H
 
 #include "cs2-config.h"
+#include "config-db.h"
 
 #define MAXSIZE		16384
 #define MAXDIR		256
@@ -30,9 +31,6 @@ void delete_all_loco_names(void);
 void delete_all_magnet_data(void);
 void delete_loco_by_name(char *name);
 void shrink_loco_list(char *name);
-const struct loco_data_t *loco_config_first(void);
-const struct loco_data_t *loco_config_next(const struct loco_data_t *loco);
-unsigned int loco_config_count(void);
 int add_track_data(struct track_data_t *td);
 int add_track_page(struct track_page_t *page, char *name);
 int td_id_sort(struct track_data_t *a, struct track_data_t *b);

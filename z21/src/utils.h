@@ -15,6 +15,8 @@
 #include <stdint.h>
 #include <linux/can.h>
 
+#include "loco-address.h"
+
 struct node {
     int id;
     struct node *next;
@@ -37,8 +39,6 @@ void usec_sleep(int usec);
 uint8_t xor(unsigned char *data, int length);
 void url_encoder_rfc_tables_init(void);
 char *url_encode(unsigned char *s, char *enc);
-uint16_t loco_address_mapping(uint16_t uid);
-uint16_t loco_address_demapping(uint16_t uid);
 char *search_interface_ip(char *search, int type);
 char *find_first_ip(char *list, int type);
 void print_udp_frame(char *format, int length, unsigned char *udpframe);

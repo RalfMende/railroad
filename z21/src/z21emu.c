@@ -36,7 +36,6 @@
 #include "cs2_net.h"
 #include "net.h"
 #include "cs2-data-functions.h"
-#include "geturl.h"
 #include "read-cs2-config.h"
 #include "subscriber.h"
 #include "uthash.h"
@@ -59,7 +58,6 @@ extern pthread_mutex_t lock;
 unsigned char udpframe[MAXDG];
 struct z21_data_t z21_data;
 struct z21_config_data_t config_data;
-extern struct magnet_data_t *magnet_data;
 extern struct subscriber_t *subscriber;
 
 #ifndef NO_XPN_TTY
@@ -79,7 +77,6 @@ static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
 #define SUBCRIBER_TIMEOUT	20E6
 #define DEFAULT_CS2_SEARCH_TIMEOUT 10
 
-static int cs2toz21_enabled = 0;
 char cs2addr[32] = "127.0.0.1";
 char config_dir[MAXLINE] = "/www/config/";
 
@@ -123,9 +120,6 @@ void print_usage(char *prg) {
     fprintf(stderr, "         -x                  enable turnout switching\n");
     fprintf(stderr, "         -m <1 2>            turnout type: MM=1 DCC=2\n");
     fprintf(stderr, "         -f                  running in foreground\n");
-    fprintf(stderr, "         -o           		  enable cs2toz21 loco export (config directory)\n");
-    fprintf(stderr, "         -S <link to config> cs2toz21: link to lokomotive.cs2\n");
-    fprintf(stderr, "         -P <link to icons>  cs2toz21: link to icons server directory\n");
 }
 
 /*
@@ -301,10 +295,13 @@ int send_xpn_loco_name(uint16_t loco_id, char *loco_name, uint8_t index, uint8_t
 }
 
 int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
+    struct config_loco_iter iter;
     const struct loco_data_t *l;
-    int i = 0;
+    int result, i = 0;
 
-    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return EXIT_FAILURE;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
 	send_xpn_loco_name(l->uid, l->name, i, z21_data->loco_number, verbose);
 	v_printf(verbose, "\n");
 	usec_sleep(WLM_DELAY);
@@ -313,7 +310,8 @@ int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
 	usec_sleep(WLM_DELAY);
 	i++;
     }
-    return (EXIT_SUCCESS);
+    config_loco_iter_close(&iter);
+    return result < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 int send_xpn_turnout_info(uint16_t FAdr, uint8_t zz, char *vchar) {
@@ -424,14 +422,18 @@ int send_can_loco_drive(uint16_t loco_id, uint8_t direction, uint8_t step, uint8
 int send_can_turnout(uint16_t id, uint8_t port, uint8_t activate, int verbose) {
     unsigned char udpframe[13];
     uint16_t new_id;
+    unsigned int magnet_type;
 
     memcpy(udpframe, MS_TURNOUT, 13);
     if (z21_data.turnout_type == 1)
 	new_id = id + 0x3000;
     else if (z21_data.turnout_type == 2)
 	new_id = id + 0x3800;
-    else
-	new_id = id + get_magnet_type(id + 1);
+    else {
+	if (get_magnet_type(id + 1, &magnet_type) != EXIT_SUCCESS)
+	    return EXIT_FAILURE;
+	new_id = id + magnet_type;
+    }
     udpframe[7] = new_id >> 8;
     udpframe[8] = new_id & 0xFF;
     udpframe[9] = port;
@@ -846,9 +848,6 @@ void *z21_periodic_tasks(void *ptr) {
 }
 
 void z21_notify_new_client(uint32_t ip) {
-	if (!cs2toz21_enabled)
-		return;
-
 	struct sockaddr_in client;
 	memset(&client, 0, sizeof client);
 	client.sin_family = AF_INET;
@@ -895,7 +894,6 @@ int main(int argc, char **argv) {
     char *loco_file = NULL;
     char *magnet_file;
 	char *interface_list;
-	char *config_file;
 #ifndef NO_CAN
     struct sockaddr_can caddr;
     socklen_t caddrlen = sizeof caddr;
@@ -903,7 +901,6 @@ int main(int argc, char **argv) {
     socklen_t slen = sizeof src_addr;
 	int gateway_addr_set = 0;
     int watch_fd = -1;
-    time_t next_network_poll = 0;
 
 #ifndef NO_XPN_TTY
     memset(&xpn_tty, 0, sizeof(struct xpn_tty_t));
@@ -914,9 +911,9 @@ int main(int argc, char **argv) {
     messwert_knoten = calloc(1, sizeof (struct knoten));
 
 #ifndef NO_XPN_TTY
-    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:t:xm:hfoC:S:P:A:?")) != -1) {
+    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:t:xm:hfC:A:?")) != -1) {
 #else
-    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:xm:hfoC:S:P:A:?")) != -1) {
+    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:xm:hfC:A:?")) != -1) {
 #endif
 	switch (opt) {
 	case 'a':
@@ -963,30 +960,12 @@ int main(int argc, char **argv) {
 		exit(EXIT_FAILURE);
 	    }
 	    break;
-	case 'o':
-	    cs2toz21_enabled = 1;
-	    break;
-	case 'S':
-	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
-		config_data.config_server = strndup(optarg, MAXLINE - 1);
-	    } else {
-		fprintf(stderr, "cs2toz21 server address too long\n");
-		exit(EXIT_FAILURE);
-	    }
-	    break;
-	case 'P':
-	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
-		config_data.icon_server = strndup(optarg, MAXLINE - 1);
-	    } else {
-		fprintf(stderr, "cs2toz21 icon server address too long\n");
-		exit(EXIT_FAILURE);
-	    }
-	    break;
 	case 'h':
-	case '?':
 	    print_usage(basename(argv[0]));
 	    exit(EXIT_SUCCESS);
-	    break;
+	case '?':
+	    print_usage(basename(argv[0]));
+	    exit(optopt == 0 || optopt == '?' ? EXIT_SUCCESS : EXIT_FAILURE);
 	default:
 	    fprintf(stderr, "Unknown option %c\n", opt);
 	    print_usage(basename(argv[0]));
@@ -1103,48 +1082,33 @@ int main(int argc, char **argv) {
 	fprintf(stderr, "can't init mutex %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
     }
-    /* --- load loco data --- */
-    if (cs2toz21_enabled) {
-	watch_fd = cs2toz21_watch_directory(config_dir);
-	if (watch_fd < 0)
+    if (!z21_data.foreground) {
+	pid = fork();
+	if (pid < 0)
 	    exit(EXIT_FAILURE);
-	if ((config_data.config_server || config_data.icon_server) &&
-	    curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-	    fprintf(stderr, "can't initialize curl\n");
-	    exit(EXIT_FAILURE);
+	if (pid > 0) {
+	    printf("Going into background ...\n");
+	    exit(EXIT_SUCCESS);
 	}
-
-	/* load loco data: via HTTP or from local file */
-	if (config_data.config_server) {
-	    v_printf(config_data.verbose, "cs2toz21: using network for config file\n");
-	    config_file = get_url(config_data.config_server, NULL, NULL);
-	    if (!config_file) {
-		fprintf(stderr, "cs2toz21: can't read loco file: %s\n", strerror(errno));
-		exit(EXIT_FAILURE);
-	    }
-	    ret = read_loco_data(config_file, CONFIG_STRING);
-	    free(config_file);
-	} else {
-	    if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
-		fprintf(stderr, "cs2toz21: can't alloc buffer for loco_name: %s\n", strerror(errno));
-		exit(EXIT_FAILURE);
-	    }
-	    v_printf(config_data.verbose, "cs2toz21: loco_file: >%s<\n", loco_file);
-	    ret = read_loco_data(loco_file, CONFIG_FILE);
-	}
-	if (ret != EXIT_SUCCESS) {
-	    fprintf(stderr, "cs2toz21: can't read locomotive configuration\n");
-	    exit(EXIT_FAILURE);
-	}
-    } else {
-	if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
-	    fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
-	    exit(EXIT_FAILURE);
-	}
-	read_loco_data(loco_file, CONFIG_FILE);
+    }
+    if (config_db_init() != EXIT_SUCCESS)
+	exit(EXIT_FAILURE);
+    watch_fd = cs2toz21_watch_directory(config_dir);
+    if (watch_fd < 0)
+	exit(EXIT_FAILURE);
+    if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
+	fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
+	exit(EXIT_FAILURE);
+    }
+    if (read_loco_data(loco_file, CONFIG_FILE) != EXIT_SUCCESS) {
+	fprintf(stderr, "can't read locomotive configuration\n");
+	exit(EXIT_FAILURE);
     }
 
-    z21_data.loco_number = loco_config_count();
+    ret = config_loco_count();
+    if (ret < 0)
+	exit(EXIT_FAILURE);
+    z21_data.loco_number = ret;
     v_printf(z21_data.foreground, "loco data: %u\n", z21_data.loco_number);
     if (z21_data.foreground) {
 	print_locos_by_uid();
@@ -1155,28 +1119,14 @@ int main(int argc, char **argv) {
 	exit(EXIT_FAILURE);
     }
 
-    /* we don't need to read the magnetartikel.cs2 if
-     *  default turnout decoder type is set */
-    if (!z21_data.turnout_type) {
-	read_magnet_data(magnet_file, CONFIG_FILE);
-	z21_data.magnet_number = HASH_COUNT(magnet_data);
-	v_printf(z21_data.foreground, "magnet data: %u\n", z21_data.magnet_number);
-    }
+    read_magnet_data(magnet_file, CONFIG_FILE);
+    ret = config_magnet_count();
+    if (ret < 0)
+	exit(EXIT_FAILURE);
+    z21_data.magnet_number = ret;
+    v_printf(z21_data.foreground, "magnet data: %u\n", z21_data.magnet_number);
 
     /* send_xpn_locos(&z21_data, z21_data.foreground); */
-
-    if (!z21_data.foreground) {
-	/* Fork off the parent process */
-	pid = fork();
-	if (pid < 0)
-	    exit(EXIT_FAILURE);
-	/* If we got a good PID, then we can exit the parent process */
-
-	if (pid > 0) {
-	    printf("Going into background ...\n");
-	    exit(EXIT_SUCCESS);
-	}
-    }
 
     ret = pthread_create(&pth, NULL, z21_periodic_tasks, &z21_data);
     if (ret) {
@@ -1184,17 +1134,12 @@ int main(int argc, char **argv) {
 	exit(EXIT_FAILURE);
     }
 
-    /* initialize cs2toz21 subsystem if enabled */
-    if (cs2toz21_enabled) {
-	cs2toz21_set_config(&config_data);
-	if (cs2toz21_initialize() != EXIT_SUCCESS) {
-	    fprintf(stderr, "cs2toz21 initialization failed\n");
-	    exit(EXIT_FAILURE);
-	}
-	if (config_data.config_server)
-	    next_network_poll = time(NULL) + 2;
-	v_printf(z21_data.foreground, "cs2toz21 subsystem started\n");
+    cs2toz21_set_config(&config_data);
+    if (cs2toz21_initialize() != EXIT_SUCCESS) {
+	fprintf(stderr, "cs2toz21 initialization failed\n");
+	exit(EXIT_FAILURE);
     }
+    v_printf(z21_data.foreground, "cs2toz21 subsystem started\n");
 
 
 
@@ -1210,7 +1155,6 @@ int main(int argc, char **argv) {
 
 
     while (1) {
-	struct timeval timeout, *timeout_ptr = NULL;
 	FD_ZERO(&readfds);
 	FD_SET(z21_data.sp, &readfds);
 	FD_SET(z21_data.ss, &readfds);
@@ -1218,12 +1162,6 @@ int main(int argc, char **argv) {
 	if (watch_fd >= 0) {
 	    FD_SET(watch_fd, &readfds);
 	    max_fds = MAX(max_fds, watch_fd);
-	}
-	if (next_network_poll) {
-	    time_t remaining = next_network_poll - time(NULL);
-	    timeout.tv_sec = remaining > 0 ? remaining : 0;
-	    timeout.tv_usec = 0;
-	    timeout_ptr = &timeout;
 	}
 	if (z21_data.st) {
 	    FD_SET(z21_data.st, &readfds);
@@ -1238,19 +1176,13 @@ int main(int argc, char **argv) {
 	    max_fds = MAX(max_fds, xpn_tty.fd);
 	}
 #endif
-	if (select(max_fds + 1, &readfds, NULL, NULL, timeout_ptr) < 0) {
+	if (select(max_fds + 1, &readfds, NULL, NULL, NULL) < 0) {
 	    fprintf(stderr, "select error: %s\n", strerror(errno));
 	    break;
 	}
 	if (watch_fd >= 0 && FD_ISSET(watch_fd, &readfds) &&
-	    cs2toz21_process_file_events(watch_fd, loco_file, magnet_file,
-					 !z21_data.turnout_type) != EXIT_SUCCESS)
+	    cs2toz21_process_file_events(watch_fd, loco_file, magnet_file) != EXIT_SUCCESS)
 	    break;
-	if (next_network_poll && time(NULL) >= next_network_poll) {
-	    if (cs2toz21_reload_url(config_data.config_server) != EXIT_SUCCESS)
-		fprintf(stderr, "cs2toz21 network update failed\n");
-	    next_network_poll = time(NULL) + 2;
-	}
 #ifndef NO_CAN
 	if (FD_ISSET(z21_data.sc, &readfds)) {
 	}
@@ -1329,6 +1261,7 @@ int main(int argc, char **argv) {
 	close(watch_fd);
     pthread_cancel(pth);
     pthread_join(pth, NULL);
+    config_db_close();
     /* if we reach this point, there was an error */
     return EXIT_FAILURE;
 }

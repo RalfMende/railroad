@@ -24,8 +24,7 @@ int cs2toz21_build_package(int only_new);
 /* Watch the local config directory and process changes in the main loop. */
 int cs2toz21_watch_directory(const char *directory);
 int cs2toz21_process_file_events(int fd, const char *loco_file,
-                                 const char *magnet_file, int watch_magnets);
-int cs2toz21_reload_url(const char *url);
+                                 const char *magnet_file);
 int cs2toz21_initialize(void);
 
 /* Called by z21emu when a new Z21 App client connects.

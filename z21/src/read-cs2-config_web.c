@@ -10,24 +10,29 @@
 #include "uthash.h"
 #include "z21.h"
 
-extern struct magnet_data_t *magnet_data;
 extern struct subscriber_t *subscriber;
 struct z21_config_data_t config_data;
 
 int main() {
     char *ptr = NULL;
+    int count, result = 0;
 
     ptr = get_url("http://192.168.0.30/config/lokomotive.cs2", NULL, NULL);
     if (ptr) {
-	read_loco_data(ptr, 0);
-	printf("locos in CS2 File: %u\n", loco_config_count());
+	if (read_loco_data(ptr, 0) != 0 || (count = config_loco_count()) < 0)
+	    result = 1;
+	else
+	    printf("locos in CS2 File: %d\n", count);
 	free(ptr);
     }
     ptr = get_url("http://192.168.0.30/config/magnetartikel.cs2", NULL, NULL);
     if (ptr) {
-	read_magnet_data(ptr, 0);
-	printf("magnets in CS2 File: %u\n", HASH_COUNT(magnet_data));
+	if (read_magnet_data(ptr, 0) != 0 || (count = config_magnet_count()) < 0)
+	    result = 1;
+	else
+	    printf("magnets in CS2 File: %d\n", count);
 	free(ptr);
     }
-    return 0;
+    config_db_close();
+    return result;
 }

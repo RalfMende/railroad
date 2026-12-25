@@ -29,7 +29,6 @@
 extern struct track_page_t *track_page;
 extern struct track_data_t *track_data;
 extern struct loco_names_t *loco_names;
-extern struct magnet_data_t *magnet_data;
 
 uint8_t loco_get_direction(unsigned int uid) {
     struct loco_state *state = loco_state_get_or_create(uid);
@@ -92,24 +91,25 @@ int loco_save_speed(unsigned int uid, unsigned int speed) {
 }
 
 void print_locos_by_uid(void) {
+    struct config_loco_iter iter;
     const struct loco_data_t *l;
-    for (l = loco_config_first(); l; l = loco_config_next(l)) {
+    int result;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
 	printf("0x%08X %s\n", l->uid, l->name);
     }
+    config_loco_iter_close(&iter);
 }
 
-unsigned int get_magnet_type(unsigned int id) {
-    struct magnet_data_t *m;
-
+int get_magnet_type(unsigned int id, unsigned int *type) {
+    unsigned int decoder;
+    int found;
     id = id << 1;
-    HASH_FIND(hh, magnet_data, &id, sizeof(unsigned int), m);
+    found = config_magnet_decoder(id, &decoder);
+    if (found < 0)
+	return EXIT_FAILURE;
     /* TODO : SX1 */
-    if (m) {
-	if (m->decoder_type == 0)
-	    return(0x3000);
-	else if(m->decoder_type == 1)
-	    return(0x3800);
-    }
-    /* otherwise return DCC */
-    return(0x3800);
+    *type = found && decoder == 0 ? 0x3000 : 0x3800;
+    return EXIT_SUCCESS;
 }

@@ -35,8 +35,6 @@
 #include <uuid/uuid.h>
 
 #include "cs2toz21.h"
-#include "fmapping.h"
-#include "geturl.h"
 #include "net.h"
 #include "read-cs2-config.h"
 #include "subscriber.h"
@@ -48,13 +46,9 @@
 
 #define UUIDTEXTSIZE (sizeof(uuid_t) * 2) + 5
 
-static char z21_fstring_none[] = "none";
-
 /* module-local copy of the config */
 static struct z21_config_data_t cs2toz21_config;
 
-extern char rfc3986[256];
-extern struct magnet_data_t *magnet_data;
 extern struct z21_data_t z21_data;
 extern struct subscriber_t *subscriber;
 extern pthread_mutex_t lock;
@@ -258,8 +252,12 @@ static int known_uid_exists(unsigned int uid) {
  */
 static int remember_current_uids(void) {
     struct known_uid_t *new_uids = NULL, *e, *tmp;
+    struct config_loco_iter iter;
     const struct loco_data_t *l;
-    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
+    int next;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
         if (!l->uid)
             continue;
         HASH_FIND(hh, new_uids, &l->uid, sizeof l->uid, e);
@@ -268,14 +266,19 @@ static int remember_current_uids(void) {
         e = calloc(1, sizeof *e);
         if (!e) {
             fprintf(stderr, "can't record locomotive UID: %s\n", strerror(errno));
-            HASH_ITER(hh, new_uids, e, tmp) {
-                HASH_DEL(new_uids, e);
-                free(e);
-            }
-            return EXIT_FAILURE;
+            next = -1;
+            break;
         }
         e->uid = l->uid;
         HASH_ADD(hh, new_uids, uid, sizeof e->uid, e);
+    }
+    config_loco_iter_close(&iter);
+    if (next < 0) {
+        HASH_ITER(hh, new_uids, e, tmp) {
+            HASH_DEL(new_uids, e);
+            free(e);
+        }
+        return EXIT_FAILURE;
     }
     HASH_ITER(hh, known_uids, e, tmp) {
         HASH_DEL(known_uids, e);
@@ -381,35 +384,23 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
     char *err_msg;
     int button, n, ret;
     char *sql;
-    char *z21_fstring;
+    const char *z21_fstring;
     uuid_t uuid;
     char uuidtext[UUIDTEXTSIZE];
     char *picture;
     char *loco_icon_s, *loco_icon_d;
     uint16_t loco_address;
 
-    url_encoder_rfc_tables_init();
-
     uuid_generate(uuid);
     uuid_unparse_upper(uuid, uuidtext);
     asprintf(&picture, "%s.png", uuidtext);
     asprintf(&loco_icon_d, "%s/%s", z21_dir, picture);
 
-    if (cs2toz21_config.icon_server) {
-        char *icon_s = calloc(strlen(l->icon ? l->icon : "leeres Gleis") * 3 + 1, 1);
-        if (!icon_s)
-            return EXIT_FAILURE;
-        url_encode((unsigned char *)(l->icon ? l->icon : "leeres Gleis"), icon_s);
-        asprintf(&loco_icon_s, "%s/%s.png", cs2toz21_config.icon_server, icon_s);
-        get_url(loco_icon_s, NULL, loco_icon_d);
-        free(icon_s);
-    } else {
-        asprintf(&loco_icon_s, "%s/icons/%s.png", cs2toz21_config.config_dir, l->icon ? l->icon : "leeres Gleis");
-        if (copy_file(loco_icon_s, loco_icon_d) == EXIT_FAILURE) {
-            free(loco_icon_s);
-            asprintf(&loco_icon_s, "%s/icons/leeres Gleis.png", cs2toz21_config.config_dir);
-            copy_file(loco_icon_s, loco_icon_d);
-        }
+    asprintf(&loco_icon_s, "%s/icons/%s.png", cs2toz21_config.config_dir, l->icon ? l->icon : "leeres Gleis");
+    if (copy_file(loco_icon_s, loco_icon_d) == EXIT_FAILURE) {
+        free(loco_icon_s);
+        asprintf(&loco_icon_s, "%s/icons/leeres Gleis.png", cs2toz21_config.config_dir);
+        copy_file(loco_icon_s, loco_icon_d);
     }
 
     loco_address = loco_address_mapping(l->uid);
@@ -430,7 +421,7 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
     free(picture);
     for (n = 0; n < 32; n++) {
         if (l->function[n].type) {
-            z21_fstring = (l->function[n].type <= sizeof fmapping / sizeof fmapping[0] - 1) ? fmapping[l->function[n].type] : z21_fstring_none;
+            z21_fstring = config_function_image(l->function[n].type);
             button = l->function[n].duration ? 2 : 0;
             asprintf(&sql, "INSERT INTO functions VALUES( %d, %d, %d, '', %d.0, %d, \"%s\", %d, %d, %d);",
                      *func_index_ptr, vehicle_index, button, l->function[n].duration, n, z21_fstring, n, 1, 0);
@@ -444,18 +435,24 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
 
 /* unified inserter: insert all locos or only new ones based on known_uids */
 static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new) {
-    int veh_idx = 1, func_idx = 1;
+    int next, veh_idx = 1, func_idx = 1;
+    struct config_loco_iter iter;
     const struct loco_data_t *l;
-    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
         if (l->uid == 0)
             continue;
         if (only_new && known_uid_exists(l->uid))
             continue;
-        if (sql_insert_one_loco(db, z21_dir, ip_s, l, veh_idx, &func_idx) != EXIT_SUCCESS)
-            return EXIT_FAILURE;
+        if (sql_insert_one_loco(db, z21_dir, ip_s, l, veh_idx, &func_idx) != EXIT_SUCCESS) {
+            next = -1;
+            break;
+        }
         veh_idx++;
     }
-    return EXIT_SUCCESS;
+    config_loco_iter_close(&iter);
+    return next < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 /* build Data.z21 for either all locos or only newly added UIDs. */
@@ -469,11 +466,18 @@ int cs2toz21_build_package(int only_new) {
 
     int new_count = 0;
     if (only_new) {
+        struct config_loco_iter iter;
         const struct loco_data_t *l;
-        for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
+        int next;
+        if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
+        while ((next = config_loco_iter_next(&iter, &l)) > 0) {
             if (l->uid && !known_uid_exists(l->uid))
                 new_count++;
         }
+        config_loco_iter_close(&iter);
+        if (next < 0)
+            return EXIT_FAILURE;
         if (new_count == 0)
             return EXIT_SUCCESS;
     }
@@ -572,19 +576,28 @@ void cs2toz21_notify_new_client(struct sockaddr_in *client_addr) {
     queue_transfer(client_addr, "Data.z21");
 }
 
-static int reload_locos(char *source, int type) {
+static int reload_locos(char *source) {
+    struct config_loco_iter iter;
     const struct loco_data_t *l;
-    int new_count = 0;
+    int next, count, new_count = 0;
 
-    if (read_loco_data(source, type) != EXIT_SUCCESS) {
+    if (read_loco_data(source, CONFIG_FILE) != EXIT_SUCCESS) {
         fprintf(stderr, "can't reload locomotive configuration\n");
         return EXIT_FAILURE;
     }
-    for (l = loco_config_first(); l; l = loco_config_next(l)) {
+    count = config_loco_count();
+    if (count < 0)
+        return EXIT_FAILURE;
+    z21_data.loco_number = count;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
         if (l->uid && !known_uid_exists(l->uid))
             new_count++;
     }
-    z21_data.loco_number = loco_config_count();
+    config_loco_iter_close(&iter);
+    if (next < 0)
+        return EXIT_FAILURE;
 
     if ((new_count && cs2toz21_build_package(1) != EXIT_SUCCESS) ||
         cs2toz21_build_package(0) != EXIT_SUCCESS ||
@@ -595,18 +608,6 @@ static int reload_locos(char *source, int type) {
     if (new_count)
         cs2toz21_send_to_all_clients(1);
     return EXIT_SUCCESS;
-}
-
-int cs2toz21_reload_url(const char *url) {
-    char *data = get_url((char *)url, NULL, NULL);
-    int result;
-    if (!data) {
-        fprintf(stderr, "can't fetch locomotive configuration from %s\n", url);
-        return EXIT_FAILURE;
-    }
-    result = reload_locos(data, CONFIG_STRING);
-    free(data);
-    return result;
 }
 
 int cs2toz21_watch_directory(const char *directory) {
@@ -625,7 +626,7 @@ int cs2toz21_watch_directory(const char *directory) {
 }
 
 int cs2toz21_process_file_events(int fd, const char *loco_file,
-                                 const char *magnet_file, int watch_magnets) {
+                                 const char *magnet_file) {
     char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
     int len, i, reload_loco = 0, reload_magnet = 0;
     while ((len = read(fd, buf, sizeof buf)) > 0) {
@@ -651,21 +652,17 @@ int cs2toz21_process_file_events(int fd, const char *loco_file,
         fprintf(stderr, "can't read configuration watch: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
-    if (reload_loco && loco_file && reload_locos((char *)loco_file, CONFIG_FILE) != EXIT_SUCCESS)
+    if (reload_loco && loco_file &&
+        reload_locos((char *)loco_file) != EXIT_SUCCESS)
         fprintf(stderr, "locomotive configuration update failed\n");
-    if (watch_magnets && reload_magnet) {
-        struct magnet_data_t *old = magnet_data, *fresh;
-        magnet_data = NULL;
+    if (reload_magnet) {
         if (read_magnet_data((char *)magnet_file, CONFIG_FILE) != EXIT_SUCCESS) {
-            delete_all_magnet_data();
-            magnet_data = old;
             fprintf(stderr, "magnet configuration update failed\n");
         } else {
-            fresh = magnet_data;
-            magnet_data = old;
-            delete_all_magnet_data();
-            magnet_data = fresh;
-            z21_data.magnet_number = HASH_COUNT(magnet_data);
+            int count = config_magnet_count();
+            if (count < 0)
+                return EXIT_FAILURE;
+            z21_data.magnet_number = count;
         }
     }
     return EXIT_SUCCESS;

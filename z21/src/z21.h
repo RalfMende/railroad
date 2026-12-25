@@ -79,8 +79,6 @@ struct z21_config_data_t {
     char *directory;
     char *filename;
     char *config_dir;
-    char *config_server;
-    char *icon_server;
     char *ip_address;
 };
 
