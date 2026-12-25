@@ -53,20 +53,20 @@ struct in_addr find_cs2(char *broadcast_ip, int retries) {
     memset(&cs2_ip, 0, sizeof cs2_ip);
 
     sb = setup_udp_socket(&baddr, broadcast_ip, MAERKLIN_SEND_PORT, UDP_SENDING);
-    if (sb <= 0) {
+    if (sb < 0) {
 	fprintf(stderr, "problem to setup sending socket\n");
 	return (cs2_ip);
     }
 
     sr = setup_udp_socket(&raddr, NULL, MAERKLIN_RECV_PORT, UDP_READING);
-    if (sr <= 0) {
+    if (sr < 0) {
 	fprintf(stderr, "problem to setup receiving socket\n");
-	return (cs2_ip);
+	goto close_sending;
     }
 
     if (sendto(sb, M_CAN_PING, sizeof M_CAN_PING, 0, (struct sockaddr *)&baddr, sizeof baddr) != sizeof M_CAN_PING) {
 	fprintf(stderr, "failure to send CAN Ping: %s\n", strerror(errno));
-	return (cs2_ip);
+	goto close_sockets;
     }
 
     /* set select timeout -> send periodic (reversed) CAN Ping */
@@ -80,7 +80,7 @@ struct in_addr find_cs2(char *broadcast_ip, int retries) {
 	nready = pselect(sr + 1, &readfds, NULL, NULL, &ts, NULL);
 	if (nready < 0) {
 	    fprintf(stderr, "select error: %s\n", strerror(errno));
-	    return (cs2_ip);
+	    goto close_sockets;
 	};
 
 	if (nready == 0) {
@@ -88,11 +88,11 @@ struct in_addr find_cs2(char *broadcast_ip, int retries) {
 	    ts.tv_nsec = 0;
 	    if (sendto(sb, M_CAN_PING, sizeof M_CAN_PING, 0, (struct sockaddr *)&baddr, sizeof baddr) != sizeof M_CAN_PING) {
 		fprintf(stderr, "failure to send CAN Ping: %s\n", strerror(errno));
-		return (cs2_ip);
+		goto close_sockets;
 	    }
 	    if (++attemps == retries) {
 		fprintf(stderr, "failed to find CS2 IP after %d retries\n", attemps);
-		return (cs2_ip);
+		goto close_sockets;
 	    }
 	}
 
@@ -106,12 +106,17 @@ struct in_addr find_cs2(char *broadcast_ip, int retries) {
 		    continue;
 
 		if ((be16(&udpframe[11]) == 0xFFFF) || (be16(&udpframe[11]) == 0xEEEE)) {
-		    return responder.sin_addr;
+		    cs2_ip = responder.sin_addr;
+		    goto close_sockets;
 		}
 	    }
 	}
     }
-    close(sr);
-    close(sb);
+close_sockets:
+    if (close(sr) < 0)
+	fprintf(stderr, "error closing receiving socket: %s\n", strerror(errno));
+close_sending:
+    if (close(sb) < 0)
+	fprintf(stderr, "error closing sending socket: %s\n", strerror(errno));
     return cs2_ip;
 }

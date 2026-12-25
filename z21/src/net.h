@@ -13,6 +13,7 @@
 #define UDP_READING	0
 #define UDP_SENDING	1
 
+/* Returns a socket descriptor, or -1 on failure. */
 int setup_udp_socket(struct sockaddr_in *addr, char *dst_address, int port, int type);
 
 #endif /* _NET_H_ */

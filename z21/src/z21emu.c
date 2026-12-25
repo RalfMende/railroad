@@ -1098,15 +1098,17 @@ int main(int argc, char **argv) {
 
     /* prepare primary UDP socket for z21 communication */
     z21_data.sp = setup_udp_socket(&z21_data.spaddr, NULL, primary_port, UDP_READING);
-    if (z21_data.sp <= 0) {
+    if (z21_data.sp < 0) {
 	fprintf(stderr, "problem to setup primary UDP socket\n");
 	exit(EXIT_FAILURE);
     }
 
     /* prepare secondary UDP socket for z21 communication */
     z21_data.ss = setup_udp_socket(&z21_data.ssaddr, NULL, secondary_port, UDP_READING);
-    if (z21_data.ss <= 0) {
+    if (z21_data.ss < 0) {
 	fprintf(stderr, "problem to setup secondary UDP socket\n");
+	if (close(z21_data.sp) < 0)
+	    fprintf(stderr, "error closing primary UDP socket: %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
     }
 
