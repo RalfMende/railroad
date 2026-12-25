@@ -438,14 +438,14 @@ int send_can_turnout(uint16_t id, uint8_t port, uint8_t activate, int verbose) {
     return (EXIT_SUCCESS);
 }
 
-int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *udpframe, int verbose) {
+static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *udpframe,
+				   size_t length, int verbose) {
     uint8_t activate, db0, tport, turnout, value, xheader, zz;
-    uint16_t length, loco_id, FAdr;
+    uint16_t loco_id, FAdr;
     unsigned char xpnframe[32];
     char *vchar;
 
     vchar = NULL;
-    length = le16(udpframe);
     xheader = udpframe[4];
     switch (xheader) {
     case 0x21:
@@ -571,20 +571,106 @@ int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *udpframe
     return (EXIT_SUCCESS);
 }
 
-int check_data_xpn(struct z21_data_t *z21_data, int udplength, int verbose) {
-    uint32_t flags, i;
+static int validate_xpn(const unsigned char *data, size_t actual_len) {
+    size_t pos = 0;
+    if (actual_len < 4 || actual_len > MAXDG) {
+	fprintf(stderr, "invalid Z21 datagram length: %zu\n", actual_len);
+	return EXIT_FAILURE;
+    }
+    while (pos < actual_len) {
+	size_t remaining = actual_len - pos;
+	size_t length, minimum = 4, maximum = MAXDG;
+	uint16_t header;
+
+	if (remaining < 4) {
+	    fprintf(stderr, "incomplete Z21 header at offset %zu\n", pos);
+	    return EXIT_FAILURE;
+	}
+	length = le16(&data[pos]);
+	if (length < 4 || length > remaining) {
+	    fprintf(stderr, "invalid Z21 frame length %zu at offset %zu (remaining %zu)\n",
+		    length, pos, remaining);
+	    return EXIT_FAILURE;
+	}
+	header = le16(&data[pos + 2]);
+	switch (header) {
+	case LAN_GET_SERIAL_NUMBER:
+	case LAN_GET_CODE:
+	case LAN_GET_HWINFO:
+	case LAN_LOGOFF:
+	case LAN_SYSTEMSTATE_GETDATA:
+	case 0x12:
+	case 0x16:
+	    maximum = 4;
+	    break;
+	case LAN_GET_LOCOMODE:
+	    minimum = maximum = 6;
+	    break;
+	case LAN_SET_BROADCASTFLAGS:
+	    minimum = maximum = 8;
+	    break;
+	case LAN_LOCONET_DETECTOR:
+	    minimum = maximum = 7;
+	    break;
+	case LAN_X_HEADER:
+	    minimum = 6;
+	    if (length >= minimum) {
+		switch (data[pos + 4]) {
+		case 0x21:
+		case LAN_X_GET_FIRMWARE_VERSION:
+		    minimum = maximum = 7;
+		    break;
+		case LAN_X_GET_TURNOUT_INFO:
+		    minimum = 8;
+		    maximum = 9;
+		    break;
+		case LAN_X_SET_TURNOUT:
+		case LAN_X_CV_READ:
+		case LAN_X_GET_LOCO_INFO:
+		    minimum = maximum = 9;
+		    break;
+		case LAN_X_SET_LOCO:
+		    minimum = maximum = 10;
+		    break;
+		case LAN_X_SET_STOP:
+		    maximum = 6;
+		    break;
+		default:
+		    break;
+		}
+	    }
+	    break;
+	default:
+	    break;
+	}
+	if (length < minimum || length > maximum) {
+	    fprintf(stderr, "invalid Z21 frame 0x%04x length at offset %zu: %zu (expected %zu..%zu)\n",
+		    header, pos, length, minimum, maximum);
+	    return EXIT_FAILURE;
+	}
+	pos += length;
+    }
+    return EXIT_SUCCESS;
+}
+
+static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int verbose,
+			  const struct sockaddr_in *client) {
+    uint32_t flags;
+    size_t i = 0;
     uint16_t length, header, address;
     uint8_t type;
-    char *vchar;
+    char *vchar = NULL;
 
-    vchar = NULL;
-    i = 0;
-    length = le16(z21_data->udpframe);
+    if (validate_xpn(z21_data->udpframe, udplength) != EXIT_SUCCESS)
+	return EXIT_FAILURE;
+    if (client) {
+	z21_data->ip = client->sin_addr.s_addr;
+	if (add_z21c_ip(z21_data->ip, client->sin_port, verbose) != EXIT_SUCCESS)
+	    return EXIT_FAILURE;
+    }
 
-    while (i + length <= udplength) {
+    while (i < udplength) {
 	length = le16(&z21_data->udpframe[i]);
-	if (length == 0)
-	    break;
 	header = le16(&z21_data->udpframe[i + 2]);
 	if (verbose) {
 	    if (z21_data->source == XPN_TTY_SOURCE)
@@ -597,7 +683,7 @@ int check_data_xpn(struct z21_data_t *z21_data, int udplength, int verbose) {
 	    if (length == 4) {
 		v_printf(verbose, "LAN_GET_SERIAL_NUMBER\n");
 		z21_data->bcf = 0x00000000;
-		vas_printf(verbose, &vchar, "LAN_SERIAL_NUMBER 0x%08X\n", le32(&XPN_SERIAL_NUMBER_RESPONSE[i + 4]));
+		vas_printf(verbose, &vchar, "LAN_SERIAL_NUMBER 0x%08X\n", le32(&XPN_SERIAL_NUMBER_RESPONSE[4]));
 		send_xpn(XPN_SERIAL_NUMBER_RESPONSE, vchar);
 	    }
 	    break;
@@ -611,8 +697,8 @@ int check_data_xpn(struct z21_data_t *z21_data, int udplength, int verbose) {
 	    if (length == 4) {
 		v_printf(verbose, "LAN_GET_HWINFO\n");
 		z21_data->bcf = 0x00000000;
-		vas_printf(verbose, &vchar, "LAN HWINFO 0x%04X %u.%u%u\n", le32(&XPN_HWINFO_RESPONSE[i + 4]),
-			   XPN_HWINFO_RESPONSE[i + 9], XPN_HWINFO_RESPONSE[i + 8] >> 4, XPN_HWINFO_RESPONSE[i + 8] & 0xF);
+		vas_printf(verbose, &vchar, "LAN HWINFO 0x%04X %u.%u%u\n", le32(&XPN_HWINFO_RESPONSE[4]),
+			   XPN_HWINFO_RESPONSE[9], XPN_HWINFO_RESPONSE[8] >> 4, XPN_HWINFO_RESPONSE[8] & 0xF);
 		send_xpn(XPN_HWINFO_RESPONSE, vchar);
 	    }
 	    break;
@@ -629,7 +715,7 @@ int check_data_xpn(struct z21_data_t *z21_data, int udplength, int verbose) {
 	    v_printf(verbose, "LAN_SET_BROADCASTFLAGS 0x%08X\n", flags);
 	    break;
 	case LAN_X_HEADER:
-	    check_data_lan_x_header(z21_data, &z21_data->udpframe[i], verbose);
+	    check_data_lan_x_header(z21_data, &z21_data->udpframe[i], length, verbose);
 	    break;
 	case LAN_SYSTEMSTATE_GETDATA:
 	    v_printf(verbose, "LAN_SYSTEMSTATE_GETDATA\n");
@@ -679,9 +765,10 @@ int check_data_xpn(struct z21_data_t *z21_data, int udplength, int verbose) {
 	    v_printf(verbose, "XPN unknown\n");
 	    break;
 	}
+	check_free(vchar);
+	vchar = NULL;
 	i += length;
     }
-    check_free(vchar);
     return (EXIT_SUCCESS);
 }
 
@@ -1196,30 +1283,27 @@ int main(int argc, char **argv) {
 	/* received a UDP packet on primary */
 	if (FD_ISSET(z21_data.sp, &readfds)) {
 	    memset(&src_addr, 0, sizeof src_addr);
-	    ret = recvfrom(z21_data.sp, z21_data.udpframe, MAXDG, 0, (struct sockaddr *)&src_addr, &slen);
-	    /* v_printf(verbose, "FD_ISSET sp, ret %d\n", ret); */
+	    slen = sizeof src_addr;
+	    ret = recvfrom(z21_data.sp, z21_data.udpframe, MAXDG, MSG_TRUNC,
+			   (struct sockaddr *)&src_addr, &slen);
 	    if (ret < 0) {
 		fprintf(stderr, "UDP read error: %s\n", strerror(errno));
 		break;
-	    } else if (ret) {
-		// printf("Client %s ", inet_ntoa(src_addr.sin_addr));
-		z21_data.ip = src_addr.sin_addr.s_addr;
-		add_z21c_ip(z21_data.ip, src_addr.sin_port, z21_data.foreground);
-		check_data_xpn(&z21_data, ret, z21_data.foreground);
+	    } else {
+		check_data_xpn(&z21_data, (size_t)ret, z21_data.foreground, &src_addr);
 	    }
 	}
 	/* received a UDP packet on secondary */
 	if (FD_ISSET(z21_data.ss, &readfds)) {
 	    memset(&src_addr, 0, sizeof src_addr);
-	    ret = recvfrom(z21_data.ss, z21_data.udpframe, MAXDG, 0, (struct sockaddr *)&src_addr, &slen);
-	    /* v_printf(verbose, "FD_ISSET ss, ret %d\n", ret); */
+	    slen = sizeof src_addr;
+	    ret = recvfrom(z21_data.ss, z21_data.udpframe, MAXDG, MSG_TRUNC,
+			   (struct sockaddr *)&src_addr, &slen);
 	    if (ret < 0) {
 		fprintf(stderr, "UDP read error: %s\n", strerror(errno));
 		break;
 	    } else {
-		z21_data.ip = src_addr.sin_addr.s_addr;
-		add_z21c_ip(z21_data.ip, src_addr.sin_port, z21_data.foreground);
-		check_data_xpn(&z21_data, ret, z21_data.foreground);
+		check_data_xpn(&z21_data, (size_t)ret, z21_data.foreground, &src_addr);
 	    }
 	}
 
@@ -1254,12 +1338,21 @@ int main(int argc, char **argv) {
 	if (FD_ISSET(xpn_tty.fd, &readfds)) {
 	    /* we are going to put the data into a standard frame */
 	    ssize_t length = read(xpn_tty.fd, z21_data.udpframe + 4, MAXDG - 4);
-	    // printf("got tty data - %ld bytes\n", length);
+	    if (length < 0) {
+		if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+		    continue;
+		fprintf(stderr, "XpressNet TTY read error: %s\n", strerror(errno));
+		break;
+	    }
+	    if (length == 0) {
+		fprintf(stderr, "XpressNet TTY connection closed\n");
+		break;
+	    }
 	    to_le16(z21_data.udpframe, (uint16_t) length + 4);
 	    z21_data.source = XPN_TTY_SOURCE;
 	    z21_data.udpframe[2] = 0x40;
 	    z21_data.udpframe[3] = 0;
-	    check_data_xpn(&z21_data, length + 4, z21_data.foreground);
+	    check_data_xpn(&z21_data, (size_t)length + 4, z21_data.foreground, NULL);
 	    z21_data.source = XPN_LAN_SOURCE;
 	}
 #endif

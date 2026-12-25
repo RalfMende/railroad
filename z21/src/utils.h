@@ -47,10 +47,10 @@ int time_stamp(char *timestamp);
 void frame_to_can(unsigned char *netframe, struct can_frame *frame);
 
 
-uint16_t le16(uint8_t * u);
-uint16_t be16(uint8_t * u);
-uint32_t be32(uint8_t * u);
-uint32_t le32(uint8_t * u);
+uint16_t le16(const uint8_t * u);
+uint16_t be16(const uint8_t * u);
+uint32_t be32(const uint8_t * u);
+uint32_t le32(const uint8_t * u);
 
 void to_le16(uint8_t * u, uint16_t n);
 void to_be16(uint8_t * u, uint16_t n);
