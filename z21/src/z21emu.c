@@ -76,6 +76,7 @@ static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
 #define WLM_DELAY	180000
 #define SUBCRIBER_TIMEOUT	20E6
 #define DEFAULT_CS2_SEARCH_TIMEOUT 10
+#define CAN_TCP_FRAME_SIZE	13
 
 char cs2addr[32] = "127.0.0.1";
 char config_dir[MAXLINE] = "/www/config/";
@@ -890,7 +891,7 @@ int main(int argc, char **argv) {
     int primary_port = PRIMARY_UDP_PORT;
     int secondary_port = SECONDARY_UDP_PORT;
     unsigned char recvline[MAXSIZE];
-    char timestamp[16];
+    size_t recv_used = 0;
     char *loco_file = NULL;
     char *magnet_file;
 	char *interface_list;
@@ -1224,25 +1225,29 @@ int main(int argc, char **argv) {
 	}
 
 	if (FD_ISSET(z21_data.st, &readfds)) {
-	    int i, n;
-	    n = recv(z21_data.st, recvline, MAXSIZE, 0);
-	    /* v_printf(verbose, "FD_ISSET st, n %d\n", n); */
+	    ssize_t n;
+	    size_t read_pos = 0;
+	    n = recv(z21_data.st, recvline + recv_used, sizeof recvline - recv_used, 0);
 	    if (n > 0) {
-		/* check the whole TCP packet, if there are more than one CAN frame included */
-		/* TCP packets with size modulo 13 !=0 are ignored though */
-		if (n % 13) {
-		    time_stamp(timestamp);
-		    fprintf(stderr, "%s received packet %% 13 : length %d\n", timestamp, n);
-		} else {
-		    for (i = 0; i < n; i += 13) {
-			if (i >= 13)
-			    print_net_frame(TCP_FORMATS_STRG, &recvline[i], z21_data.foreground);
-			else
-			    print_net_frame(TCP_FORMAT_STRG, &recvline[i], z21_data.foreground);
-			/* CHECK &recvline[i] ? */
-			check_data_can(&z21_data, &recvline[i], z21_data.foreground);
-		    }
+		recv_used += (size_t)n;
+		while (recv_used - read_pos >= CAN_TCP_FRAME_SIZE) {
+		    print_net_frame(read_pos ? TCP_FORMATS_STRG : TCP_FORMAT_STRG,
+				    &recvline[read_pos], z21_data.foreground);
+		    check_data_can(&z21_data, &recvline[read_pos], z21_data.foreground);
+		    read_pos += CAN_TCP_FRAME_SIZE;
 		}
+		recv_used -= read_pos;
+		if (recv_used && read_pos)
+		    memmove(recvline, recvline + read_pos, recv_used);
+	    } else if (n == 0) {
+		fprintf(stderr, "CAN gateway closed TCP connection");
+		if (recv_used)
+		    fprintf(stderr, " with %zu bytes of an incomplete frame", recv_used);
+		fprintf(stderr, "\n");
+		break;
+	    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+		fprintf(stderr, "CAN gateway TCP read error: %s\n", strerror(errno));
+		break;
 	    }
 	}
 #ifndef NO_XPN_TTY
@@ -1262,6 +1267,8 @@ int main(int argc, char **argv) {
     }
     close(z21_data.sp);
     close(z21_data.ss);
+    if (z21_data.st)
+	close(z21_data.st);
     if (watch_fd >= 0)
 	close(watch_fd);
     pthread_cancel(pth);
