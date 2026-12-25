@@ -25,12 +25,15 @@ pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 
 int add_z21c_ip(uint32_t ip, uint16_t port, int verbose) {
     struct subscriber_t *sub;
+    int reconnected = 0;
 
     pthread_mutex_lock(&lock);
     HASH_FIND_INT(subscriber, &ip, sub);
     if (sub) {
 	gettimeofday(&sub->last_seen, NULL);
+	sub->client_addr.sin_port = port;
     } else {
+	reconnected = 1;
 	sub = (struct subscriber_t *)calloc(1, sizeof(struct subscriber_t));
 	if (!sub) {
 	    fprintf(stderr, "%s: can't calloc subscriber IP: %s\n", __func__, strerror(errno));
@@ -53,8 +56,8 @@ int add_z21c_ip(uint32_t ip, uint16_t port, int verbose) {
 	if (verbose)
 	    printf("Client IP added %s\n", inet_ntoa(sub->client_addr.sin_addr));
 	HASH_ADD(hh, subscriber, ip, sizeof(uint32_t), sub);
-		z21_notify_new_client(ip);
     }
+    z21_sync_client(ip, reconnected);
 
     pthread_mutex_unlock(&lock);
     return EXIT_SUCCESS;

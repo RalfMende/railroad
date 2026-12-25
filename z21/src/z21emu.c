@@ -847,12 +847,12 @@ void *z21_periodic_tasks(void *ptr) {
     }
 }
 
-void z21_notify_new_client(uint32_t ip) {
+void z21_sync_client(uint32_t ip, int reconnected) {
 	struct sockaddr_in client;
 	memset(&client, 0, sizeof client);
 	client.sin_family = AF_INET;
 	client.sin_addr.s_addr = ip;
-	cs2toz21_notify_new_client(&client);
+	cs2toz21_sync_client(&client, reconnected);
 }
 
 
@@ -1163,6 +1163,8 @@ int main(int argc, char **argv) {
 	    FD_SET(watch_fd, &readfds);
 	    max_fds = MAX(max_fds, watch_fd);
 	}
+	FD_SET(cs2toz21_transfer_fd(), &readfds);
+	max_fds = MAX(max_fds, cs2toz21_transfer_fd());
 	if (z21_data.st) {
 	    FD_SET(z21_data.st, &readfds);
 	    max_fds = MAX(max_fds, z21_data.st);
@@ -1182,6 +1184,9 @@ int main(int argc, char **argv) {
 	}
 	if (watch_fd >= 0 && FD_ISSET(watch_fd, &readfds) &&
 	    cs2toz21_process_file_events(watch_fd, loco_file, magnet_file) != EXIT_SUCCESS)
+	    break;
+	if (FD_ISSET(cs2toz21_transfer_fd(), &readfds) &&
+	    cs2toz21_process_transfers() != EXIT_SUCCESS)
 	    break;
 #ifndef NO_CAN
 	if (FD_ISSET(z21_data.sc, &readfds)) {

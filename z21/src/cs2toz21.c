@@ -65,20 +65,48 @@ extern pthread_mutex_t lock;
 
 struct known_uid_t {
     unsigned int uid;
+    uint64_t generation;
     UT_hash_handle hh;
 };
 static struct known_uid_t *known_uids = NULL;
+static uint64_t next_uid_generation;
+static uint64_t uid_revision;
+
+struct known_client {
+    uint32_t ip;
+    int full_sent;
+    int in_flight;
+    int dirty;
+    uint64_t checked_revision;
+    uint64_t pending_revision;
+    struct known_uid_t *sent_uids;
+    UT_hash_handle hh;
+};
+static struct known_client *known_clients;
 
 struct transfer {
     struct sockaddr_in client;
     FILE *file;
     const char *name;
+    struct known_client *known_client;
+    struct known_uid_t *uids;
+    int full;
+    uint64_t revision;
     struct transfer *next;
 };
 
 static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t transfer_ready = PTHREAD_COND_INITIALIZER;
 static struct transfer *transfer_head, *transfer_tail;
+static int transfer_pipe[2] = { -1, -1 };
+
+static void free_uids(struct known_uid_t **uids) {
+    struct known_uid_t *entry, *next;
+    HASH_ITER(hh, *uids, entry, next) {
+        HASH_DEL(*uids, entry);
+        free(entry);
+    }
+}
 
 static int send_all(int fd, const void *data, size_t length) {
     const char *p = data;
@@ -202,14 +230,46 @@ static void *transfer_worker(void *arg) {
         if (!transfer_head)
             transfer_tail = NULL;
         pthread_mutex_unlock(&transfer_lock);
-        send_tcp_data(&item->client, item->file, item->name);
+        int success = send_tcp_data(&item->client, item->file, item->name) == EXIT_SUCCESS;
+        int wake = 0;
+        pthread_mutex_lock(&transfer_lock);
+        if (success) {
+            struct known_uid_t *entry, *next, *sent;
+            HASH_ITER(hh, item->uids, entry, next) {
+                HASH_DEL(item->uids, entry);
+                HASH_FIND(hh, item->known_client->sent_uids, &entry->uid, sizeof entry->uid, sent);
+                if (sent) {
+                    if (sent->generation < entry->generation)
+                        sent->generation = entry->generation;
+                    free(entry);
+                } else {
+                    HASH_ADD(hh, item->known_client->sent_uids, uid, sizeof entry->uid, entry);
+                }
+            }
+            if (item->full)
+                item->known_client->full_sent = 1;
+            item->known_client->checked_revision = item->revision;
+        }
+        wake = item->known_client->dirty;
+        item->known_client->in_flight = 0;
+        pthread_mutex_unlock(&transfer_lock);
+        if (wake) {
+            ssize_t written;
+            do {
+                written = write(transfer_pipe[1], "x", 1);
+            } while (written < 0 && errno == EINTR);
+            if (written < 0 && errno != EAGAIN)
+                fprintf(stderr, "can't notify Z21 transfer completion: %s\n", strerror(errno));
+        }
+        free_uids(&item->uids);
         fclose(item->file);
         free(item);
     }
     return NULL;
 }
 
-static int queue_transfer(const struct sockaddr_in *client, const char *name) {
+static int queue_transfer(const struct sockaddr_in *client, const char *name,
+                          struct known_client *known, struct known_uid_t *uids, int full) {
     char path[128];
     struct transfer *item = calloc(1, sizeof *item);
     if (!item) {
@@ -225,6 +285,10 @@ static int queue_transfer(const struct sockaddr_in *client, const char *name) {
     }
     item->client = *client;
     item->name = name;
+    item->known_client = known;
+    item->uids = uids;
+    item->full = full;
+    item->revision = known->pending_revision;
     pthread_mutex_lock(&transfer_lock);
     if (transfer_tail)
         transfer_tail->next = item;
@@ -236,22 +300,8 @@ static int queue_transfer(const struct sockaddr_in *client, const char *name) {
     return EXIT_SUCCESS;
 }
 
-/*
- * Return non-zero if the given locomotive UID is already
- * present in the known_uids hash table.
- */
-static int known_uid_exists(unsigned int uid) {
-    struct known_uid_t *e = NULL;
-    HASH_FIND(hh, known_uids, &uid, sizeof(unsigned int), e);
-    return e != NULL;
-}
-
-/*
- * Add the given locomotive UID to the known_uids hash table
- * if it is not already present.
- */
 static int remember_current_uids(void) {
-    struct known_uid_t *new_uids = NULL, *e, *tmp;
+    struct known_uid_t *new_uids = NULL, *e, *old;
     struct config_loco_iter iter;
     const struct loco_data_t *l;
     int next;
@@ -270,21 +320,19 @@ static int remember_current_uids(void) {
             break;
         }
         e->uid = l->uid;
+        HASH_FIND(hh, known_uids, &l->uid, sizeof l->uid, old);
+        /* Re-added UIDs need a new generation even if a client saw them before. */
+        e->generation = old ? old->generation : ++next_uid_generation;
         HASH_ADD(hh, new_uids, uid, sizeof e->uid, e);
     }
     config_loco_iter_close(&iter);
     if (next < 0) {
-        HASH_ITER(hh, new_uids, e, tmp) {
-            HASH_DEL(new_uids, e);
-            free(e);
-        }
+        free_uids(&new_uids);
         return EXIT_FAILURE;
     }
-    HASH_ITER(hh, known_uids, e, tmp) {
-        HASH_DEL(known_uids, e);
-        free(e);
-    }
+    free_uids(&known_uids);
     known_uids = new_uids;
+    uid_revision++;
     return EXIT_SUCCESS;
 }
 
@@ -433,8 +481,8 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
     return EXIT_SUCCESS;
 }
 
-/* unified inserter: insert all locos or only new ones based on known_uids */
-static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new) {
+static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s,
+                            int only_new, struct known_uid_t *selected) {
     int next, veh_idx = 1, func_idx = 1;
     struct config_loco_iter iter;
     const struct loco_data_t *l;
@@ -443,8 +491,12 @@ static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new
     while ((next = config_loco_iter_next(&iter, &l)) > 0) {
         if (l->uid == 0)
             continue;
-        if (only_new && known_uid_exists(l->uid))
-            continue;
+        if (only_new) {
+            struct known_uid_t *entry;
+            HASH_FIND(hh, selected, &l->uid, sizeof l->uid, entry);
+            if (!entry)
+                continue;
+        }
         if (sql_insert_one_loco(db, z21_dir, ip_s, l, veh_idx, &func_idx) != EXIT_SUCCESS) {
             next = -1;
             break;
@@ -455,32 +507,13 @@ static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new
     return next < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
-/* build Data.z21 for either all locos or only newly added UIDs. */
-int cs2toz21_build_package(int only_new) {
+static int cs2toz21_build_package(int only_new, struct known_uid_t *selected) {
     int ret;
     sqlite3 *db;
     FILE *fp;
     char *z21_dir, *sql_file, *systemcmd;
     uuid_t local_uuid;
     char local_uuidtext[UUIDTEXTSIZE];
-
-    int new_count = 0;
-    if (only_new) {
-        struct config_loco_iter iter;
-        const struct loco_data_t *l;
-        int next;
-        if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
-            return EXIT_FAILURE;
-        while ((next = config_loco_iter_next(&iter, &l)) > 0) {
-            if (l->uid && !known_uid_exists(l->uid))
-                new_count++;
-        }
-        config_loco_iter_close(&iter);
-        if (next < 0)
-            return EXIT_FAILURE;
-        if (new_count == 0)
-            return EXIT_SUCCESS;
-    }
 
     uuid_generate(local_uuid);
     uuid_unparse_upper(local_uuid, local_uuidtext);
@@ -514,7 +547,7 @@ int cs2toz21_build_package(int only_new) {
         return EXIT_FAILURE;
     }
     if (sql_update_history(db) != EXIT_SUCCESS ||
-        sql_insert_locos(db, z21_dir, cs2toz21_config.ip_address, only_new) != EXIT_SUCCESS) {
+        sql_insert_locos(db, z21_dir, cs2toz21_config.ip_address, only_new, selected) != EXIT_SUCCESS) {
         sqlite3_close(db);
         free(sql_file);
         free(z21_dir);
@@ -555,31 +588,100 @@ int cs2toz21_build_package(int only_new) {
     return EXIT_SUCCESS;
 }
 
-/*
- * Send a Z21 file (full or incremental) to all currently known subscribers.
- */
-void cs2toz21_send_to_all_clients(int which) {
-    struct subscriber_t *sub, *tmp;
-    const char *zip_name = (which == 0) ? "Data.z21" : "Data.z21loco";
+void cs2toz21_sync_client(struct sockaddr_in *client_addr, int reconnected) {
+    struct known_client *client;
+    struct known_uid_t *entry, *next, *sent, *copy, *selected = NULL;
+    int full;
 
-    pthread_mutex_lock(&lock);
-    HASH_ITER(hh, subscriber, sub, tmp) {
-        queue_transfer(&sub->client_addr, zip_name);
+    pthread_mutex_lock(&transfer_lock);
+    HASH_FIND(hh, known_clients, &client_addr->sin_addr.s_addr,
+              sizeof client_addr->sin_addr.s_addr, client);
+    if (!client) {
+        client = calloc(1, sizeof *client);
+        if (!client) {
+            fprintf(stderr, "can't record Z21 client: %s\n", strerror(errno));
+            pthread_mutex_unlock(&transfer_lock);
+            return;
+        }
+        client->ip = client_addr->sin_addr.s_addr;
+        HASH_ADD(hh, known_clients, ip, sizeof client->ip, client);
     }
+    if (client->in_flight) {
+        if (reconnected || client->pending_revision != uid_revision)
+            client->dirty = 1;
+        pthread_mutex_unlock(&transfer_lock);
+        return;
+    }
+    full = !client->full_sent;
+    if (!full && client->checked_revision == uid_revision) {
+        pthread_mutex_unlock(&transfer_lock);
+        return;
+    }
+    client->dirty = 0;
+    HASH_ITER(hh, known_uids, entry, next) {
+        HASH_FIND(hh, client->sent_uids, &entry->uid, sizeof entry->uid, sent);
+        if (!full && sent && sent->generation == entry->generation)
+            continue;
+        copy = malloc(sizeof *copy);
+        if (!copy) {
+            fprintf(stderr, "can't record Z21 transfer UID: %s\n", strerror(errno));
+            free_uids(&selected);
+            pthread_mutex_unlock(&transfer_lock);
+            return;
+        }
+        copy->uid = entry->uid;
+        copy->generation = entry->generation;
+        HASH_ADD(hh, selected, uid, sizeof copy->uid, copy);
+    }
+    if (!full && !selected) {
+        client->checked_revision = uid_revision;
+        pthread_mutex_unlock(&transfer_lock);
+        return;
+    }
+    client->in_flight = 1;
+    client->pending_revision = uid_revision;
+    pthread_mutex_unlock(&transfer_lock);
+
+    if ((!full && cs2toz21_build_package(1, selected) != EXIT_SUCCESS) ||
+        queue_transfer(client_addr, full ? "Data.z21" : "Data.z21loco",
+                       client, selected, full) != EXIT_SUCCESS) {
+        fprintf(stderr, "can't queue Z21 configuration for %s\n",
+                inet_ntoa(client_addr->sin_addr));
+        free_uids(&selected);
+        pthread_mutex_lock(&transfer_lock);
+        client->in_flight = 0;
+        pthread_mutex_unlock(&transfer_lock);
+    }
+}
+
+static void sync_active_clients(void) {
+    struct subscriber_t *sub, *tmp;
+    pthread_mutex_lock(&lock);
+    HASH_ITER(hh, subscriber, sub, tmp)
+        cs2toz21_sync_client(&sub->client_addr, 0);
     pthread_mutex_unlock(&lock);
 }
 
-/*
- * Called by z21emu when a new Z21 App client connects.
- */
-void cs2toz21_notify_new_client(struct sockaddr_in *client_addr) {
-    queue_transfer(client_addr, "Data.z21");
+int cs2toz21_transfer_fd(void) {
+    return transfer_pipe[0];
+}
+
+int cs2toz21_process_transfers(void) {
+    char buffer[128];
+    ssize_t count;
+    do {
+        count = read(transfer_pipe[0], buffer, sizeof buffer);
+    } while (count > 0 || (count < 0 && errno == EINTR));
+    if (count < 0 && errno != EAGAIN) {
+        fprintf(stderr, "can't read Z21 transfer notification: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    sync_active_clients();
+    return EXIT_SUCCESS;
 }
 
 static int reload_locos(char *source) {
-    struct config_loco_iter iter;
-    const struct loco_data_t *l;
-    int next, count, new_count = 0;
+    int count;
 
     if (read_loco_data(source, CONFIG_FILE) != EXIT_SUCCESS) {
         fprintf(stderr, "can't reload locomotive configuration\n");
@@ -589,24 +691,12 @@ static int reload_locos(char *source) {
     if (count < 0)
         return EXIT_FAILURE;
     z21_data.loco_number = count;
-    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
-        return EXIT_FAILURE;
-    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
-        if (l->uid && !known_uid_exists(l->uid))
-            new_count++;
-    }
-    config_loco_iter_close(&iter);
-    if (next < 0)
-        return EXIT_FAILURE;
-
-    if ((new_count && cs2toz21_build_package(1) != EXIT_SUCCESS) ||
-        cs2toz21_build_package(0) != EXIT_SUCCESS ||
+    if (cs2toz21_build_package(0, NULL) != EXIT_SUCCESS ||
         remember_current_uids() != EXIT_SUCCESS) {
         fprintf(stderr, "can't update Z21 locomotive packages\n");
         return EXIT_FAILURE;
     }
-    if (new_count)
-        cs2toz21_send_to_all_clients(1);
+    sync_active_clients();
     return EXIT_SUCCESS;
 }
 
@@ -671,12 +761,19 @@ int cs2toz21_process_file_events(int fd, const char *loco_file,
 int cs2toz21_initialize(void) {
     pthread_t thread;
     int err;
-    if (cs2toz21_build_package(0) != EXIT_SUCCESS ||
+    if (cs2toz21_build_package(0, NULL) != EXIT_SUCCESS ||
         remember_current_uids() != EXIT_SUCCESS)
         return EXIT_FAILURE;
+    if (pipe2(transfer_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        fprintf(stderr, "can't create Z21 transfer notification pipe: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
     err = pthread_create(&thread, NULL, transfer_worker, NULL);
     if (err) {
         fprintf(stderr, "can't start Z21 transfer worker: %s\n", strerror(err));
+        close(transfer_pipe[0]);
+        close(transfer_pipe[1]);
+        transfer_pipe[0] = transfer_pipe[1] = -1;
         return EXIT_FAILURE;
     }
     pthread_detach(thread);
