@@ -202,18 +202,12 @@ int send_xpn(unsigned char *data, char *vchar) {
 }
 
 int send_tcp_frame(unsigned char *frame, char *format, int verbose) {
-    int on, s;
+    int s;
     uint16_t length = 13;
 
     s = sendto(z21_data.st, frame, length, 0, (struct sockaddr *)&z21_data.staddr, sizeof z21_data.staddr);
     if (s < 0) {
 	fprintf(stderr, "TCP write error: %s\n", strerror(errno));
-	return (EXIT_FAILURE);
-    }
-
-    /* disable Nagle - force PUSH */
-    if (setsockopt(z21_data.st, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {
-	fprintf(stderr, "error disabling Nagle - TCP_NODELAY on: %s\n", strerror(errno));
 	return (EXIT_FAILURE);
     }
 
@@ -1057,6 +1051,7 @@ int main(int argc, char **argv) {
 	}
 #endif
     } else {
+	int on = 1;
 	/* prepare TCP client socket */
 	if ((z21_data.st = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
 	    fprintf(stderr, "can't create TCP socket: %s\n", strerror(errno));
@@ -1075,6 +1070,10 @@ int main(int argc, char **argv) {
 
 	if (connect(z21_data.st, (struct sockaddr *)&z21_data.staddr, sizeof z21_data.staddr)) {
 	    fprintf(stderr, "can't connect to TCP socket : %s\n", strerror(errno));
+	    exit(EXIT_FAILURE);
+	}
+	if (setsockopt(z21_data.st, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {
+	    fprintf(stderr, "error disabling Nagle - TCP_NODELAY on: %s\n", strerror(errno));
 	    exit(EXIT_FAILURE);
 	}
     }
