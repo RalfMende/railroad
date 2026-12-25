@@ -31,9 +31,12 @@ struct subscriber_t {
 struct sync_state_t {
     uint32_t ip;
     uint64_t sent_revision;
+    uint64_t declined_revision;	/* not offered again until the config changes or the app restarts */
     int in_flight;
     UT_hash_handle hh;
 };
+
+enum sync_result { SYNC_FAILED, SYNC_DONE, SYNC_DECLINED };
 
 int add_z21c_client(const struct sockaddr_in *client, int verbose);
 int del_z21c_client(const struct sockaddr_in *client);
@@ -43,7 +46,7 @@ struct subscriber_t *find_z21c_client(const struct sockaddr_in *client);
 void expire_z21c_clients(long timeout_us, int verbose);
 int subscriber_active_ips(uint32_t **ips, size_t *count);
 int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous);
-void subscriber_finish_sync(uint32_t ip, uint64_t revision, int success);
+void subscriber_finish_sync(uint32_t ip, uint64_t revision, enum sync_result result);
 
 
 #endif /* Z21_CLIENTS_H */

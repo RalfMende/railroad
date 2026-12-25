@@ -70,12 +70,7 @@ struct transfer {
     FILE *file;
     const char *name;
     uint64_t revision;
-    struct transfer *next;
 };
-
-static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t transfer_ready = PTHREAD_COND_INITIALIZER;
-static struct transfer *transfer_head, *transfer_tail;
 
 static void free_uids(struct known_uid_t **uids) {
     struct known_uid_t *entry, *next;
@@ -101,18 +96,21 @@ static int send_all(int fd, const void *data, size_t length) {
     return EXIT_SUCCESS;
 }
 
-static int send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zip_name) {
-    int n, st = -1, attempt, result = EXIT_FAILURE;
+static enum sync_result send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zip_name) {
+    int n, st = -1, attempt;
+    enum sync_result result = SYNC_FAILED;
     size_t b;
     struct sockaddr_in server_sa;
     char *offer = NULL;
     char buffer[1024];
     long filesize;
     struct timeval timeout = { 5, 0 };
+    /* the user has to confirm the import in the app */
+    struct timeval answer_timeout = { 60, 0 };
 
     if (fseek(fp, 0, SEEK_END) || (filesize = ftell(fp)) < 0 || fseek(fp, 0, SEEK_SET)) {
         fprintf(stderr, "can't determine Z21 data size: %s\n", strerror(errno));
-        return EXIT_FAILURE;
+        return SYNC_FAILED;
     }
     v_printf(z21_app_config.verbose, "Filesize %ld \n", filesize);
 
@@ -129,7 +127,7 @@ static int send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zi
             fprintf(stderr, "can't create TCP socket: %s\n", strerror(errno));
             goto done;
         }
-        if (setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
+        if (setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &answer_timeout, sizeof answer_timeout) ||
             setsockopt(st, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) {
             fprintf(stderr, "can't set Z21 transfer timeout: %s\n", strerror(errno));
             goto done;
@@ -164,14 +162,16 @@ static int send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zi
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0) {
-            fprintf(stderr, "error receiving install response: %s\n",
+            fprintf(stderr, "Z21 client declined %s: %s\n", zip_name,
                     n == 0 ? "connection closed" : strerror(errno));
+            result = SYNC_DECLINED;
             goto done;
         }
         b += (size_t)n;
     }
     if (memcmp(buffer, "install", 7) != 0) {
         fprintf(stderr, "Z21 client did not accept %s\n", zip_name);
+        result = SYNC_DECLINED;
         goto done;
     }
     while ((b = fread(buffer, 1, sizeof buffer, fp)) > 0) {
@@ -187,7 +187,7 @@ static int send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zi
         goto done;
     }
     v_printf(z21_app_config.verbose, "data send complete\n");
-    result = EXIT_SUCCESS;
+    result = SYNC_DONE;
 done:
     free(offer);
     if (st >= 0)
@@ -196,29 +196,22 @@ done:
 }
 
 static void *transfer_worker(void *arg) {
-    (void)arg;
-    for (;;) {
-        struct transfer *item;
-        pthread_mutex_lock(&transfer_lock);
-        while (!transfer_head)
-            pthread_cond_wait(&transfer_ready, &transfer_lock);
-        item = transfer_head;
-        transfer_head = item->next;
-        if (!transfer_head)
-            transfer_tail = NULL;
-        pthread_mutex_unlock(&transfer_lock);
-        int success = send_tcp_data(&item->client, item->file, item->name) == EXIT_SUCCESS;
-        subscriber_finish_sync(item->client.sin_addr.s_addr, item->revision, success);
-        if (fclose(item->file) != 0)
-            fprintf(stderr, "can't close Z21 transfer file: %s\n", strerror(errno));
-        free(item);
-    }
+    struct transfer *item = arg;
+    enum sync_result result = send_tcp_data(&item->client, item->file, item->name);
+
+    subscriber_finish_sync(item->client.sin_addr.s_addr, item->revision, result);
+    if (fclose(item->file) != 0)
+        fprintf(stderr, "can't close Z21 transfer file: %s\n", strerror(errno));
+    free(item);
     return NULL;
 }
 
+/* One thread per transfer: an unanswered offer must not delay other clients. */
 static int queue_transfer(const struct sockaddr_in *client, const char *name,
                           uint64_t revision) {
     char path[128];
+    pthread_t thread;
+    int err;
     struct transfer *item = calloc(1, sizeof *item);
     if (!item) {
         fprintf(stderr, "can't allocate Z21 transfer: %s\n", strerror(errno));
@@ -234,14 +227,14 @@ static int queue_transfer(const struct sockaddr_in *client, const char *name,
     item->client = *client;
     item->name = name;
     item->revision = revision;
-    pthread_mutex_lock(&transfer_lock);
-    if (transfer_tail)
-        transfer_tail->next = item;
-    else
-        transfer_head = item;
-    transfer_tail = item;
-    pthread_cond_signal(&transfer_ready);
-    pthread_mutex_unlock(&transfer_lock);
+    err = pthread_create(&thread, NULL, transfer_worker, item);
+    if (err) {
+        fprintf(stderr, "can't start Z21 transfer: %s\n", strerror(err));
+        fclose(item->file);
+        free(item);
+        return EXIT_FAILURE;
+    }
+    pthread_detach(thread);
     return EXIT_SUCCESS;
 }
 
@@ -567,7 +560,7 @@ void z21_app_config_sync_client(uint32_t ip) {
             }
         }
         if (!has_new) {
-            subscriber_finish_sync(ip, revision, 1);
+            subscriber_finish_sync(ip, revision, SYNC_DONE);
             return;
         }
     }
@@ -577,7 +570,7 @@ void z21_app_config_sync_client(uint32_t ip) {
         queue_transfer(&client, previous ? "Data.z21loco" : "Data.z21", revision) != EXIT_SUCCESS) {
         fprintf(stderr, "can't queue Z21 configuration for %s\n",
                 inet_ntoa(client.sin_addr));
-        subscriber_finish_sync(ip, revision, 0);
+        subscriber_finish_sync(ip, revision, SYNC_FAILED);
     }
 }
 
@@ -591,16 +584,6 @@ int z21_app_config_sync_update(void) {
 }
 
 int z21_app_config_sync_initialize(const struct z21_config_data_t *cfg) {
-    pthread_t thread;
-    int err;
     z21_app_config = *cfg;
-    if (z21_app_config_sync_update() != EXIT_SUCCESS)
-        return EXIT_FAILURE;
-    err = pthread_create(&thread, NULL, transfer_worker, NULL);
-    if (err) {
-        fprintf(stderr, "can't start Z21 transfer worker: %s\n", strerror(err));
-        return EXIT_FAILURE;
-    }
-    pthread_detach(thread);
-    return EXIT_SUCCESS;
+    return z21_app_config_sync_update();
 }

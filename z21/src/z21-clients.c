@@ -38,8 +38,19 @@ struct subscriber_t *find_z21c_client(const struct sockaddr_in *client) {
     return sub;
 }
 
+/* the caller has to hold lock */
+static int has_session(uint32_t ip) {
+    struct subscriber_t *sub, *tmp;
+
+    HASH_ITER(hh, subscriber, sub, tmp)
+	if (sub->client_addr.sin_addr.s_addr == ip)
+	    return 1;
+    return 0;
+}
+
 int add_z21c_client(const struct sockaddr_in *client, int verbose) {
     struct subscriber_t *sub;
+    struct sync_state_t *state;
     struct timeval now;
 
     if (gettimeofday(&now, NULL) != 0) {
@@ -54,6 +65,12 @@ int add_z21c_client(const struct sockaddr_in *client, int verbose) {
 	    fprintf(stderr, "%s: can't calloc subscriber: %s\n", __func__, strerror(errno));
 	    pthread_mutex_unlock(&lock);
 	    return (EXIT_FAILURE);
+	}
+	/* a restarted app gets a declined configuration offered again */
+	if (!has_session(client->sin_addr.s_addr)) {
+	    HASH_FIND_INT(sync_states, &client->sin_addr.s_addr, state);
+	    if (state)
+		state->declined_revision = 0;
 	}
 	sub->key = client_key(client);
 	sub->broadcast_flags = DEFAULT_BROADCAST_FLAGS;
@@ -145,16 +162,6 @@ int subscriber_active_ips(uint32_t **ips, size_t *count) {
     return EXIT_SUCCESS;
 }
 
-/* the caller has to hold lock */
-static int has_session(uint32_t ip) {
-    struct subscriber_t *sub, *tmp;
-
-    HASH_ITER(hh, subscriber, sub, tmp)
-	if (sub->client_addr.sin_addr.s_addr == ip)
-	    return 1;
-    return 0;
-}
-
 int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous) {
     struct sync_state_t *state = NULL;
     int ready = 0;
@@ -172,7 +179,8 @@ int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous) {
 	    }
 	}
     }
-    if (state && !state->in_flight && state->sent_revision < revision) {
+    if (state && !state->in_flight && state->sent_revision < revision &&
+	state->declined_revision < revision) {
 	*previous = state->sent_revision;
 	state->in_flight = 1;
 	ready = 1;
@@ -181,14 +189,16 @@ int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous) {
     return ready;
 }
 
-void subscriber_finish_sync(uint32_t ip, uint64_t revision, int success) {
+void subscriber_finish_sync(uint32_t ip, uint64_t revision, enum sync_result result) {
     struct sync_state_t *state;
 
     pthread_mutex_lock(&lock);
     HASH_FIND_INT(sync_states, &ip, state);
     if (state && state->in_flight) {
-	if (success)
+	if (result == SYNC_DONE)
 	    state->sent_revision = revision;
+	else if (result == SYNC_DECLINED)
+	    state->declined_revision = revision;
 	state->in_flight = 0;
     } else {
 	fprintf(stderr, "can't finish synchronization for unknown client\n");
