@@ -7,11 +7,12 @@
  * ----------------------------------------------------------------------------
  */
 
-#ifndef _SUBSCRIBER_H
-#define _SUBSCRIBER_H
+#ifndef Z21_CLIENTS_H
+#define Z21_CLIENTS_H
 
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include "uthash.h"
 
 #define	DEFAULT_BROADCAST_FLAGS	0x00000001
@@ -20,9 +21,10 @@ struct subscriber_t {
     uint32_t ip;
     uint32_t broadcast_flags;
     struct sockaddr_in client_addr;
-    int client_socket;
     int active;
     struct timeval last_seen;
+    uint64_t sent_revision;
+    int in_flight;
     UT_hash_handle hh;
 };
 
@@ -30,7 +32,9 @@ int add_z21c_ip(uint32_t ip, uint16_t port, int verbose);
 int del_z21c_ip(uint32_t ip);
 int set_z21c_bcf(uint32_t ip, uint32_t broadcast_flags);
 void expire_z21c_clients(long timeout_us, int verbose);
-void z21_sync_client(uint32_t ip, int reconnected);
+int subscriber_active_ips(uint32_t **ips, size_t *count);
+int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous);
+void subscriber_finish_sync(uint32_t ip, uint64_t revision, int success);
 
 
-#endif /* _SUBSCRIBER_H */
+#endif /* Z21_CLIENTS_H */

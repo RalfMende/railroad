@@ -25,6 +25,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/inotify.h>
 #include <sys/time.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -37,7 +38,7 @@
 #include "net.h"
 #include "cs2-data-functions.h"
 #include "read-cs2-config.h"
-#include "subscriber.h"
+#include "z21-clients.h"
 #include "uthash.h"
 #include "measurement.h"
 #include "utils.h"
@@ -45,7 +46,7 @@
 #include "xpn_tty.h"
 #endif
 #include "z21.h"
-#include "cs2toz21.h"
+#include "z21-app-config-sync.h"
 
 #define check_free(a) \
             do { if ( a ) free(a); } while (0)
@@ -145,7 +146,7 @@ static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) 
 	    printf("%s", vchar);
 	}
 	HASH_FIND_INT(subscriber, &z21_data.ip, z21client);
-	if (z21client) {
+	if (z21client && z21client->active) {
 	    s = sendto(z21_data.sp, udpframe, length, 0, (struct sockaddr *)&z21client->client_addr, sizeof z21client->client_addr);
 
 	    if (s < 0) {
@@ -157,7 +158,7 @@ static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) 
     }
 
     HASH_ITER(hh, subscriber, z21client, tmp) {
-	if (z21_data.bcf & z21client->broadcast_flags) {
+	if (z21client->active && (z21_data.bcf & z21client->broadcast_flags)) {
 	    if (vchar) {
 		print_udp_frame(format, length, udpframe);
 		printf("%s", vchar);
@@ -770,6 +771,8 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
 	vchar = NULL;
 	i += length;
     }
+    if (client)
+	z21_app_config_sync_client(client->sin_addr.s_addr);
     return (EXIT_SUCCESS);
 }
 
@@ -922,22 +925,7 @@ void *z21_periodic_tasks(void *ptr) {
     }
 }
 
-void z21_sync_client(uint32_t ip, int reconnected) {
-	struct sockaddr_in client;
-	memset(&client, 0, sizeof client);
-	client.sin_family = AF_INET;
-	client.sin_addr.s_addr = ip;
-	cs2toz21_sync_client(&client, reconnected);
-}
-
-
-
-
-
-/*------------------- todo: find right place ---------------------*/
-
-
-static char *cs2toz21_default_config_dir(void) {
+static char *z21_app_default_config_dir(void) {
 	size_t len = strlen(config_dir);
 
 	if (len >= 8 && strcmp(config_dir + len - 8, "/config/") == 0)
@@ -947,12 +935,97 @@ static char *cs2toz21_default_config_dir(void) {
 	return strdup(config_dir);
 }
 
-/*------------------- todo: find right place ---------------------*/
+static int load_locomotives(char *path) {
+    int count;
+    if (read_loco_data(path, CONFIG_FILE) != EXIT_SUCCESS) {
+	fprintf(stderr, "can't load locomotive configuration\n");
+	return EXIT_FAILURE;
+    }
+    count = config_loco_count();
+    if (count < 0)
+	return EXIT_FAILURE;
+    z21_data.loco_number = count;
+    return EXIT_SUCCESS;
+}
 
+static int load_magnets(char *path) {
+    int count;
+    if (read_magnet_data(path, CONFIG_FILE) != EXIT_SUCCESS) {
+	fprintf(stderr, "can't load magnet configuration\n");
+	return EXIT_FAILURE;
+    }
+    count = config_magnet_count();
+    if (count < 0)
+	return EXIT_FAILURE;
+    z21_data.magnet_number = count;
+    return EXIT_SUCCESS;
+}
 
+static int watch_config_directory(const char *directory) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+	fprintf(stderr, "inotify_init failed: %s\n", strerror(errno));
+	return -1;
+    }
+    if (inotify_add_watch(fd, directory, IN_CLOSE_WRITE | IN_MOVED_TO |
+			 IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+	fprintf(stderr, "can't watch %s: %s\n", directory, strerror(errno));
+	if (close(fd) < 0)
+	    fprintf(stderr, "can't close configuration watch: %s\n", strerror(errno));
+	return -1;
+    }
+    return fd;
+}
 
+static int sync_active_clients(void) {
+    uint32_t *ips;
+    size_t count, i;
+    if (subscriber_active_ips(&ips, &count) != EXIT_SUCCESS)
+	return EXIT_FAILURE;
+    for (i = 0; i < count; ++i)
+	z21_app_config_sync_client(ips[i]);
+    free(ips);
+    return EXIT_SUCCESS;
+}
 
-
+static int process_config_events(int fd, char *loco_file, char *magnet_file) {
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    ssize_t len;
+    int reload_loco = 0, reload_magnet = 0;
+    while ((len = read(fd, buf, sizeof buf)) > 0) {
+	size_t i;
+	for (i = 0; i < (size_t)len;) {
+	    struct inotify_event *event = (struct inotify_event *)&buf[i];
+	    if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+		fprintf(stderr, "configuration directory watch was removed\n");
+		return EXIT_FAILURE;
+	    }
+	    if (event->mask & IN_Q_OVERFLOW) {
+		fprintf(stderr, "configuration watch overflow; reloading files\n");
+		reload_loco = reload_magnet = 1;
+	    } else if (event->len && (event->mask & (IN_CLOSE_WRITE | IN_MOVED_TO))) {
+		if (strcmp(event->name, loco_name) == 0)
+		    reload_loco = 1;
+		if (strcmp(event->name, magnet_name) == 0)
+		    reload_magnet = 1;
+	    }
+	    i += sizeof *event + event->len;
+	}
+    }
+    if (len < 0 && errno != EAGAIN) {
+	fprintf(stderr, "can't read configuration watch: %s\n", strerror(errno));
+	return EXIT_FAILURE;
+    }
+    if (reload_loco) {
+	if (load_locomotives(loco_file) != EXIT_SUCCESS ||
+	    z21_app_config_sync_update() != EXIT_SUCCESS ||
+	    sync_active_clients() != EXIT_SUCCESS)
+	    fprintf(stderr, "locomotive configuration update failed\n");
+    }
+    if (reload_magnet && load_magnets(magnet_file) != EXIT_SUCCESS)
+	fprintf(stderr, "magnet configuration update failed\n");
+    return EXIT_SUCCESS;
+}
 
 
 int main(int argc, char **argv) {
@@ -1059,7 +1132,7 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    config_data.config_dir = cs2toz21_default_config_dir();
+    config_data.config_dir = z21_app_default_config_dir();
     if (!config_data.config_dir) {
 	fprintf(stderr, "can't allocate configuration directory\n");
 	exit(EXIT_FAILURE);
@@ -1175,22 +1248,16 @@ int main(int argc, char **argv) {
     }
     if (config_db_init() != EXIT_SUCCESS)
 	exit(EXIT_FAILURE);
-    watch_fd = cs2toz21_watch_directory(config_dir);
+    watch_fd = watch_config_directory(config_dir);
     if (watch_fd < 0)
 	exit(EXIT_FAILURE);
     if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
 	fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
     }
-    if (read_loco_data(loco_file, CONFIG_FILE) != EXIT_SUCCESS) {
-	fprintf(stderr, "can't read locomotive configuration\n");
+    if (load_locomotives(loco_file) != EXIT_SUCCESS) {
 	exit(EXIT_FAILURE);
     }
-
-    ret = config_loco_count();
-    if (ret < 0)
-	exit(EXIT_FAILURE);
-    z21_data.loco_number = ret;
     v_printf(z21_data.foreground, "loco data: %u\n", z21_data.loco_number);
     if (z21_data.foreground) {
 	print_locos_by_uid();
@@ -1201,11 +1268,7 @@ int main(int argc, char **argv) {
 	exit(EXIT_FAILURE);
     }
 
-    read_magnet_data(magnet_file, CONFIG_FILE);
-    ret = config_magnet_count();
-    if (ret < 0)
-	exit(EXIT_FAILURE);
-    z21_data.magnet_number = ret;
+    load_magnets(magnet_file);
     v_printf(z21_data.foreground, "magnet data: %u\n", z21_data.magnet_number);
 
     /* send_xpn_locos(&z21_data, z21_data.foreground); */
@@ -1216,12 +1279,11 @@ int main(int argc, char **argv) {
 	exit(EXIT_FAILURE);
     }
 
-    cs2toz21_set_config(&config_data);
-    if (cs2toz21_initialize() != EXIT_SUCCESS) {
-	fprintf(stderr, "cs2toz21 initialization failed\n");
+    if (z21_app_config_sync_initialize(&config_data) != EXIT_SUCCESS) {
+	fprintf(stderr, "Z21 app configuration synchronization initialization failed\n");
 	exit(EXIT_FAILURE);
     }
-    v_printf(z21_data.foreground, "cs2toz21 subsystem started\n");
+    v_printf(z21_data.foreground, "Z21 app configuration synchronization started\n");
 
 
 
@@ -1245,8 +1307,6 @@ int main(int argc, char **argv) {
 	    FD_SET(watch_fd, &readfds);
 	    max_fds = MAX(max_fds, watch_fd);
 	}
-	FD_SET(cs2toz21_transfer_fd(), &readfds);
-	max_fds = MAX(max_fds, cs2toz21_transfer_fd());
 	if (z21_data.st) {
 	    FD_SET(z21_data.st, &readfds);
 	    max_fds = MAX(max_fds, z21_data.st);
@@ -1265,10 +1325,7 @@ int main(int argc, char **argv) {
 	    break;
 	}
 	if (watch_fd >= 0 && FD_ISSET(watch_fd, &readfds) &&
-	    cs2toz21_process_file_events(watch_fd, loco_file, magnet_file) != EXIT_SUCCESS)
-	    break;
-	if (FD_ISSET(cs2toz21_transfer_fd(), &readfds) &&
-	    cs2toz21_process_transfers() != EXIT_SUCCESS)
+	    process_config_events(watch_fd, loco_file, magnet_file) != EXIT_SUCCESS)
 	    break;
 #ifndef NO_CAN
 	if (FD_ISSET(z21_data.sc, &readfds)) {
