@@ -2,7 +2,7 @@ BINS := z21emu read-cs2-config_web getcs2ip
 
 BIN = $@
 
-Z21EMU_OBJS = net.o cs2_net.o cs2-data-functions.o loco-state.o config-db.o loco-address.o measurement.o read-cs2-config.o z21-clients.o utils.o xpn_tty.o z21-app-config-sync.o z21emu.o
+Z21EMU_OBJS = net.o cs2_net.o cs2-data-functions.o loco-state.o config-db.o loco-address.o measurement.o read-cs2-config.o z21-clients.o utils.o xpn_tty.o z21-app-config-sync.o can-tx.o z21emu.o
 
 all: $(BINS)
 
@@ -23,7 +23,13 @@ test-loco-state: ../test/test_loco_state.c read-cs2-config.o loco-state.o config
 check-loco-state: test-loco-state
 	./test-loco-state
 
-.PHONY: all clean check-loco-state
+test-can-tx: ../tests/test-can-tx.c can-tx.c
+	$(CC) $(CFLAGS) -I. -o $@ $^ -lpthread -Wl,--wrap=send
+
+check-can-tx: test-can-tx
+	./test-can-tx
+
+.PHONY: all clean check-loco-state check-can-tx
 
 clean:
-	$(RM) *.o $(BINS) test-loco-state
+	$(RM) *.o $(BINS) test-loco-state test-can-tx

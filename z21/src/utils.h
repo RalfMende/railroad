@@ -44,7 +44,8 @@ char *find_first_ip(char *list, int type);
 void print_udp_frame(char *format, int length, unsigned char *udpframe);
 void print_net_frame(char *format, unsigned char *udpframe, int verbose);
 int time_stamp(char *timestamp);
-void frame_to_can(unsigned char *netframe, struct can_frame *frame);
+void frame_to_can(const unsigned char *netframe, struct can_frame *frame);
+void can_to_frame(const struct can_frame *frame, unsigned char *netframe);
 
 
 uint16_t le16(const uint8_t * u);

@@ -35,6 +35,7 @@
 #include <linux/can.h>
 
 #include "cs2_net.h"
+#include "can-tx.h"
 #include "net.h"
 #include "cs2-data-functions.h"
 #include "read-cs2-config.h"
@@ -69,16 +70,18 @@ static char *XPN_DST_STRG	= "  XPN->                      ";
 static char *XPN_SRC_STRG	= "->XPN                        ";
 static char *UDP_SRC_STRG	= "->UDP    len 0x%04x ID 0x%04x";
 static char *UDP_DST_STRG	= "  UDP->  len 0x%04x ID 0x%04x";
-static char *TCP_FORMAT_STRG_S	= "  TCP->  CANID 0x%06X   [%d]";
 static char *TCP_FORMAT_STRG	= "->TCP    CANID 0x%06X   [%d]";
 static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
+#ifndef NO_CAN
+static char *CAN_SRC_STRG	= "->CAN    CANID 0x%06X   [%d]";
+#endif
 
 #define MAXLINE		256
 #define INTERFACE_LIST "wlan0,br-lan,br0"
 #define WLM_DELAY	180000
 #define SUBCRIBER_TIMEOUT	60E6	/* clients communicate at least once a minute */
 #define DEFAULT_CS2_SEARCH_TIMEOUT 10
-#define CAN_TCP_FRAME_SIZE	13
+#define CAN_TCP_FRAME_SIZE	CAN_TX_FRAME_SIZE
 
 char cs2addr[32] = "127.0.0.1";
 char config_dir[MAXLINE] = "/www/config/";
@@ -183,27 +186,8 @@ int send_xpn(uint16_t header, const uint8_t *data, size_t size, char *vchar) {
     return (EXIT_SUCCESS);
 }
 
-int send_tcp_frame(unsigned char *frame, char *format, int verbose) {
-    int s;
-    uint16_t length = 13;
-
-    s = sendto(z21_data.st, frame, length, 0, (struct sockaddr *)&z21_data.staddr, sizeof z21_data.staddr);
-    if (s < 0) {
-	fprintf(stderr, "TCP write error: %s\n", strerror(errno));
-	return (EXIT_FAILURE);
-    }
-
-    if (s == 13)
-	print_net_frame(format, frame, verbose);
-    return (EXIT_SUCCESS);
-}
-
 int send_can(const unsigned char *data, int verbose) {
-    unsigned char frame[16];
-
-    memcpy(frame, data, 13);
-    send_tcp_frame(frame, TCP_FORMAT_STRG_S, verbose);
-    return (EXIT_SUCCESS);
+    return can_tx_enqueue(data, verbose);
 }
 
 int send_xpn_loco_info(uint16_t uid, int verbose) {
@@ -1092,6 +1076,7 @@ int main(int argc, char **argv) {
     socklen_t slen = sizeof src_addr;
 	int gateway_addr_set = 0;
     int watch_fd = -1;
+    int using_can_interface = 0;
 
 #ifndef NO_XPN_TTY
     memset(&xpn_tty, 0, sizeof(struct xpn_tty_t));
@@ -1140,9 +1125,11 @@ int main(int argc, char **argv) {
 	    strncpy(xpn_tty.interface, optarg, sizeof xpn_tty.interface - 1);
 	    break;
 #endif
+#ifndef NO_CAN
 	case 'i':
 	    strncpy(ifr.ifr_name, optarg, sizeof ifr.ifr_name - 1);
 	    break;
+#endif
 	case 'f':
 	    z21_data.foreground = 1;
 		config_data.verbose = 1;
@@ -1190,8 +1177,10 @@ int main(int argc, char **argv) {
     interface_list = strdup(INTERFACE_LIST);
     config_data.verbose = z21_data.foreground;
 
-    /* determine CS2 IP: use -g if given, otherwise auto-discover */
-    if (gateway_addr_set) {
+    /* determine CS2 IP: not needed with a CAN interface, else use -g or auto-discover */
+    if (ifr.ifr_name[0]) {
+	v_printf(config_data.verbose, "using CAN interface %s\n", ifr.ifr_name);
+    } else if (gateway_addr_set) {
 	if (inet_aton(cs2addr, &config_data.cs2_ip) == 0) {
 	    fprintf(stderr, "invalid gateway address: %s\n", cs2addr);
 	    exit(EXIT_FAILURE);
@@ -1237,6 +1226,7 @@ int main(int argc, char **argv) {
 
 	if (strlen(ifr.ifr_name)) {
 #ifndef NO_CAN
+	using_can_interface = 1;
 	/* prepare CAN socket */
 	printf("ifr.ifr_name: >%s<\n", ifr.ifr_name);
 	if ((z21_data.sc = socket(PF_CAN, SOCK_RAW, CAN_RAW)) < 0) {
@@ -1323,6 +1313,9 @@ int main(int argc, char **argv) {
 
     /* send_xpn_locos(&z21_data, z21_data.foreground); */
 
+    if (can_tx_start(using_can_interface ? z21_data.sc : z21_data.st, using_can_interface) != EXIT_SUCCESS)
+	exit(EXIT_FAILURE);
+
     ret = pthread_create(&pth, NULL, z21_periodic_tasks, &z21_data);
     if (ret) {
 	fprintf(stderr, "can't create periodic thread: %s\n", strerror(ret));
@@ -1357,7 +1350,7 @@ int main(int argc, char **argv) {
 	    FD_SET(watch_fd, &readfds);
 	    max_fds = MAX(max_fds, watch_fd);
 	}
-	if (z21_data.st) {
+	if (!using_can_interface) {
 	    FD_SET(z21_data.st, &readfds);
 	    max_fds = MAX(max_fds, z21_data.st);
 	} else {
@@ -1378,7 +1371,23 @@ int main(int argc, char **argv) {
 	    process_config_events(watch_fd, loco_file, magnet_file) != EXIT_SUCCESS)
 	    break;
 #ifndef NO_CAN
-	if (FD_ISSET(z21_data.sc, &readfds)) {
+	if (using_can_interface && FD_ISSET(z21_data.sc, &readfds)) {
+	    struct can_frame frame;
+	    ssize_t n = read(z21_data.sc, &frame, sizeof frame);
+	    if (n == sizeof frame) {
+		/* Maerklin CAN uses extended data frames only */
+		if (frame.can_dlc > CAN_MAX_DLEN) {
+		    fprintf(stderr, "invalid CAN frame length: %u\n", frame.can_dlc);
+		} else if ((frame.can_id & (CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG)) == CAN_EFF_FLAG) {
+		    unsigned char netframe[CAN_TCP_FRAME_SIZE];
+		    can_to_frame(&frame, netframe);
+		    print_net_frame(CAN_SRC_STRG, netframe, z21_data.foreground);
+		    check_data_can(&z21_data, netframe, z21_data.foreground);
+		}
+	    } else if (n >= 0 || (errno != EINTR && errno != EAGAIN)) {
+		fprintf(stderr, "CAN read error: %s\n", strerror(errno));
+		break;
+	    }
 	}
 #endif
 
@@ -1409,7 +1418,7 @@ int main(int argc, char **argv) {
 	    }
 	}
 
-	if (FD_ISSET(z21_data.st, &readfds)) {
+	if (!using_can_interface && FD_ISSET(z21_data.st, &readfds)) {
 	    ssize_t n;
 	    size_t read_pos = 0;
 	    n = recv(z21_data.st, recvline + recv_used, sizeof recvline - recv_used, 0);
@@ -1459,14 +1468,14 @@ int main(int argc, char **argv) {
 	}
 #endif
     }
-    close(z21_data.sp);
-    close(z21_data.ss);
-    if (z21_data.st)
-	close(z21_data.st);
-    if (watch_fd >= 0)
-	close(watch_fd);
     pthread_cancel(pth);
     pthread_join(pth, NULL);
+    can_tx_stop();
+    close(z21_data.sp);
+    close(z21_data.ss);
+    close(using_can_interface ? z21_data.sc : z21_data.st);
+    if (watch_fd >= 0)
+	close(watch_fd);
     config_db_close();
     /* if we reach this point, there was an error */
     return EXIT_FAILURE;

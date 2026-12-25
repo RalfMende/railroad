@@ -102,12 +102,12 @@ void usec_sleep(int usec) {
 
 int time_stamp(char *timestamp) {
     struct timeval tv;
-    struct tm *tm;
+    struct tm tm;
 
     gettimeofday(&tv, NULL);
-    tm = localtime(&tv.tv_sec);
+    localtime_r(&tv.tv_sec, &tm);
 
-    sprintf(timestamp, "%02d:%02d:%02d.%03d", tm->tm_hour, tm->tm_min, tm->tm_sec, (int)tv.tv_usec / 1000);
+    sprintf(timestamp, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)tv.tv_usec / 1000);
     return 0;
 }
 
@@ -226,8 +226,17 @@ char *find_first_ip(char *list, int type) {
     return NULL;
 }
 
-void frame_to_can(unsigned char *netframe, struct can_frame *frame) {
+void frame_to_can(const unsigned char *netframe, struct can_frame *frame) {
     frame->can_id = be32(netframe);
     frame->can_dlc = netframe[4];
     memcpy(&frame->data, &netframe[5], 8);
+}
+
+void can_to_frame(const struct can_frame *frame, unsigned char *netframe) {
+    uint32_t id = htonl(frame->can_id & CAN_EFF_MASK);
+
+    memcpy(netframe, &id, sizeof id);
+    netframe[4] = frame->can_dlc;
+    memset(&netframe[5], 0, 8);
+    memcpy(&netframe[5], frame->data, frame->can_dlc);
 }
