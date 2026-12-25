@@ -66,7 +66,6 @@ struct loco_func {
     uint8_t forward;
     uint8_t backward;
     uint16_t duration;
-    uint16_t value;
 };
  
 struct mfxAdr_t {
@@ -97,9 +96,7 @@ struct loco_data_t {
     unsigned int minor;
     unsigned int id;
     unsigned int uid;
-    unsigned int direction;
     int number;
-    unsigned int velocity;
     unsigned int long_uid;
     char *name;
     char *surname;
@@ -127,7 +124,6 @@ struct loco_data_t {
     unsigned int mfxtype;
     unsigned int intraction;
     struct loco_func function[MAX_LOCO_FUNCTIONS];
-    unsigned int loco_func_summary;
     struct mfxAdr_t *mfxAdr;
     UT_hash_handle hh, hha;
 };

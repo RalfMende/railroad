@@ -59,7 +59,6 @@ extern pthread_mutex_t lock;
 unsigned char udpframe[MAXDG];
 struct z21_data_t z21_data;
 struct z21_config_data_t config_data;
-extern struct loco_data_t *loco_data, *loco_data_by_uid;
 extern struct magnet_data_t *magnet_data;
 extern struct subscriber_t *subscriber;
 
@@ -301,11 +300,11 @@ int send_xpn_loco_name(uint16_t loco_id, char *loco_name, uint8_t index, uint8_t
     return (EXIT_SUCCESS);
 }
 
-int send_xpn_locos(struct z21_data_t *z21_data, struct loco_data_t *loco_data, int verbose) {
-    struct loco_data_t *l;
+int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
+    const struct loco_data_t *l;
     int i = 0;
 
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
 	send_xpn_loco_name(l->uid, l->name, i, z21_data->loco_number, verbose);
 	v_printf(verbose, "\n");
 	usec_sleep(WLM_DELAY);
@@ -758,7 +757,7 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
     case 0x0C:
 	if ((uid == 0x01) && (data[9] == 2)) {
 	    v_printf(verbose, "Send Loco names\n");
-	    send_xpn_locos(z21_data, loco_data, verbose);
+	    send_xpn_locos(z21_data, verbose);
 	} else {
 	    v_printf(verbose, "\n");
 	}
@@ -1145,7 +1144,7 @@ int main(int argc, char **argv) {
 	read_loco_data(loco_file, CONFIG_FILE);
     }
 
-    z21_data.loco_number = HASH_COUNT(loco_data);
+    z21_data.loco_number = loco_config_count();
     v_printf(z21_data.foreground, "loco data: %u\n", z21_data.loco_number);
     if (z21_data.foreground) {
 	print_locos_by_uid();
@@ -1164,7 +1163,7 @@ int main(int argc, char **argv) {
 	v_printf(z21_data.foreground, "magnet data: %u\n", z21_data.magnet_number);
     }
 
-    /* send_xpn_locos(&z21_data, loco_data,z21_data.foreground); */
+    /* send_xpn_locos(&z21_data, z21_data.foreground); */
 
     if (!z21_data.foreground) {
 	/* Fork off the parent process */

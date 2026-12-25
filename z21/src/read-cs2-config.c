@@ -24,6 +24,7 @@
 
 #include "read-cs2-config.h"
 #include "cs2-token.h"
+#include "loco-state.h"
 
 #define FRAME_SIZE	13
 #define MAXSIZE		16384
@@ -52,22 +53,31 @@ char *gbs_default = { "gbs-0" };
 
 struct track_page_t *track_page = NULL;
 struct track_data_t *track_data = NULL;
-struct loco_data_t *loco_data = NULL, *loco_data_by_uid = NULL;
+static struct loco_data_t *loco_data = NULL, *loco_data_by_uid = NULL;
 struct loco_names_t *loco_names = NULL;
 struct magnet_data_t *magnet_data = NULL;
 
-char *fgets_buffer(char *dest, int max, char *src) {
+const struct loco_data_t *loco_config_first(void) {
+    return loco_data;
+}
 
-    if (*src == 0) {
+const struct loco_data_t *loco_config_next(const struct loco_data_t *loco) {
+    return loco->hh.next;
+}
+
+unsigned int loco_config_count(void) {
+    return HASH_COUNT(loco_data);
+}
+
+char *fgets_buffer(char *dest, int max, char *src) {
+    if (*src == 0 || max <= 1) {
 	*dest = 0;
 	return NULL;
     }
-    do {
+    while (*src && *src != '\n' && max-- > 1)
 	*dest++ = *src++;
-    } while ((*src != 0x0a) && (--max));
     *dest = 0;
-
-    return ++src;
+    return *src == '\n' ? src + 1 : src;
 }
 
 int strip_ms2_spaces(uint8_t *st, int len) {
@@ -270,9 +280,13 @@ int add_magnet(struct magnet_data_t *magnet) {
     return (EXIT_SUCCESS);
 }
 
-int add_loco(struct loco_data_t *loco) {
+static int add_loco(struct loco_data_t *loco) {
     struct loco_data_t *l;
 
+    if (!loco->name) {
+	fprintf(stderr, "locomotive configuration has no name\n");
+	return EXIT_FAILURE;
+    }
     HASH_FIND_STR(loco_data, loco->name, l);
 
     if (l == NULL) {
@@ -298,6 +312,7 @@ int add_loco(struct loco_data_t *loco) {
 	    l->icon = calloc(strlen(loco->icon) + 1, 1);
 	    if (!l->icon) {
 		fprintf(stderr, "%s: can't calloc loco icon string: %s\n", __func__, strerror(errno));
+		free(l->name);
 		free(l);
 		return (EXIT_FAILURE);
 	    }
@@ -307,6 +322,8 @@ int add_loco(struct loco_data_t *loco) {
 	l->mfxAdr = calloc(1, sizeof(struct mfxAdr_t));
 	if (!l->mfxAdr) {
 	    fprintf(stderr, "can't calloc buffer for loco mfx data: %s\n", strerror(errno));
+	    free(l->icon);
+	    free(l->name);
 	    free(l);
 	    return (EXIT_FAILURE);
 	}
@@ -315,6 +332,9 @@ int add_loco(struct loco_data_t *loco) {
 	    l->type = calloc(strlen(loco->type) + 1, 1);
 	    if (!l->type) {
 		fprintf(stderr, "%s: can't calloc protocol type: %s\n", __func__, strerror(errno));
+		free(l->mfxAdr);
+		free(l->icon);
+		free(l->name);
 		free(l);
 		return (EXIT_FAILURE);
 	    }
@@ -325,9 +345,7 @@ int add_loco(struct loco_data_t *loco) {
 	l->minor = loco->minor;
 	l->id = loco->id;
 	l->uid = loco->uid;
-	l->direction = loco->direction;
 	l->number = loco->number;
-	l->velocity = loco->velocity;
 	l->address = loco->address;
 	l->sid = loco->sid;
 	l->symbol = loco->symbol;
@@ -354,8 +372,6 @@ int add_loco(struct loco_data_t *loco) {
 	check_modify(loco->major, l->major);
 	check_modify(loco->minor, l->minor);
 	check_modify(loco->id, l->id);
-	check_modify(loco->direction, l->direction);
-	check_modify(loco->velocity, l->velocity);
 	check_modify(loco->address, l->address);
 	check_modify(loco->sid, l->sid);
 	check_modify(loco->symbol, l->symbol);
@@ -546,6 +562,8 @@ void print_locos(FILE *file) {
 
     l = loco_data;
     fprintf(file, "[lokomotive]\n");
+    if (!l)
+	return;
     fprintf(file, "version\n");
     if (l->major) fprintf(file, " .major=%u\n", l->major);
     fprintf(file, " .minor=%u\n", l->minor);
@@ -553,9 +571,10 @@ void print_locos(FILE *file) {
     fprintf(file, " .id=%u\n", l->id);
 
     for (l = loco_data; l != NULL; l = l->hh.next) {
+	const struct loco_state *state = loco_state_find(l->uid);
 	fprintf(file, "lokomotive\n");
 	fprintf(file, " .name=%s\n", l->name);
-	if (l->direction) fprintf(file, " .richtung=%u\n", l->direction);
+	if (state && state->direction) fprintf(file, " .richtung=%u\n", state->direction);
 	fprintf(file, " .uid=0x%x\n", l->uid);
 	fprintf(file, " .adresse=0x%x\n", l->address);
 	fprintf(file, " .typ=%s\n", l->type);
@@ -586,7 +605,7 @@ void print_locos(FILE *file) {
 	    }
 	    fprintf(file, " ..nr=%d\n", i);
 	    if (l->function[i].type)	fprintf(file, " ..typ=%u\n", l->function[i].type);
-	    if (l->function[i].value)	fprintf(file, " ..wert=%u\n", l->function[i].value);
+	    if (state && state->values[i]) fprintf(file, " ..wert=%u\n", state->values[i]);
 	    if (l->function[i].duration) fprintf(file, " ..dauer=%u\n", l->function[i].duration);
 	    if (l->function[i].forward)	fprintf(file, " ..vorwaerts=0x%x\n", l->function[i].forward);
 	    if (l->function[i].backward) fprintf(file, " ..rueckwaerts=0x%x\n", l->function[i].backward);
@@ -820,7 +839,7 @@ void read_track_pages(char *dir) {
     }
 }
 
-int read_loco_data(char *config_file, int config_type) {
+static int parse_loco_data(char *config_file, int config_type, struct loco_state **staged) {
     int l0_token_n, l1_token_n, l2_token_n, loco_complete;
     FILE *fp = NULL;
     char line[MAXSIZE];
@@ -828,6 +847,8 @@ int read_loco_data(char *config_file, int config_type) {
     int16_t function, temp, mfx_data;
     struct loco_data_t *loco;
     struct mfxAdr_t *mfx;
+    struct loco_state initial = {0};
+    int result = EXIT_SUCCESS;
 
     function = -1;
     mfx_data = -1;
@@ -845,7 +866,7 @@ int read_loco_data(char *config_file, int config_type) {
     loco = calloc(1, sizeof(struct loco_data_t));
     if (loco == NULL) {
 	fprintf(stderr, "can't calloc buffer for loco data: %s\n", strerror(errno));
-	fclose(fp);
+	if (fp) fclose(fp);
 	return (EXIT_FAILURE);
     }
 
@@ -853,7 +874,7 @@ int read_loco_data(char *config_file, int config_type) {
     if (loco->mfxAdr == NULL) {
 	fprintf(stderr, "can't calloc buffer for loco mfx data: %s\n", strerror(errno));
 	free(loco);
-	fclose(fp);
+	if (fp) fclose(fp);
 	return (EXIT_FAILURE);
     }
     mfx = loco->mfxAdr;
@@ -884,13 +905,21 @@ int read_loco_data(char *config_file, int config_type) {
 	    case L0_LOCO:
 		/* TODO: next loco */
 		if (loco_complete) {
-		    add_loco(loco);
+		    initial.uid = loco->uid;
+		    if (add_loco(loco) != EXIT_SUCCESS ||
+			loco_state_stage(staged, &initial) != EXIT_SUCCESS) {
+			fprintf(stderr, "can't import locomotive configuration\n");
+			result = EXIT_FAILURE;
+			goto cleanup;
+		    }
+		    memset(&initial, 0, sizeof initial);
 		    memset(loco->mfxAdr, 0, sizeof(struct mfxAdr_t));
 		    memset(loco, 0, sizeof(struct loco_data_t));
 		    loco->mfxAdr = mfx;
 		    check_free(name);
 		    check_free(type);
 		    check_free(icon);
+		    name = type = icon = NULL;
 		} else {
 		    loco_complete = 1;
 		}
@@ -906,7 +935,7 @@ int read_loco_data(char *config_file, int config_type) {
 	    case L1_FCT:
 	    case L1_FCT2:
 		mfx_data = -1;
-		function++;
+		function = (function + 1) & (MAX_LOCO_FUNCTIONS - 1);
 		break;
 	    case L1_FUNCTION:
 	    case L1_FUNCTION2:
@@ -932,42 +961,61 @@ int read_loco_data(char *config_file, int config_type) {
 		debug_print("match minor:     >%u<\n", loco->minor);
 		break;
 	    case L1_DIRECTION:
-		loco->direction = strtoul(&line[L1_DIRECTION_LENGTH], NULL, 10);
-		debug_print("match direction: >%u<\n", loco->direction);
+		initial.direction = strtoul(&line[L1_DIRECTION_LENGTH], NULL, 10);
+		debug_print("match direction: >%u<\n", initial.direction);
 		break;
 	    case L1_VALUE:
 		loco->number = strtoul(&line[L1_VALUE_LENGTH], NULL, 10);
 		debug_print("match value:  >%d<\n", loco->number);
 		break;
 	    case L1_VELOCITY:
-		loco->velocity = strtoul(&line[L1_VELOCITY_LENGTH], NULL, 10);
-		debug_print("match velocity:  >%u<\n", loco->velocity);
+		initial.velocity = strtoul(&line[L1_VELOCITY_LENGTH], NULL, 10);
+		debug_print("match velocity:  >%u<\n", initial.velocity);
 		break;
 	    case L1_UID:
 		loco->uid = strtoul(&line[L1_UID_LENGTH], NULL, 16);
 		debug_print("match uid:       >0x%04x<\n", loco->uid);
 		break;
 	    case L1_NAME:
-		if (asprintf(&name, "%s", &line[L1_NAME_LENGTH]) < 0)
+		if (asprintf(&name, "%s", &line[L1_NAME_LENGTH]) < 0) {
+		    name = NULL;
 		    fprintf(stderr, "can't alloc memory for loco->name: %s\n", __func__);
+		    result = EXIT_FAILURE;
+		    goto cleanup;
+		}
 		function = -1;
 		loco->name = name;
 		/* we assume that the icon does have the same name
 		   it will be overwritten by the token .icon anyway */
 		icon = strdup(name);
+		if (!icon) {
+		    fprintf(stderr, "can't allocate locomotive icon: %s\n", strerror(errno));
+		    result = EXIT_FAILURE;
+		    goto cleanup;
+		}
 		loco->icon = icon;
 		debug_print("match name:      >%s<\n", loco->name);
 		break;
 	    case L1_TYPE:
-		if (asprintf(&type, "%s", &line[L1_TYPE_LENGTH]) < 0)
+		if (asprintf(&type, "%s", &line[L1_TYPE_LENGTH]) < 0) {
+		    type = NULL;
 		    fprintf(stderr, "can't alloc memory for loco->type: %s\n", __func__);
+		    result = EXIT_FAILURE;
+		    goto cleanup;
+		}
 		loco->type = type;
 		debug_print("match type:      >%s<\n", loco->type);
 		break;
 	    case L1_ICON:
 		free(loco->icon);
-		if (asprintf(&icon, "%s", &line[L1_ICON_LENGTH]) < 0)
+		icon = NULL;
+		loco->icon = NULL;
+		if (asprintf(&icon, "%s", &line[L1_ICON_LENGTH]) < 0) {
+		    icon = NULL;
 		    fprintf(stderr, "can't alloc memory for loco->icon: %s\n", __func__);
+		    result = EXIT_FAILURE;
+		    goto cleanup;
+		}
 		loco->icon = icon;
 		debug_print("match icon:      >%s<\n", loco->icon);
 		break;
@@ -1093,14 +1141,18 @@ int read_loco_data(char *config_file, int config_type) {
 	    case L2_VALUE:
 		if (function >= 0) {
 		    temp = strtoul(&line[L2_VALUE_LENGTH], NULL, 10);
-		    loco->function[function].value = temp;
+		    initial.values[function] = temp;
+		    if (temp) initial.functions |= 1u << function;
+		    else initial.functions &= ~(1u << function);
 		    debug_print(" loco function %2d value %d\n", function, temp);
 		}
 		break;
 	    case L2_VALUE2:
 		if (function >= 0) {
 		    temp = strtoul(&line[L2_VALUE2_LENGTH], NULL, 10);
-		    loco->function[function].value = temp;
+		    initial.values[function] = temp;
+		    if (temp) initial.functions |= 1u << function;
+		    else initial.functions &= ~(1u << function);
 		    debug_print(" loco function %2d value %d\n", function, temp);
 		}
 		break;
@@ -1179,8 +1231,18 @@ int read_loco_data(char *config_file, int config_type) {
 	    config_file = sret;
 	}
     }
-    if (loco->name)
-	add_loco(loco);
+    if (fp && ferror(fp)) {
+	fprintf(stderr, "can't read locomotive configuration: %s\n", strerror(errno));
+	result = EXIT_FAILURE;
+    } else if (loco_complete || loco->name) {
+	initial.uid = loco->uid;
+	if (add_loco(loco) != EXIT_SUCCESS ||
+	    loco_state_stage(staged, &initial) != EXIT_SUCCESS) {
+	    fprintf(stderr, "can't import locomotive configuration\n");
+	    result = EXIT_FAILURE;
+	}
+    }
+cleanup:
     if (name)
 	free(name);
     if (type)
@@ -1193,7 +1255,37 @@ int read_loco_data(char *config_file, int config_type) {
 	fclose(fp);
 
     /* printf("loco data count: %u\n", HASH_COUNT(loco_data)); */
-    return (EXIT_SUCCESS);
+    return result;
+}
+
+int read_loco_data(char *config_file, int config_type) {
+    struct loco_data_t *old = loco_data, *old_by_uid = loco_data_by_uid;
+    struct loco_data_t *fresh, *fresh_by_uid, *l, *match;
+    struct loco_state *staged = NULL;
+
+    loco_data = NULL;
+    loco_data_by_uid = NULL;
+    if (parse_loco_data(config_file, config_type, &staged) != EXIT_SUCCESS) {
+	delete_all_loco_data();
+	loco_data = old;
+	loco_data_by_uid = old_by_uid;
+	loco_state_discard(&staged);
+	return EXIT_FAILURE;
+    }
+    fresh = loco_data;
+    fresh_by_uid = loco_data_by_uid;
+    for (l = old; l; l = l->hh.next) {
+	HASH_FIND(hha, fresh_by_uid, &l->uid, sizeof l->uid, match);
+	if (!match)
+	    loco_state_remove(l->uid);
+    }
+    loco_state_commit(&staged);
+    loco_data = old;
+    loco_data_by_uid = old_by_uid;
+    delete_all_loco_data();
+    loco_data = fresh;
+    loco_data_by_uid = fresh_by_uid;
+    return EXIT_SUCCESS;
 }
 
 int read_loco_names(char *config_file) {

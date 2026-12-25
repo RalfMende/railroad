@@ -54,7 +54,6 @@ static char z21_fstring_none[] = "none";
 static struct z21_config_data_t cs2toz21_config;
 
 extern char rfc3986[256];
-extern struct loco_data_t *loco_data, *loco_data_by_uid;
 extern struct magnet_data_t *magnet_data;
 extern struct z21_data_t z21_data;
 extern struct subscriber_t *subscriber;
@@ -259,8 +258,8 @@ static int known_uid_exists(unsigned int uid) {
  */
 static int remember_current_uids(void) {
     struct known_uid_t *new_uids = NULL, *e, *tmp;
-    struct loco_data_t *l;
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    const struct loco_data_t *l;
+    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
         if (!l->uid)
             continue;
         HASH_FIND(hh, new_uids, &l->uid, sizeof l->uid, e);
@@ -378,7 +377,7 @@ static int sql_update_history(sqlite3 *db) {
 
 /* internal helper: insert one loco and its functions */
 static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
-                           struct loco_data_t *l, int vehicle_index, int *func_index_ptr) {
+                           const struct loco_data_t *l, int vehicle_index, int *func_index_ptr) {
     char *err_msg;
     int button, n, ret;
     char *sql;
@@ -446,8 +445,8 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
 /* unified inserter: insert all locos or only new ones based on known_uids */
 static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new) {
     int veh_idx = 1, func_idx = 1;
-    struct loco_data_t *l;
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    const struct loco_data_t *l;
+    for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
         if (l->uid == 0)
             continue;
         if (only_new && known_uid_exists(l->uid))
@@ -470,8 +469,8 @@ int cs2toz21_build_package(int only_new) {
 
     int new_count = 0;
     if (only_new) {
-        struct loco_data_t *l;
-        for (l = loco_data; l != NULL; l = l->hh.next) {
+        const struct loco_data_t *l;
+        for (l = loco_config_first(); l != NULL; l = loco_config_next(l)) {
             if (l->uid && !known_uid_exists(l->uid))
                 new_count++;
         }
@@ -574,40 +573,18 @@ void cs2toz21_notify_new_client(struct sockaddr_in *client_addr) {
 }
 
 static int reload_locos(char *source, int type) {
-    struct loco_data_t *old = loco_data, *old_by_uid = loco_data_by_uid;
-    struct loco_data_t *fresh, *fresh_by_uid, *l, *previous;
+    const struct loco_data_t *l;
     int new_count = 0;
 
-    loco_data = NULL;
-    loco_data_by_uid = NULL;
     if (read_loco_data(source, type) != EXIT_SUCCESS) {
-        delete_all_loco_data();
-        loco_data = old;
-        loco_data_by_uid = old_by_uid;
         fprintf(stderr, "can't reload locomotive configuration\n");
         return EXIT_FAILURE;
     }
-    fresh = loco_data;
-    fresh_by_uid = loco_data_by_uid;
-    for (l = fresh; l; l = l->hh.next) {
+    for (l = loco_config_first(); l; l = loco_config_next(l)) {
         if (l->uid && !known_uid_exists(l->uid))
             new_count++;
-        HASH_FIND(hha, old_by_uid, &l->uid, sizeof l->uid, previous);
-        if (previous) {
-            int i;
-            l->velocity = previous->velocity;
-            l->direction = previous->direction;
-            l->loco_func_summary = previous->loco_func_summary;
-            for (i = 0; i < MAX_LOCO_FUNCTIONS; i++)
-                l->function[i].value = previous->function[i].value;
-        }
     }
-    loco_data = old;
-    loco_data_by_uid = old_by_uid;
-    delete_all_loco_data();
-    loco_data = fresh;
-    loco_data_by_uid = fresh_by_uid;
-    z21_data.loco_number = HASH_COUNT(loco_data);
+    z21_data.loco_number = loco_config_count();
 
     if ((new_count && cs2toz21_build_package(1) != EXIT_SUCCESS) ||
         cs2toz21_build_package(0) != EXIT_SUCCESS ||
