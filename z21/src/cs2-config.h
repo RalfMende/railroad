@@ -12,6 +12,13 @@
 
 #include "uthash.h"
 
+enum config_protocol {
+    CONFIG_PROTOCOL_DCC = 0x00,
+    CONFIG_PROTOCOL_MM = 0x01,
+    CONFIG_PROTOCOL_MFX = 0x02,
+    CONFIG_PROTOCOL_UNKNOWN = 0xff
+};
+
 /* must be power of 2 */
 #define MAX_LOCO_FUNCTIONS	32
 
@@ -145,7 +152,7 @@ struct magnet_data_t {
     uint16_t odd;
     uint8_t direction;
     uint8_t decoder;
-    uint8_t decoder_type;
+    enum config_protocol protocol;
     uint8_t position;
     UT_hash_handle hh;
 };

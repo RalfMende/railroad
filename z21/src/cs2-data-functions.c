@@ -103,13 +103,16 @@ void print_locos_by_uid(void) {
 }
 
 int get_magnet_type(unsigned int id, unsigned int *type) {
-    unsigned int decoder;
+    enum config_protocol protocol;
     int found;
     id = id << 1;
-    found = config_magnet_decoder(id, &decoder);
+    found = config_magnet_protocol(id, &protocol);
     if (found < 0)
 	return EXIT_FAILURE;
-    /* TODO : SX1 */
-    *type = found && decoder == 0 ? 0x3000 : 0x3800;
+    if (found && protocol == CONFIG_PROTOCOL_MFX) {
+	fprintf(stderr, "mfx magnet protocol is not supported for ID %u\n", id);
+	return EXIT_FAILURE;
+    }
+    *type = found && protocol == CONFIG_PROTOCOL_MM ? 0x3000 : 0x3800;
     return EXIT_SUCCESS;
 }

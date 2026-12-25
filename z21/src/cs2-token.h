@@ -344,39 +344,6 @@ const char *magnet_decoder[] = {
     "\0",
 };
 
-const char *magnet_decoder_type[] = {
-    "mm2",
-    "dcc",
-    "\0",
-};
-
-/*
-lok
-.uid=0x4005
-.name=M4
-.adresse=0x9
-.typ=mfx
-.mfxuid=0xff001234
-.av=64
-.bv=48
-.volume=64
-.vmax=255
-.vmin=12
-.fkt
-..nr=0
-..typ=32
-.mfxAdr
-..target=2
-..name3
-..addr=136
-..xcel=78
-..speedtable=79
-..volume=117
-..numfunc=16
-..func=21
-
-*/
-
 enum {
     L2_NUMBER = 0,
     L2_TYPE,

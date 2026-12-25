@@ -250,7 +250,7 @@ int add_magnet(struct magnet_data_t *magnet) {
 	m->switchtime = magnet->switchtime;
 	m->direction = magnet->direction;
 	m->decoder = magnet->decoder;
-	m->decoder_type = magnet->decoder_type;
+	m->protocol = magnet->protocol;
 	m->position = magnet->position;
 	m->odd = magnet->odd;
 	HASH_ADD(hh, magnet_data, id, sizeof(int), m);
@@ -262,7 +262,9 @@ int add_magnet(struct magnet_data_t *magnet) {
 	check_modify(magnet->switchtime, m->switchtime);
 	check_modify(magnet->direction, m->direction);
 	check_modify(magnet->decoder, m->decoder);
-	check_modify(magnet->decoder_type, m->decoder_type);
+	/* Preserve the existing merge behavior for the default MM value. */
+	if (magnet->protocol != CONFIG_PROTOCOL_MM)
+	    m->protocol = magnet->protocol;
 	check_modify(magnet->position, m->position);
 	check_modify(magnet->odd, m->odd);
     }
@@ -1397,6 +1399,7 @@ static int parse_magnet_data(char *config_file, int config_type) {
     }
 
     magnet->name = NULL;
+    magnet->protocol = CONFIG_PROTOCOL_MM;
 
     if (config_type & CONFIG_FILE) {
 	sret = fgets(line, MAXSIZE, fp);
@@ -1424,6 +1427,7 @@ static int parse_magnet_data(char *config_file, int config_type) {
 		    check_free(magnet->name);
 		    name = NULL;
 		    memset(magnet, 0, sizeof(struct magnet_data_t));
+		    magnet->protocol = CONFIG_PROTOCOL_MM;
 		} else {
 		    magnet_complete = 1;
 		}
@@ -1476,8 +1480,8 @@ static int parse_magnet_data(char *config_file, int config_type) {
 		debug_print("decoder:         >%d<\n", magnet->decoder);
 		break;
 	    case L1_DECODER_TYPE:
-		magnet->decoder_type = get_char_index(magnet_decoder_type, &line[L1_DECODER_TYPE_LENGTH]);
-		debug_print("decoder type:    >%d<\n", magnet->decoder_type);
+		magnet->protocol = config_protocol_from_cs2(&line[L1_DECODER_TYPE_LENGTH]);
+		debug_print("protocol:        >%d<\n", magnet->protocol);
 		break;
 	    case L1_POSITION:
 		magnet->position = strtoul(&line[L1_POSITION_LENGTH], NULL, 16);

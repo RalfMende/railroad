@@ -11,12 +11,19 @@
 
 struct magnet_config {
     unsigned int id;
-    unsigned int decoder;
+    enum config_protocol protocol;
+    UT_hash_handle hh;
+};
+
+struct loco_config {
+    sqlite3_int64 id;
+    enum config_protocol protocol;
     UT_hash_handle hh;
 };
 
 static sqlite3 *database;
 static struct magnet_config *magnet_configs;
+static struct loco_config *loco_configs;
 
 static int report_error(const char *operation) {
     fprintf(stderr, "configuration database %s: %s\n", operation,
@@ -124,8 +131,17 @@ static void free_magnets(struct magnet_config **head) {
     }
 }
 
+static void free_locos(struct loco_config **head) {
+    struct loco_config *l, *next;
+    HASH_ITER(hh, *head, l, next) {
+        HASH_DEL(*head, l);
+        free(l);
+    }
+}
+
 void config_db_close(void) {
     free_magnets(&magnet_configs);
+    free_locos(&loco_configs);
     close_database();
 }
 
@@ -143,9 +159,33 @@ const char *config_function_image(unsigned int type) {
     return type < sizeof fmapping / sizeof fmapping[0] ? fmapping[type] : "none";
 }
 
+enum config_protocol config_protocol_from_cs2(const char *type) {
+    if (type) {
+        if (strcmp(type, "dcc") == 0)
+            return CONFIG_PROTOCOL_DCC;
+        if (strcmp(type, "mfx") == 0)
+            return CONFIG_PROTOCOL_MFX;
+        if (strcmp(type, "mm") == 0 || strcmp(type, "mm2") == 0 ||
+            strcmp(type, "mm2_prg") == 0 || strcmp(type, "mm2_dil") == 0 ||
+            strcmp(type, "mm2_dil8") == 0 || strcmp(type, "mmm2_lok") == 0)
+            return CONFIG_PROTOCOL_MM;
+    }
+    return CONFIG_PROTOCOL_UNKNOWN;
+}
+
+static struct loco_config *find_loco_uid(struct loco_config *head, unsigned int uid) {
+    struct loco_config *entry, *next;
+    HASH_ITER(hh, head, entry, next) {
+        if ((uint32_t)entry->id == uid)
+            return entry;
+    }
+    return NULL;
+}
+
 int config_db_replace_locos(const struct loco_data_t *locos) {
     sqlite3_stmt *row = NULL, *function = NULL, *exists = NULL;
     const struct loco_data_t *l;
+    struct loco_config *staged = NULL, *entry, *previous;
     sqlite3_int64 ordinal = 0, function_id = 0;
     int i, rc, result = EXIT_FAILURE;
 
@@ -183,6 +223,20 @@ int config_db_replace_locos(const struct loco_data_t *locos) {
         }
         /* IDs are opaque to the app export; retain the full CS2 UID in their low 32 bits. */
         loco_id = (ordinal << 32) | (sqlite3_int64)l->uid;
+        entry = malloc(sizeof *entry);
+        if (!entry) {
+            fprintf(stderr, "can't allocate locomotive protocol: %s\n", strerror(errno));
+            goto cleanup;
+        }
+        entry->id = loco_id;
+        entry->protocol = config_protocol_from_cs2(l->type);
+        if (entry->protocol == CONFIG_PROTOCOL_UNKNOWN)
+            fprintf(stderr, "unknown locomotive protocol '%s' for %s; using DCC on lookup\n",
+                    l->type ? l->type : "(missing)", l->name);
+        previous = find_loco_uid(staged, l->uid);
+        if (previous && previous->protocol != entry->protocol)
+            fprintf(stderr, "conflicting protocols for locomotive UID 0x%x; using the first\n", l->uid);
+        HASH_ADD(hh, staged, id, sizeof entry->id, entry);
         rc = sqlite3_bind_int64(row, 1, loco_id);
         rc |= bind_text(row, 2, l->name);
         rc |= bind_text(row, 3, l->icon);
@@ -217,14 +271,19 @@ int config_db_replace_locos(const struct loco_data_t *locos) {
             }
         }
     }
-    if (exec_sql("COMMIT") == EXIT_SUCCESS)
+    if (exec_sql("COMMIT") == EXIT_SUCCESS) {
+        free_locos(&loco_configs);
+        loco_configs = staged;
+        staged = NULL;
         result = EXIT_SUCCESS;
+    }
 cleanup:
     sqlite3_finalize(exists);
     sqlite3_finalize(row);
     sqlite3_finalize(function);
     if (result != EXIT_SUCCESS)
         exec_sql("ROLLBACK");
+    free_locos(&staged);
     return result;
 }
 
@@ -245,7 +304,9 @@ int config_db_replace_magnets(const struct magnet_data_t *magnets) {
             return EXIT_FAILURE;
         }
         entry->id = m->id;
-        entry->decoder = m->decoder_type;
+        entry->protocol = m->protocol;
+        if (entry->protocol == CONFIG_PROTOCOL_UNKNOWN)
+            fprintf(stderr, "unknown magnet protocol for ID %u; using DCC on lookup\n", m->id);
         HASH_ADD_INT(staged, id, entry);
     }
     free_magnets(&magnet_configs);
@@ -354,24 +415,78 @@ int config_magnet_count(void) {
     return HASH_COUNT(magnet_configs);
 }
 
-int config_magnet_decoder(unsigned int id, unsigned int *decoder) {
+static int get_protocol(enum config_protocol stored, enum config_protocol *protocol) {
+    if (stored == CONFIG_PROTOCOL_UNKNOWN) {
+        *protocol = CONFIG_PROTOCOL_DCC;
+        return CONFIG_PROTOCOL_DEFAULTED;
+    }
+    *protocol = stored;
+    return CONFIG_PROTOCOL_FOUND;
+}
+
+int config_loco_protocol(unsigned int uid, enum config_protocol *protocol) {
+    struct loco_config *entry = find_loco_uid(loco_configs, uid);
+    if (!entry)
+        return CONFIG_PROTOCOL_NOT_FOUND;
+    return get_protocol(entry->protocol, protocol);
+}
+
+int config_magnet_protocol(unsigned int id, enum config_protocol *protocol) {
     struct magnet_config *entry;
     HASH_FIND_INT(magnet_configs, &id, entry);
     if (!entry)
-        return 0;
-    *decoder = entry->decoder;
-    return 1;
+        return CONFIG_PROTOCOL_NOT_FOUND;
+    return get_protocol(entry->protocol, protocol);
 }
 
 static int delete_by_name(const char *condition, const char *name) {
+    struct removed_loco_config {
+        sqlite3_int64 id;
+        struct removed_loco_config *next;
+    };
+    struct removed_loco_config *removed = NULL, *item;
+    struct loco_config *entry;
     sqlite3_stmt *stmt = NULL;
     char *sql = NULL;
-    int result = EXIT_FAILURE;
+    int rc, result = EXIT_FAILURE;
     if (config_db_init() != EXIT_SUCCESS || exec_sql("BEGIN") != EXIT_SUCCESS)
         return EXIT_FAILURE;
+    sql = sqlite3_mprintf("SELECT id FROM vehicles WHERE %s", condition);
+    if (!sql) {
+        fprintf(stderr, "can't allocate locomotive selection statement\n");
+        goto cleanup;
+    }
+    if (prepare(&stmt, sql) != EXIT_SUCCESS)
+        goto cleanup;
+    sqlite3_free(sql);
+    sql = NULL;
+    if (bind_text(stmt, 1, name) != SQLITE_OK) {
+        report_error("bind locomotive selection");
+        goto cleanup;
+    }
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        item = malloc(sizeof *item);
+        if (!item) {
+            fprintf(stderr, "can't allocate locomotive removal: %s\n", strerror(errno));
+            goto cleanup;
+        }
+        item->id = sqlite3_column_int64(stmt, 0);
+        item->next = removed;
+        removed = item;
+    }
+    if (rc != SQLITE_DONE) {
+        report_error("select locomotives to delete");
+        goto cleanup;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
     sql = sqlite3_mprintf("DELETE FROM functions WHERE vehicle_id IN "
                           "(SELECT id FROM vehicles WHERE %s)", condition);
-    if (!sql || prepare(&stmt, sql) != EXIT_SUCCESS)
+    if (!sql) {
+        fprintf(stderr, "can't allocate locomotive deletion statement\n");
+        goto cleanup;
+    }
+    if (prepare(&stmt, sql) != EXIT_SUCCESS)
         goto cleanup;
     sqlite3_free(sql);
     sql = NULL;
@@ -382,7 +497,11 @@ static int delete_by_name(const char *condition, const char *name) {
     sqlite3_finalize(stmt);
     stmt = NULL;
     sql = sqlite3_mprintf("DELETE FROM vehicles WHERE %s", condition);
-    if (!sql || prepare(&stmt, sql) != EXIT_SUCCESS)
+    if (!sql) {
+        fprintf(stderr, "can't allocate locomotive deletion statement\n");
+        goto cleanup;
+    }
+    if (prepare(&stmt, sql) != EXIT_SUCCESS)
         goto cleanup;
     if (bind_text(stmt, 1, name) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) {
         report_error("delete locomotive");
@@ -390,15 +509,26 @@ static int delete_by_name(const char *condition, const char *name) {
     }
     sqlite3_finalize(stmt);
     stmt = NULL;
-    if (exec_sql("COMMIT") == EXIT_SUCCESS)
+    if (exec_sql("COMMIT") == EXIT_SUCCESS) {
+        for (item = removed; item; item = item->next) {
+            HASH_FIND(hh, loco_configs, &item->id, sizeof item->id, entry);
+            if (entry) {
+                HASH_DEL(loco_configs, entry);
+                free(entry);
+            }
+        }
         result = EXIT_SUCCESS;
+    }
 cleanup:
-    if (!sql)
-        fprintf(stderr, "can't allocate locomotive deletion statement\n");
     sqlite3_free(sql);
     sqlite3_finalize(stmt);
     if (result != EXIT_SUCCESS)
         exec_sql("ROLLBACK");
+    while (removed) {
+        item = removed->next;
+        free(removed);
+        removed = item;
+    }
     return result;
 }
 
