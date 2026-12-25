@@ -20,5 +20,6 @@ int loco_state_stage(struct loco_state **staged, const struct loco_state *initia
 void loco_state_discard(struct loco_state **staged);
 void loco_state_commit(struct loco_state **staged);
 void loco_state_remove(unsigned int uid);
+void loco_state_stop_all(void);
 
 #endif

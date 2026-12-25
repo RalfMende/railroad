@@ -54,7 +54,7 @@ struct z21_data_t {
     struct sockaddr_in ssaddr;
     struct sockaddr_in scaddr;
     struct sockaddr_in staddr;
-    uint32_t ip;
+    struct sockaddr_in client;	/* sender of the last UDP request */
     uint32_t bcf;
     int source;
     int sp;
@@ -65,6 +65,14 @@ struct z21_data_t {
     int turnout_enable;
     int turnout_type;
     int power;
+    int emergency_stop;
+    int short_circuit;
+    /* last values reported by the Gleisbox */
+    uint32_t gleisbox_uid;
+    int16_t main_current;	/* mA */
+    int16_t prog_current;	/* mA */
+    int16_t temperature;	/* degree Celsius */
+    uint16_t voltage;		/* mV */
     uint16_t loco_number;
     uint16_t magnet_number;
     char *format;
@@ -170,11 +178,22 @@ struct z21_config_data_t {
 #define LAN_X_LOCO_NAME_DB0		0xF1
 #define LAN_X_BC_TRACK_POWER_OFF_DB0	0x00
 #define LAN_X_BC_TRACK_POWER_ON_DB0	0x01
+#define LAN_X_BC_STOPPED_DB0		0x00
 
 #define Z21_LOCO_NAME_LENGTH		10
 #define Z21_LOCO_STEPS_128		0x04
-#define Z21_CS_TRACK_VOLTAGE_OFF	0x02
 #define Z21_DETECTOR_TYPE_OCCUPANCY	0x01
+
+/* CentralState */
+#define Z21_CS_EMERGENCY_STOP		0x01
+#define Z21_CS_TRACK_VOLTAGE_OFF	0x02
+#define Z21_CS_SHORT_CIRCUIT		0x04
+
+/* SystemState capabilities */
+#define Z21_CAP_DCC			0x01
+#define Z21_CAP_MM			0x02
+#define Z21_CAP_LOCO_CMDS		0x10
+#define Z21_CAP_ACCESSORY_CMDS		0x20
 
 /* undocumented requests of the Z21 app and their fixed replies */
 #define LAN_GET_STORE1			0x12
@@ -184,19 +203,20 @@ struct z21_config_data_t {
 			  0x10, 0x27, 0x32, 0x00, 0x50, 0x46, 0x20, 0x4E }
 
 /**************************************************************/
-/* Z21 BC Flags */
-#define BIT(x)			(1<<x)
-#define Z21bcNone		0
-#define Z21bcAll		BIT(1)
-#define Z21bcRBus		BIT(2)
-/* #define Z21bcRailcom         0x00000004 */	/* (looka at Z21 Protokoll V1.05) */
-#define Z21bcSystemInfo		BIT(3)
-#define Z21bcNetAll		BIT(4)	/* Alles, auch alle Loks ohne vorher die Lokadresse abonnieren zu muesen (fuer PC Steuerung) */
-
-#define Z21bcLocoNet		BIT(5)	/* LocoNet Meldungen an LAN Client weiterleiten (ohne Loks und Weichen) */
-#define Z21bcLocoNetLocos	BIT(6)	/* Lok-spezifische LocoNet Meldungen an LAN Client weiterleiten */
-#define Z21bcLocoNetSwitches	BIT(7)	/* Weichen-spezifische LocoNet Meldungen an LAN Client weiterleiten */
-#define Z21bcLocoNetGBM		BIT(8)	/* Status-Meldungen von Gleisbesetztmeldern am LocoNet-Bus */
+/* Z21 BC Flags (LAN_SET_BROADCASTFLAGS, little endian) */
+#define Z21bcNone		0x00000000
+#define Z21bcAll		0x00000001	/* Fahren und Schalten */
+#define Z21bcRBus		0x00000002
+#define Z21bcRailcom		0x00000004
+#define Z21bcSystemInfo		0x00000100
+#define Z21bcNetAll		0x00010000	/* Alles, auch alle Loks ohne vorher die Lokadresse abonnieren zu muesen (fuer PC Steuerung) */
+#define Z21bcCanBooster		0x00020000
+#define Z21bcRailcomAll		0x00040000
+#define Z21bcCanDetector	0x00080000
+#define Z21bcLocoNet		0x01000000	/* LocoNet Meldungen an LAN Client weiterleiten (ohne Loks und Weichen) */
+#define Z21bcLocoNetLocos	0x02000000	/* Lok-spezifische LocoNet Meldungen an LAN Client weiterleiten */
+#define Z21bcLocoNetSwitches	0x04000000	/* Weichen-spezifische LocoNet Meldungen an LAN Client weiterleiten */
+#define Z21bcLocoNetGBM		0x08000000	/* Status-Meldungen von Gleisbesetztmeldern am LocoNet-Bus */
 
 //-----------------------------------------
 

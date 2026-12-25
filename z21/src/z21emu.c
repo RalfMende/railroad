@@ -40,6 +40,7 @@
 #include "read-cs2-config.h"
 #include "z21-clients.h"
 #include "uthash.h"
+#include "loco-state.h"
 #include "measurement.h"
 #include "utils.h"
 #ifndef NO_XPN_TTY
@@ -75,7 +76,7 @@ static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
 #define MAXLINE		256
 #define INTERFACE_LIST "wlan0,br-lan,br0"
 #define WLM_DELAY	180000
-#define SUBCRIBER_TIMEOUT	20E6
+#define SUBCRIBER_TIMEOUT	60E6	/* clients communicate at least once a minute */
 #define DEFAULT_CS2_SEARCH_TIMEOUT 10
 #define CAN_TCP_FRAME_SIZE	13
 
@@ -123,8 +124,8 @@ static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) 
 	    print_udp_frame(format, length, udpframe);
 	    printf("%s", vchar);
 	}
-	HASH_FIND_INT(subscriber, &z21_data.ip, z21client);
-	if (z21client && z21client->active) {
+	z21client = find_z21c_client(&z21_data.client);
+	if (z21client) {
 	    s = sendto(z21_data.sp, udpframe, length, 0, (struct sockaddr *)&z21client->client_addr, sizeof z21client->client_addr);
 
 	    if (s < 0) {
@@ -136,7 +137,7 @@ static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) 
     }
 
     HASH_ITER(hh, subscriber, z21client, tmp) {
-	if (z21client->active && (z21_data.bcf & z21client->broadcast_flags)) {
+	if (z21_data.bcf & z21client->broadcast_flags) {
 	    if (vchar) {
 		print_udp_frame(format, length, udpframe);
 		printf("%s", vchar);
@@ -220,11 +221,12 @@ int send_xpn_loco_info(uint16_t uid, int verbose) {
 	(functions & 1) << 4 | ((functions >> 1) & 0x0F),	/* F0, F4-F1 */
 	(functions >> 5) & 0xFF,				/* F12-F5 */
 	(functions >> 13) & 0xFF,				/* F20-F13 */
-	(functions >> 21) & 0xFF				/* F28-F21 */
+	(functions >> 21) & 0xFF,				/* F28-F21 */
+	(functions >> 29) & 0x07				/* F31-F29 */
     };
     char *vchar = NULL;
 
-    z21_data.bcf = 0x00000001;
+    z21_data.bcf = Z21bcAll;
     vas_printf(verbose, &vchar, "LAN_X_LOCO_INFO LOC ID 0x%04X\n", loco_id);
     send_xpn(LAN_X_HEADER, data, sizeof data, vchar);
     check_free(vchar);
@@ -270,7 +272,7 @@ int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
 int send_xpn_turnout_info(uint16_t FAdr, uint8_t zz, char *vchar) {
     const uint8_t data[] = { LAN_X_TURNOUT_INFO, Z21_BE16(FAdr), zz };
 
-    z21_data.bcf = 0x00000001;
+    z21_data.bcf = Z21bcAll;
     send_xpn(LAN_X_HEADER, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
@@ -278,27 +280,34 @@ int send_xpn_turnout_info(uint16_t FAdr, uint8_t zz, char *vchar) {
 int send_xpn_lcn_detector(uint16_t id, uint8_t state, char *vchar) {
     const uint8_t data[] = { Z21_DETECTOR_TYPE_OCCUPANCY, Z21_LE16(id), state };
 
-    z21_data.bcf = 0x00000008;
+    z21_data.bcf = Z21bcLocoNetGBM;
     send_xpn(LAN_LOCONET_DETECTOR, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
 
+static uint8_t central_state(const struct z21_data_t *z21_data) {
+    return (z21_data->emergency_stop ? Z21_CS_EMERGENCY_STOP : 0) |
+	   (z21_data->power ? 0 : Z21_CS_TRACK_VOLTAGE_OFF) |
+	   (z21_data->short_circuit ? Z21_CS_SHORT_CIRCUIT : 0);
+}
+
 int send_xpn_system_info(char *vchar) {
-    /* TODO: report measured values instead of these placeholders */
-    static const uint8_t data[] = {
-	Z21_LE16(200),		/* MainCurrent mA */
-	Z21_LE16(10),		/* ProgCurrent mA */
-	Z21_LE16(150),		/* FilteredMainCurrent mA */
-	Z21_LE16(20),		/* Temperature C */
-	Z21_LE16(18000),	/* SupplyVoltage mV */
-	Z21_LE16(18000),	/* VCCVoltage mV */
-	0x00,			/* CentralState */
-	0x00,			/* CentralStateEx */
-	0x00,			/* reserved */
-	0x77			/* Capabilities */
+    uint8_t capabilities = Z21_CAP_DCC | Z21_CAP_MM | Z21_CAP_LOCO_CMDS |
+			   (z21_data.turnout_enable ? Z21_CAP_ACCESSORY_CMDS : 0);
+    const uint8_t data[] = {
+	Z21_LE16(z21_data.main_current),
+	Z21_LE16(z21_data.prog_current),
+	Z21_LE16(z21_data.main_current),	/* filtered main current */
+	Z21_LE16(z21_data.temperature),
+	Z21_LE16(z21_data.voltage),		/* supply voltage */
+	Z21_LE16(z21_data.voltage),		/* VCC, identical to track voltage */
+	central_state(&z21_data),
+	0x00,					/* CentralStateEx */
+	0x00,					/* reserved */
+	capabilities
     };
 
-    z21_data.bcf = 0x00000000;
+    z21_data.bcf = Z21bcNone;
     send_xpn(LAN_SYSTEMSTATE_DATACHANGED, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
@@ -375,6 +384,37 @@ int send_can_turnout(uint16_t id, uint8_t port, uint8_t activate, int verbose) {
     return (EXIT_SUCCESS);
 }
 
+static void send_xpn_bc_stopped(int verbose) {
+    static const uint8_t stopped[] = { LAN_X_BC_STOPPED, LAN_X_BC_STOPPED_DB0 };
+    char *vchar = NULL;
+
+    z21_data.bcf = Z21bcAll;
+    vas_printf(verbose, &vchar, "LAN_X_BC_STOPPED\n");
+    send_xpn(LAN_X_HEADER, stopped, sizeof stopped, vchar);
+    check_free(vchar);
+}
+
+/* the replies are processed in check_data_can() and reported with the next request */
+static void query_gleisbox(int verbose) {
+    static const uint8_t channels[] = { 1, 3, 4 };	/* current, voltage, temperature */
+    unsigned char frame[13];
+    uint32_t uid = htonl(z21_data.gleisbox_uid);
+    size_t i;
+
+    if (!z21_data.gleisbox_uid) {
+	send_can(MS_PING, verbose);
+	v_printf(verbose, "\n");
+	return;
+    }
+    memcpy(frame, MS_SYSTEM_STATUS, sizeof frame);
+    memcpy(&frame[5], &uid, sizeof uid);
+    for (i = 0; i < sizeof channels; ++i) {
+	frame[10] = channels[i];
+	send_can(frame, verbose);
+	v_printf(verbose, "\n");
+    }
+}
+
 static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *udpframe,
 				   size_t length, int verbose) {
     uint8_t activate, db0, tport, turnout, value, xheader, zz;
@@ -399,8 +439,7 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
 	}
 	case LAN_X_GET_STATUS: {
 	    const uint8_t status[] = {
-		LAN_X_STATUS_CHANGED, LAN_X_STATUS_CHANGED_DB0,
-		z21_data->power ? 0x00 : Z21_CS_TRACK_VOLTAGE_OFF
+		LAN_X_STATUS_CHANGED, LAN_X_STATUS_CHANGED_DB0, central_state(z21_data)
 	    };
 	    v_printf(verbose, "LAN_X_GET_STATUS\n");
 	    z21_data->bcf = 0x00000000;
@@ -411,6 +450,7 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
 	case LAN_X_SET_TRACK_POWER_ON:
 	    v_printf(verbose, "LAN_X_SET_TRACK_POWER_ON\n");
 	    z21_data->power = 1;
+	    z21_data->emergency_stop = 0;
 	    send_can(MS_POWER_ON, verbose);
 	    v_printf(verbose, "\n");
 	    break;
@@ -469,7 +509,7 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
 	    /* TODO */
 	    if (!zz) {
 		zz = 0x01;
-		z21_data->bcf = 0x00000001;
+		z21_data->bcf = Z21bcAll;
 		send_xpn_turnout_info(FAdr, zz, vchar);
 	    }
 	}
@@ -499,16 +539,13 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
 	send_xpn(LAN_X_HEADER, firmware, sizeof firmware, vchar);
 	break;
     }
-    case LAN_X_SET_STOP: {
-	static const uint8_t stopped[] = { LAN_X_BC_STOPPED };
+    case LAN_X_SET_STOP:
+	/* LAN_X_BC_STOPPED follows with the reply of the track processor */
 	v_printf(verbose, "LAN_X_SET_STOP\n");
-	z21_data->power = 0;
-	send_can(MS_POWER_OFF, verbose);
+	z21_data->emergency_stop = 1;
+	send_can(MS_SYSTEM_HALT, verbose);
 	v_printf(verbose, "\n");
-	vas_printf(verbose, &vchar, "LAN_X_BC_STOPPED\n");
-	send_xpn(LAN_X_HEADER, stopped, sizeof stopped, vchar);
 	break;
-    }
     default:
 	v_printf(verbose, "\n");
 	break;
@@ -594,6 +631,12 @@ static int validate_xpn(const unsigned char *data, size_t actual_len) {
 		    header, pos, length, minimum, maximum);
 	    return EXIT_FAILURE;
 	}
+	/* XOR over the X-BUS data including its checksum byte is zero */
+	if (header == LAN_X_HEADER &&
+	    xor(&data[pos + Z21_HEADER_SIZE], length - Z21_HEADER_SIZE) != 0) {
+	    fprintf(stderr, "invalid X-BUS checksum at offset %zu\n", pos);
+	    return EXIT_FAILURE;
+	}
 	pos += length;
     }
     return EXIT_SUCCESS;
@@ -610,8 +653,8 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
     if (validate_xpn(z21_data->udpframe, udplength) != EXIT_SUCCESS)
 	return EXIT_FAILURE;
     if (client) {
-	z21_data->ip = client->sin_addr.s_addr;
-	if (add_z21c_ip(z21_data->ip, client->sin_port, verbose) != EXIT_SUCCESS)
+	z21_data->client = *client;
+	if (add_z21c_client(client, verbose) != EXIT_SUCCESS)
 	    return EXIT_FAILURE;
     }
 
@@ -655,15 +698,15 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
 	    }
 	    break;
 	case LAN_LOGOFF:
-	    del_z21c_ip(z21_data->ip);
+	    del_z21c_client(&z21_data->client);
 	    v_printf(verbose, "LAN_LOGOFF");
 	    break;
 	case LAN_GET_LOCOMODE:
 	    v_printf(verbose, "LAN_GET_LOCO_MODE 0x%04X *TODO*\n", be16(&z21_data->udpframe[i + 4]));
 	    break;
 	case LAN_SET_BROADCASTFLAGS:
-	    flags = be32(&z21_data->udpframe[i + 4]);
-	    set_z21c_bcf(z21_data->ip, flags);
+	    flags = le32(&z21_data->udpframe[i + 4]);
+	    set_z21c_bcf(&z21_data->client, flags);
 	    v_printf(verbose, "LAN_SET_BROADCASTFLAGS 0x%08X\n", flags);
 	    break;
 	case LAN_X_HEADER:
@@ -673,6 +716,7 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
 	    v_printf(verbose, "LAN_SYSTEMSTATE_GETDATA\n");
 	    vas_printf(verbose, &vchar, " LAN_SYSTEMSTATE_DATACHANGED\n");
 	    send_xpn_system_info(vchar);
+	    query_gleisbox(verbose);
 	    break;
 	case LAN_GET_STORE1:
 	    if (length == 0x04) {
@@ -728,6 +772,23 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
     return (EXIT_SUCCESS);
 }
 
+static void store_measurement(struct z21_data_t *z21_data, const struct messwert_t *messwert,
+			      uint16_t raw) {
+    float value = messwert_value(messwert, raw);
+    const char *unit = messwert->einheit;
+
+    if (strcmp(unit, "A") == 0) {
+	if (strncmp(messwert->name, "PROG", 4) == 0)
+	    z21_data->prog_current = value * 1000;
+	else
+	    z21_data->main_current = value * 1000;
+    } else if (strcmp(unit, "V") == 0) {
+	z21_data->voltage = value * 1000;
+    } else if (strchr(unit, 'C')) {
+	z21_data->temperature = value;
+    }
+}
+
 int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
     uint32_t uid;
     uint16_t id, wert;
@@ -746,7 +807,7 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 		v_printf(verbose, "System: UID 0x%08X Stop\n", uid);
 	    else
 		v_printf(verbose, "System: alle Stop\n");
-	    z21_data->bcf = 0x00000001;
+	    z21_data->bcf = Z21bcAll;
 	    vas_printf(verbose, &vchar, "LAN_X_BC_TRACK_POWER_OFF\n");
 	    send_xpn(LAN_X_HEADER, power_off, sizeof power_off, vchar);
 	    z21_data->power = 0;
@@ -758,12 +819,21 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 		v_printf(verbose, "System: UID 0x%08X Go\n", uid);
 	    else
 		v_printf(verbose, "System: alle Go\n");
-	    z21_data->bcf = 0x00000001;
+	    z21_data->bcf = Z21bcAll;
 	    vas_printf(verbose, &vchar, "LAN_X_BC_TRACK_POWER_ON\n");
 	    send_xpn(LAN_X_HEADER, power_on, sizeof power_on, vchar);
 	    z21_data->power = 1;
+	    z21_data->emergency_stop = 0;
+	    z21_data->short_circuit = 0;
 	    break;
 	}
+	/* system halt: all locos stop, track voltage remains on */
+	case 0x02:
+	    v_printf(verbose, "System: Halt\n");
+	    z21_data->emergency_stop = 1;
+	    loco_state_stop_all();
+	    send_xpn_bc_stopped(verbose);
+	    break;
 	/* emergency stop */
 	case 0x03:
 	    if (uid) {
@@ -772,18 +842,29 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 		send_xpn_loco_info(uid, verbose);
 	    }
 	    break;
+	/* overload reported by the track processor */
+	case 0x0a:
+	    v_printf(verbose, "System: UID 0x%08X Overload\n", uid);
+	    z21_data->short_circuit = 1;
+	    z21_data->power = 0;
+	    break;
 	/* measurement */
 	case 0x0b:
 	    if (data[4] == 8) {
+		if (IS_GLEISBOX(uid))
+		    z21_data->gleisbox_uid = uid;
 		wert = be16(&data[11]);
-		vas_printf(verbose, &vchar, "System: Statusabfrage UID 0x%08X Kanal %d Messwert", uid, data[10]);
 		struct messwert_t *c_messwert = suche_messwert(messwert_knoten, uid, data[10]);
-		if (c_messwert) {
-		    char *s = berechne_messwert(c_messwert, wert);
-		    vas_printf(verbose, &vchar, " %s", s);
-		    free(s);
+		v_printf(verbose, "System: Statusabfrage UID 0x%08X Kanal %d Messwert", uid, data[10]);
+		if (c_messwert && c_messwert->einheit) {
+		    store_measurement(z21_data, c_messwert, wert);
+		    if (verbose) {
+			char *s = berechne_messwert(c_messwert, wert);
+			printf(" %s", s);
+			free(s);
+		    }
 		} else {
-		    printf(" 0x%04X", wert);
+		    v_printf(verbose, " 0x%04X", wert);
 		}
 		v_printf(verbose, "\n");
 	    }
@@ -791,6 +872,12 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 	default:
 	    break;
 	}
+	break;
+    /* ping reply */
+    case 0x31:
+	if (IS_GLEISBOX(uid))
+	    z21_data->gleisbox_uid = uid;
+	v_printf(verbose, "\n");
 	break;
     case 0x09:
 	loco_save_speed(uid, be16(&data[9]));

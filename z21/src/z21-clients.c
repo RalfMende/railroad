@@ -10,6 +10,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -21,9 +23,22 @@
 #include "z21.h"
 
 struct subscriber_t *subscriber = NULL;
+static struct sync_state_t *sync_states = NULL;
 pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 
-int add_z21c_ip(uint32_t ip, uint16_t port, int verbose) {
+static uint64_t client_key(const struct sockaddr_in *client) {
+    return (uint64_t)client->sin_addr.s_addr << 16 | client->sin_port;
+}
+
+struct subscriber_t *find_z21c_client(const struct sockaddr_in *client) {
+    struct subscriber_t *sub;
+    uint64_t key = client_key(client);
+
+    HASH_FIND(hh, subscriber, &key, sizeof key, sub);
+    return sub;
+}
+
+int add_z21c_client(const struct sockaddr_in *client, int verbose) {
     struct subscriber_t *sub;
     struct timeval now;
 
@@ -32,54 +47,48 @@ int add_z21c_ip(uint32_t ip, uint16_t port, int verbose) {
 	return EXIT_FAILURE;
     }
     pthread_mutex_lock(&lock);
-    HASH_FIND_INT(subscriber, &ip, sub);
+    sub = find_z21c_client(client);
     if (!sub) {
 	sub = (struct subscriber_t *)calloc(1, sizeof(struct subscriber_t));
 	if (!sub) {
-	    fprintf(stderr, "%s: can't calloc subscriber IP: %s\n", __func__, strerror(errno));
+	    fprintf(stderr, "%s: can't calloc subscriber: %s\n", __func__, strerror(errno));
 	    pthread_mutex_unlock(&lock);
 	    return (EXIT_FAILURE);
 	}
-	sub->ip = ip;
+	sub->key = client_key(client);
 	sub->broadcast_flags = DEFAULT_BROADCAST_FLAGS;
-	sub->client_addr.sin_family = AF_INET;
-	sub->client_addr.sin_addr.s_addr = ip;
-	HASH_ADD(hh, subscriber, ip, sizeof(uint32_t), sub);
+	sub->client_addr = *client;
+	HASH_ADD(hh, subscriber, key, sizeof sub->key, sub);
+	v_printf(verbose, "Client added %s:%u\n", inet_ntoa(client->sin_addr), ntohs(client->sin_port));
     }
-    if (!sub->active) {
-	sub->broadcast_flags = DEFAULT_BROADCAST_FLAGS;
-	if (verbose)
-	    printf("Client IP added %s\n", inet_ntoa(sub->client_addr.sin_addr));
-    }
-    sub->active = 1;
     sub->last_seen = now;
-    sub->client_addr.sin_port = port;
     pthread_mutex_unlock(&lock);
     return EXIT_SUCCESS;
 }
 
-int set_z21c_bcf(uint32_t ip, uint32_t broadcast_flags) {
-    struct subscriber_t *sub;
-
-    pthread_mutex_lock(&lock);
-    HASH_FIND_INT(subscriber, &ip, sub);
-    if (sub && sub->active) {
-	sub->broadcast_flags = broadcast_flags;
-	pthread_mutex_unlock(&lock);
-	return EXIT_SUCCESS;
-    }
-    pthread_mutex_unlock(&lock);
-    return(EXIT_FAILURE);
-}
-
-int del_z21c_ip(uint32_t ip) {
+int set_z21c_bcf(const struct sockaddr_in *client, uint32_t broadcast_flags) {
     struct subscriber_t *sub;
     int result = EXIT_FAILURE;
 
     pthread_mutex_lock(&lock);
-    HASH_FIND_INT(subscriber, &ip, sub);
-    if (sub && sub->active) {
-	sub->active = 0;
+    sub = find_z21c_client(client);
+    if (sub) {
+	sub->broadcast_flags = broadcast_flags;
+	result = EXIT_SUCCESS;
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+int del_z21c_client(const struct sockaddr_in *client) {
+    struct subscriber_t *sub;
+    int result = EXIT_FAILURE;
+
+    pthread_mutex_lock(&lock);
+    sub = find_z21c_client(client);
+    if (sub) {
+	HASH_DEL(subscriber, sub);
+	free(sub);
 	result = EXIT_SUCCESS;
     }
     pthread_mutex_unlock(&lock);
@@ -99,9 +108,11 @@ void expire_z21c_clients(long timeout_us, int verbose) {
     HASH_ITER(hh, subscriber, sub, tmp) {
 	int64_t elapsed = ((int64_t)now.tv_sec - sub->last_seen.tv_sec) * 1000000 +
 			  (now.tv_usec - sub->last_seen.tv_usec);
-	if (sub->active && elapsed > timeout_us) {
-	    v_printf(verbose, "Client IP deleted %s\n", inet_ntoa(sub->client_addr.sin_addr));
-	    sub->active = 0;
+	if (elapsed > timeout_us) {
+	    v_printf(verbose, "Client deleted %s:%u\n", inet_ntoa(sub->client_addr.sin_addr),
+		     ntohs(sub->client_addr.sin_port));
+	    HASH_DEL(subscriber, sub);
+	    free(sub);
 	}
     }
     pthread_mutex_unlock(&lock);
@@ -109,13 +120,12 @@ void expire_z21c_clients(long timeout_us, int verbose) {
 
 int subscriber_active_ips(uint32_t **ips, size_t *count) {
     struct subscriber_t *sub, *tmp;
-    size_t n = 0;
+    size_t n, i;
+
     *ips = NULL;
     *count = 0;
     pthread_mutex_lock(&lock);
-    HASH_ITER(hh, subscriber, sub, tmp)
-	if (sub->active)
-	    ++n;
+    n = HASH_COUNT(subscriber);
     if (n) {
 	*ips = malloc(n * sizeof **ips);
 	if (!*ips) {
@@ -123,22 +133,48 @@ int subscriber_active_ips(uint32_t **ips, size_t *count) {
 	    pthread_mutex_unlock(&lock);
 	    return EXIT_FAILURE;
 	}
-	HASH_ITER(hh, subscriber, sub, tmp)
-	    if (sub->active)
-		(*ips)[(*count)++] = sub->ip;
+	HASH_ITER(hh, subscriber, sub, tmp) {
+	    uint32_t ip = sub->client_addr.sin_addr.s_addr;
+	    for (i = 0; i < *count && (*ips)[i] != ip; ++i)
+		;
+	    if (i == *count)
+		(*ips)[(*count)++] = ip;
+	}
     }
     pthread_mutex_unlock(&lock);
     return EXIT_SUCCESS;
 }
 
+/* the caller has to hold lock */
+static int has_session(uint32_t ip) {
+    struct subscriber_t *sub, *tmp;
+
+    HASH_ITER(hh, subscriber, sub, tmp)
+	if (sub->client_addr.sin_addr.s_addr == ip)
+	    return 1;
+    return 0;
+}
+
 int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous) {
-    struct subscriber_t *sub;
+    struct sync_state_t *state = NULL;
     int ready = 0;
+
     pthread_mutex_lock(&lock);
-    HASH_FIND_INT(subscriber, &ip, sub);
-    if (sub && sub->active && !sub->in_flight && sub->sent_revision < revision) {
-	*previous = sub->sent_revision;
-	sub->in_flight = 1;
+    if (has_session(ip)) {
+	HASH_FIND_INT(sync_states, &ip, state);
+	if (!state) {
+	    state = calloc(1, sizeof *state);
+	    if (state) {
+		state->ip = ip;
+		HASH_ADD_INT(sync_states, ip, state);
+	    } else {
+		fprintf(stderr, "can't allocate synchronization state: %s\n", strerror(errno));
+	    }
+	}
+    }
+    if (state && !state->in_flight && state->sent_revision < revision) {
+	*previous = state->sent_revision;
+	state->in_flight = 1;
 	ready = 1;
     }
     pthread_mutex_unlock(&lock);
@@ -146,13 +182,14 @@ int subscriber_begin_sync(uint32_t ip, uint64_t revision, uint64_t *previous) {
 }
 
 void subscriber_finish_sync(uint32_t ip, uint64_t revision, int success) {
-    struct subscriber_t *sub;
+    struct sync_state_t *state;
+
     pthread_mutex_lock(&lock);
-    HASH_FIND_INT(subscriber, &ip, sub);
-    if (sub && sub->in_flight) {
+    HASH_FIND_INT(sync_states, &ip, state);
+    if (state && state->in_flight) {
 	if (success)
-	    sub->sent_revision = revision;
-	sub->in_flight = 0;
+	    state->sent_revision = revision;
+	state->in_flight = 0;
     } else {
 	fprintf(stderr, "can't finish synchronization for unknown client\n");
     }

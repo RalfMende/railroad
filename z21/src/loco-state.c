@@ -60,6 +60,12 @@ void loco_state_commit(struct loco_state **staged) {
     }
 }
 
+void loco_state_stop_all(void) {
+    struct loco_state *state, *tmp;
+    HASH_ITER(hh, states, state, tmp)
+        state->velocity = 0;
+}
+
 void loco_state_remove(unsigned int uid) {
     struct loco_state *state = loco_state_find(uid);
     if (state) {

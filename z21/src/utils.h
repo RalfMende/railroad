@@ -36,7 +36,7 @@ struct config_data {
 };
 
 void usec_sleep(int usec);
-uint8_t xor(unsigned char *data, int length);
+uint8_t xor(const unsigned char *data, int length);
 void url_encoder_rfc_tables_init(void);
 char *url_encode(unsigned char *s, char *enc);
 char *search_interface_ip(char *search, int type);

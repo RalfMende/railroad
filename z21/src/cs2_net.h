@@ -16,6 +16,9 @@
 
 extern const unsigned char MS_POWER_ON[13];
 extern const unsigned char MS_POWER_OFF[13];
+extern const unsigned char MS_SYSTEM_HALT[13];
+extern const unsigned char MS_SYSTEM_STATUS[13];
+extern const unsigned char MS_PING[13];
 extern const unsigned char MS_LOCO_DRIVE[13];
 extern const unsigned char MS_LOCO_DIRECTION[13];
 extern const unsigned char MS_LOCO_FUNCTION[13];

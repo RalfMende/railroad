@@ -12,6 +12,7 @@
 #define _MEASUSREMENT_
 
 #define MAX_PAKETE      256
+#define IS_GLEISBOX(uid)	(((uid) & 0xFFF00000) == 0x47400000)
 
 struct messwert_t {
     uint32_t uid;
@@ -40,6 +41,7 @@ struct knoten {
 };
 
 struct messwert_t *suche_messwert(struct knoten *liste, uint32_t uid, uint8_t index);
+float messwert_value(const struct messwert_t *c_messwert, uint16_t wert);
 char *berechne_messwert(struct messwert_t *c_messwert, uint16_t wert);
 void decode_cs2_can_channels(struct can_frame *frame);
 void decode_cs2_can_identifier(struct can_frame *frame);

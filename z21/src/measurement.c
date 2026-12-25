@@ -61,7 +61,7 @@ struct messwert_t *suche_messwert(struct knoten *liste, uint32_t uid, uint8_t in
 	messwert_tmp = tmp->daten;
 	if (messwert_tmp == NULL) {
 	    /* MS2 doesn't read the channel definitions so chek if the UID belongs to GB2 and use defaults */
-	    if (((uid & 0xFFF00000) == 0x47400000) && (index <= sizeof(Gleisbox_Messwerte) / sizeof(Gleisbox_Messwerte[0])))
+	    if (IS_GLEISBOX(uid) && (index < sizeof(Gleisbox_Messwerte) / sizeof(Gleisbox_Messwerte[0])))
 		return &Gleisbox_Messwerte[index];
 	    return NULL;
 	}
@@ -74,12 +74,17 @@ struct messwert_t *suche_messwert(struct knoten *liste, uint32_t uid, uint8_t in
     return NULL;
 }
 
-char *berechne_messwert(struct messwert_t *c_messwert, uint16_t wert) {
+float messwert_value(const struct messwert_t *c_messwert, uint16_t wert) {
     float value;
-    char *s = NULL;
 
     value = (c_messwert->max_bereich - c_messwert->min_bereich) / (c_messwert->max_limit - c_messwert->nullpunkt);
-    value = value * wert + c_messwert->min_bereich;
+    return value * wert + c_messwert->min_bereich;
+}
+
+char *berechne_messwert(struct messwert_t *c_messwert, uint16_t wert) {
+    float value = messwert_value(c_messwert, wert);
+    char *s = NULL;
+
     if (asprintf(&s, "%0.1f %s", value, c_messwert->einheit) == -1)
 	fprintf(stderr, "%s: can't alloc memory for measure", __func__);
     return s;

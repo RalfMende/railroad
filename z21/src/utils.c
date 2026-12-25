@@ -111,7 +111,7 @@ int time_stamp(char *timestamp) {
     return 0;
 }
 
-uint8_t xor(unsigned char *data, int length) {
+uint8_t xor(const unsigned char *data, int length) {
     uint8_t res;
     int i;
 
