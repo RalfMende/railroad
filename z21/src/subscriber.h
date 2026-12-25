@@ -10,7 +10,7 @@
 #ifndef _SUBSCRIBER_H
 #define _SUBSCRIBER_H
 
-#include <time.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include "uthash.h"
 
@@ -29,6 +29,7 @@ struct subscriber_t {
 int add_z21c_ip(uint32_t ip, uint16_t port, int verbose);
 int del_z21c_ip(uint32_t ip);
 int set_z21c_bcf(uint32_t ip, uint32_t broadcast_flags);
+void expire_z21c_clients(long timeout_us, int verbose);
 void z21_sync_client(uint32_t ip, int reconnected);
 
 

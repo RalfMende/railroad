@@ -130,7 +130,8 @@ void print_usage(char *prg) {
 	  5000 -   9999 dcc       Adresse +   5000
 */
 
-int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) {
+/* The caller holds lock while the subscriber table is in use. */
+static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) {
     int s;
     uint16_t length;
     struct subscriber_t *z21client, *tmp;
@@ -901,22 +902,14 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 }
 
 void *z21_periodic_tasks(void *ptr) {
-    struct subscriber_t *sub, *tmp;
-    struct timeval actual_time;
-    long usec;
+    int old_cancel_state;
 
     while (1) {
+	/* A cancelled close must not leave the subscriber mutex locked. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+	expire_z21c_clients(SUBCRIBER_TIMEOUT, z21_data.foreground);
+	pthread_setcancelstate(old_cancel_state, NULL);
 	pthread_mutex_lock(&lock);
-	gettimeofday(&actual_time, NULL);
-
-	HASH_ITER(hh, subscriber, sub, tmp) {
-	    usec = (actual_time.tv_sec - sub->last_seen.tv_sec) * 1000000;
-	    usec += (actual_time.tv_usec - sub->last_seen.tv_usec);
-	    if (usec > SUBCRIBER_TIMEOUT) {
-		v_printf(z21_data.foreground, "Client IP deleted %s\n", inet_ntoa(sub->client_addr.sin_addr));
-		HASH_DEL(subscriber, sub);
-	    }
-	}
 #ifndef NO_XPN_TTY
 	if (xpn_tty.fd) {
 	    xpn_tty.data[0] = 0x41;
