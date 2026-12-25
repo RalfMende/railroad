@@ -36,6 +36,7 @@
 #include "cs2_net.h"
 #include "net.h"
 #include "cs2-data-functions.h"
+#include "geturl.h"
 #include "read-cs2-config.h"
 #include "subscriber.h"
 #include "uthash.h"
@@ -45,6 +46,7 @@
 #include "xpn_tty.h"
 #endif
 #include "z21.h"
+#include "cs2toz21.h"
 
 #define check_free(a) \
             do { if ( a ) free(a); } while (0)
@@ -56,19 +58,13 @@ extern pthread_mutex_t lock;
 
 unsigned char udpframe[MAXDG];
 struct z21_data_t z21_data;
+struct z21_config_data_t config_data;
 extern struct loco_data_t *loco_data, *loco_data_by_uid;
 extern struct magnet_data_t *magnet_data;
 extern struct subscriber_t *subscriber;
 
-/* IPC to cs2toz21: local UDP socket and peer address */
-static int ipc_sock = -1;
-static struct sockaddr_in ipc_addr;
-static struct sockaddr_in cs2toz21_addr;
-static int ipc_have_cs2 = 0;
-
 #ifndef NO_XPN_TTY
 struct xpn_tty_t xpn_tty;
-
 static char *XPN_DST_STRG	= "  XPN->                      ";
 #endif
 static char *XPN_SRC_STRG	= "->XPN                        ";
@@ -79,9 +75,12 @@ static char *TCP_FORMAT_STRG	= "->TCP    CANID 0x%06X   [%d]";
 static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
 
 #define MAXLINE		256
+#define INTERFACE_LIST "wlan0,br-lan,br0"
 #define WLM_DELAY	180000
 #define SUBCRIBER_TIMEOUT	20E6
+#define DEFAULT_CS2_SEARCH_TIMEOUT 10
 
+static int cs2toz21_enabled = 0;
 char cs2addr[32] = "127.0.0.1";
 char config_dir[MAXLINE] = "/www/config/";
 
@@ -124,7 +123,10 @@ void print_usage(char *prg) {
 #endif
     fprintf(stderr, "         -x                  enable turnout switching\n");
     fprintf(stderr, "         -m <1 2>            turnout type: MM=1 DCC=2\n");
-    fprintf(stderr, "         -f                  running in foreground\n\n");
+    fprintf(stderr, "         -f                  running in foreground\n");
+    fprintf(stderr, "         -o           		  enable cs2toz21 loco export (config directory)\n");
+    fprintf(stderr, "         -S <link to config> cs2toz21: link to lokomotive.cs2\n");
+    fprintf(stderr, "         -P <link to icons>  cs2toz21: link to icons server directory\n");
 }
 
 /*
@@ -845,43 +847,45 @@ void *z21_periodic_tasks(void *ptr) {
 }
 
 void z21_notify_new_client(uint32_t ip) {
-	if (ipc_sock < 0 || !ipc_have_cs2)
+	if (!cs2toz21_enabled)
 		return;
 
-	struct in_addr ia;
-	char buf[64];
-
-	ia.s_addr = ip;
-	snprintf(buf, sizeof buf, "NEW %s\n", inet_ntoa(ia));
-	sendto(ipc_sock, buf, strlen(buf), 0, (struct sockaddr *)&cs2toz21_addr, sizeof cs2toz21_addr);
+	struct sockaddr_in client;
+	memset(&client, 0, sizeof client);
+	client.sin_family = AF_INET;
+	client.sin_addr.s_addr = ip;
+	cs2toz21_notify_new_client(&client);
 }
 
-static void ipc_init(void) {
-	if (ipc_sock >= 0)
-		return;
 
-	ipc_sock = socket(AF_INET, SOCK_DGRAM, 0);
-	if (ipc_sock < 0) {
-		fprintf(stderr, "can't create IPC UDP socket: %s\n", strerror(errno));
-		return;
-	}
 
-	memset(&ipc_addr, 0, sizeof ipc_addr);
-	ipc_addr.sin_family = AF_INET;
-	ipc_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	ipc_addr.sin_port = htons(Z21_IPC_PORT);
 
-	if (bind(ipc_sock, (struct sockaddr *)&ipc_addr, sizeof ipc_addr) < 0) {
-		fprintf(stderr, "can't bind IPC UDP socket on port %d: %s\n", Z21_IPC_PORT, strerror(errno));
-		close(ipc_sock);
-		ipc_sock = -1;
-	}
+
+/*------------------- todo: find right place ---------------------*/
+
+
+static char *cs2toz21_default_config_dir(void) {
+	size_t len = strlen(config_dir);
+
+	if (len >= 8 && strcmp(config_dir + len - 8, "/config/") == 0)
+	    return strndup(config_dir, len - 8);
+	if (len >= 7 && strcmp(config_dir + len - 7, "/config") == 0)
+	    return strndup(config_dir, len - 7);
+	return strdup(config_dir);
 }
+
+/*------------------- todo: find right place ---------------------*/
+
+
+
+
+
+
 
 int main(int argc, char **argv) {
     pid_t pid;
-    pthread_t pth;
-    int ret, opt, max_fds, timeout;
+	pthread_t pth;
+	int ret, opt, max_fds;
     struct ifreq ifr;
     struct sockaddr_in src_addr;
     fd_set readfds;
@@ -889,29 +893,35 @@ int main(int argc, char **argv) {
     int secondary_port = SECONDARY_UDP_PORT;
     unsigned char recvline[MAXSIZE];
     char timestamp[16];
-    char *loco_file;
+    char *loco_file = NULL;
     char *magnet_file;
+	char *interface_list;
+	char *config_file;
 #ifndef NO_CAN
     struct sockaddr_can caddr;
     socklen_t caddrlen = sizeof caddr;
 #endif
     socklen_t slen = sizeof src_addr;
+	int gateway_addr_set = 0;
+    int watch_fd = -1;
+    time_t next_network_poll = 0;
 
 #ifndef NO_XPN_TTY
     memset(&xpn_tty, 0, sizeof(struct xpn_tty_t));
 #endif
     memset(&z21_data, 0, sizeof z21_data);
     memset(&ifr, 0, sizeof ifr);
+    memset(&config_data, 0, sizeof config_data);
     messwert_knoten = calloc(1, sizeof (struct knoten));
 
 #ifndef NO_XPN_TTY
-    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:t:xm:hf?")) != -1) {
+    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:t:xm:hfoC:S:P:A:?")) != -1) {
 #else
-    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:xm:hf?")) != -1) {
+    while ((opt = getopt(argc, argv, "a:c:p:s:b:g:i:xm:hfoC:S:P:A:?")) != -1) {
 #endif
 	switch (opt) {
 	case 'a':
-	    timeout = atoi(optarg);
+	    config_data.auto_timeout = atoi(optarg);
 	    break;
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
@@ -929,6 +939,7 @@ int main(int argc, char **argv) {
 	    break;
 	case 'g':
 	    strncpy(cs2addr, optarg, sizeof cs2addr - 1);
+	    gateway_addr_set = 1;
 	    break;
 #ifndef NO_XPN_TTY
 	case 't':
@@ -940,6 +951,7 @@ int main(int argc, char **argv) {
 	    break;
 	case 'f':
 	    z21_data.foreground = 1;
+		config_data.verbose = 1;
 	    break;
 	case 'x':
 	    z21_data.turnout_enable = 1;
@@ -949,6 +961,25 @@ int main(int argc, char **argv) {
 	    if ((z21_data.turnout_type == 1) || (z21_data.turnout_type == 2)) {
 	    } else {
 		fprintf(stderr, "turnout type either 1 (MM) or 2 (DCC)\n");
+		exit(EXIT_FAILURE);
+	    }
+	    break;
+	case 'o':
+	    cs2toz21_enabled = 1;
+	    break;
+	case 'S':
+	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
+		config_data.config_server = strndup(optarg, MAXLINE - 1);
+	    } else {
+		fprintf(stderr, "cs2toz21 server address too long\n");
+		exit(EXIT_FAILURE);
+	    }
+	    break;
+	case 'P':
+	    if (strnlen(optarg, MAXLINE) < MAXLINE) {
+		config_data.icon_server = strndup(optarg, MAXLINE - 1);
+	    } else {
+		fprintf(stderr, "cs2toz21 icon server address too long\n");
 		exit(EXIT_FAILURE);
 	    }
 	    break;
@@ -975,22 +1006,56 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    /* prepare primary UDP socket */
+    config_data.config_dir = cs2toz21_default_config_dir();
+    if (!config_data.config_dir) {
+	fprintf(stderr, "can't allocate configuration directory\n");
+	exit(EXIT_FAILURE);
+    }
+    interface_list = strdup(INTERFACE_LIST);
+    config_data.verbose = z21_data.foreground;
+
+    /* determine CS2 IP: use -g if given, otherwise auto-discover */
+    if (gateway_addr_set) {
+	if (inet_aton(cs2addr, &config_data.cs2_ip) == 0) {
+	    fprintf(stderr, "invalid gateway address: %s\n", cs2addr);
+	    exit(EXIT_FAILURE);
+	}
+	v_printf(config_data.verbose, "using gateway address %s\n", cs2addr);
+    } else {
+	int timeout = config_data.auto_timeout ? config_data.auto_timeout : DEFAULT_CS2_SEARCH_TIMEOUT;
+	char *broadcast_ip = find_first_ip(interface_list, BROADCAST_IP);
+	if (!broadcast_ip) {
+	    fprintf(stderr, "can't find a valid broadcast IP on list: %s\n", interface_list);
+	    exit(EXIT_FAILURE);
+	}
+	config_data.cs2_ip = find_cs2(broadcast_ip, timeout);
+	if (config_data.cs2_ip.s_addr) {
+	    strncpy(cs2addr, inet_ntoa(config_data.cs2_ip), sizeof cs2addr - 1);
+	    v_printf(config_data.verbose, "discovered CS2 at %s\n", cs2addr);
+	} else {
+	    fprintf(stderr, "can't find CS2 on interfaces: %s\n", interface_list);
+	    exit(EXIT_FAILURE);
+	}
+    }
+
+    /* determine local IP address */
+    config_data.ip_address = find_first_ip(interface_list, 0);
+    if (!config_data.ip_address)
+	config_data.ip_address = strdup("127.0.0.1");
+
+    /* prepare primary UDP socket for z21 communication */
     z21_data.sp = setup_udp_socket(&z21_data.spaddr, NULL, primary_port, UDP_READING);
     if (z21_data.sp <= 0) {
 	fprintf(stderr, "problem to setup primary UDP socket\n");
 	exit(EXIT_FAILURE);
     }
 
-    /* prepare secondary UDP socket */
+    /* prepare secondary UDP socket for z21 communication */
     z21_data.ss = setup_udp_socket(&z21_data.ssaddr, NULL, secondary_port, UDP_READING);
     if (z21_data.ss <= 0) {
 	fprintf(stderr, "problem to setup secondary UDP socket\n");
 	exit(EXIT_FAILURE);
     }
-
-	/* prepare local IPC UDP socket for communication with cs2toz21 */
-	ipc_init();
 
 	if (strlen(ifr.ifr_name)) {
 #ifndef NO_CAN
@@ -1039,20 +1104,47 @@ int main(int argc, char **argv) {
 	fprintf(stderr, "can't init mutex %s\n", strerror(errno));
 	exit(EXIT_FAILURE);
     }
-    if (pthread_create(&pth, NULL, z21_periodic_tasks, &z21_data)) {
-	fprintf(stderr, "can't create pthread %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
+    /* --- load loco data --- */
+    if (cs2toz21_enabled) {
+	watch_fd = cs2toz21_watch_directory(config_dir);
+	if (watch_fd < 0)
+	    exit(EXIT_FAILURE);
+	if ((config_data.config_server || config_data.icon_server) &&
+	    curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+	    fprintf(stderr, "can't initialize curl\n");
+	    exit(EXIT_FAILURE);
+	}
 
-    }
-    if (z21_data.foreground) {
-	printf("created periodic z21 thread\n");
+	/* load loco data: via HTTP or from local file */
+	if (config_data.config_server) {
+	    v_printf(config_data.verbose, "cs2toz21: using network for config file\n");
+	    config_file = get_url(config_data.config_server, NULL, NULL);
+	    if (!config_file) {
+		fprintf(stderr, "cs2toz21: can't read loco file: %s\n", strerror(errno));
+		exit(EXIT_FAILURE);
+	    }
+	    ret = read_loco_data(config_file, CONFIG_STRING);
+	    free(config_file);
+	} else {
+	    if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
+		fprintf(stderr, "cs2toz21: can't alloc buffer for loco_name: %s\n", strerror(errno));
+		exit(EXIT_FAILURE);
+	    }
+	    v_printf(config_data.verbose, "cs2toz21: loco_file: >%s<\n", loco_file);
+	    ret = read_loco_data(loco_file, CONFIG_FILE);
+	}
+	if (ret != EXIT_SUCCESS) {
+	    fprintf(stderr, "cs2toz21: can't read locomotive configuration\n");
+	    exit(EXIT_FAILURE);
+	}
+    } else {
+	if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
+	    fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
+	    exit(EXIT_FAILURE);
+	}
+	read_loco_data(loco_file, CONFIG_FILE);
     }
 
-    if (asprintf(&loco_file, "%s/%s", config_dir, loco_name) < 0) {
-	fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
-	exit(EXIT_FAILURE);
-    }
-    read_loco_data(loco_file, CONFIG_FILE);
     z21_data.loco_number = HASH_COUNT(loco_data);
     v_printf(z21_data.foreground, "loco data: %u\n", z21_data.loco_number);
     if (z21_data.foreground) {
@@ -1087,11 +1179,53 @@ int main(int argc, char **argv) {
 	}
     }
 
+    ret = pthread_create(&pth, NULL, z21_periodic_tasks, &z21_data);
+    if (ret) {
+	fprintf(stderr, "can't create periodic thread: %s\n", strerror(ret));
+	exit(EXIT_FAILURE);
+    }
+
+    /* initialize cs2toz21 subsystem if enabled */
+    if (cs2toz21_enabled) {
+	cs2toz21_set_config(&config_data);
+	if (cs2toz21_initialize() != EXIT_SUCCESS) {
+	    fprintf(stderr, "cs2toz21 initialization failed\n");
+	    exit(EXIT_FAILURE);
+	}
+	if (config_data.config_server)
+	    next_network_poll = time(NULL) + 2;
+	v_printf(z21_data.foreground, "cs2toz21 subsystem started\n");
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     while (1) {
+	struct timeval timeout, *timeout_ptr = NULL;
 	FD_ZERO(&readfds);
 	FD_SET(z21_data.sp, &readfds);
 	FD_SET(z21_data.ss, &readfds);
 	max_fds = MAX(z21_data.sp, z21_data.ss);
+	if (watch_fd >= 0) {
+	    FD_SET(watch_fd, &readfds);
+	    max_fds = MAX(max_fds, watch_fd);
+	}
+	if (next_network_poll) {
+	    time_t remaining = next_network_poll - time(NULL);
+	    timeout.tv_sec = remaining > 0 ? remaining : 0;
+	    timeout.tv_usec = 0;
+	    timeout_ptr = &timeout;
+	}
 	if (z21_data.st) {
 	    FD_SET(z21_data.st, &readfds);
 	    max_fds = MAX(max_fds, z21_data.st);
@@ -1099,49 +1233,29 @@ int main(int argc, char **argv) {
 	    FD_SET(z21_data.sc, &readfds);
 	    max_fds = MAX(max_fds, z21_data.sc);
 	}
-	if (ipc_sock >= 0) {
-	    FD_SET(ipc_sock, &readfds);
-	    max_fds = MAX(max_fds, ipc_sock);
-	}
 #ifndef NO_XPN_TTY
 	if (xpn_tty.fd) {
 	    FD_SET(xpn_tty.fd, &readfds);
 	    max_fds = MAX(max_fds, xpn_tty.fd);
 	}
 #endif
-	if (select(max_fds + 1, &readfds, NULL, NULL, NULL) < 0) {
+	if (select(max_fds + 1, &readfds, NULL, NULL, timeout_ptr) < 0) {
 	    fprintf(stderr, "select error: %s\n", strerror(errno));
 	    break;
+	}
+	if (watch_fd >= 0 && FD_ISSET(watch_fd, &readfds) &&
+	    cs2toz21_process_file_events(watch_fd, loco_file, magnet_file,
+					 !z21_data.turnout_type) != EXIT_SUCCESS)
+	    break;
+	if (next_network_poll && time(NULL) >= next_network_poll) {
+	    if (cs2toz21_reload_url(config_data.config_server) != EXIT_SUCCESS)
+		fprintf(stderr, "cs2toz21 network update failed\n");
+	    next_network_poll = time(NULL) + 2;
 	}
 #ifndef NO_CAN
 	if (FD_ISSET(z21_data.sc, &readfds)) {
 	}
 #endif
-
-	/* IPC: handle requests from cs2toz21 (HELLO/LIST) */
-	if (ipc_sock >= 0 && FD_ISSET(ipc_sock, &readfds)) {
-	    char buf[128];
-	    struct sockaddr_in src;
-	    socklen_t srclen = sizeof src;
-	    int n = recvfrom(ipc_sock, buf, sizeof buf - 1, 0, (struct sockaddr *)&src, &srclen);
-	    if (n > 0) {
-		buf[n] = '\0';
-		if (!strncmp(buf, "HELLO", 5) || !strncmp(buf, "LIST", 4)) {
-		    struct subscriber_t *sub, *tmp;
-		    cs2toz21_addr = src;
-		    ipc_have_cs2 = 1;
-		    HASH_ITER(hh, subscriber, sub, tmp) {
-			char ipbuf[64];
-			snprintf(ipbuf, sizeof ipbuf, "CLIENT %s\n", inet_ntoa(sub->client_addr.sin_addr));
-			sendto(ipc_sock, ipbuf, strlen(ipbuf), 0, (struct sockaddr *)&cs2toz21_addr, sizeof cs2toz21_addr);
-		    }
-		    {
-			const char endmsg[] = "END\n";
-			sendto(ipc_sock, endmsg, sizeof endmsg - 1, 0, (struct sockaddr *)&cs2toz21_addr, sizeof cs2toz21_addr);
-		    }
-		}
-	    }
-	}
 
 	/* received a UDP packet on primary */
 	if (FD_ISSET(z21_data.sp, &readfds)) {
@@ -1212,8 +1326,10 @@ int main(int argc, char **argv) {
     }
     close(z21_data.sp);
     close(z21_data.ss);
-    pthread_join(pth, (void *)&z21_data);
-    pthread_mutex_unlock(&lock);
+    if (watch_fd >= 0)
+	close(watch_fd);
+    pthread_cancel(pth);
+    pthread_join(pth, NULL);
     /* if we reach this point, there was an error */
     return EXIT_FAILURE;
 }

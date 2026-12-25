@@ -158,6 +158,7 @@ void delete_all_loco_data(void) {
 
     HASH_ITER(hh, loco_data, cloco, tmp) {
 	HASH_DEL(loco_data, cloco);
+	HASH_DELETE(hha, loco_data_by_uid, cloco);
 	check_free(cloco->name);
 	check_free(cloco->icon);
 	check_free(cloco->type);
@@ -1296,8 +1297,9 @@ int read_magnet_data(char *config_file, int config_type) {
 		/* TODO: next magnet */
 		if (magnet_complete) {
 		    add_magnet(magnet);
-		    memset(magnet, 0, sizeof(struct magnet_data_t));
 		    check_free(magnet->name);
+		    name = NULL;
+		    memset(magnet, 0, sizeof(struct magnet_data_t));
 		} else {
 		    magnet_complete = 1;
 		}
@@ -1372,5 +1374,7 @@ int read_magnet_data(char *config_file, int config_type) {
 	free(name);
     if (magnet)
 	free(magnet);
+    if (fp)
+	fclose(fp);
     return (EXIT_SUCCESS);
 }

@@ -54,10 +54,16 @@ char *get_url(char *url, char *a_url, char *filename) {
     v_printf(config_data.verbose, "getting url %s", url);
 
     curl_handle = curl_easy_init();
+    if (!curl_handle) {
+	fprintf(stderr, "%s: can't initialize curl\n", __func__);
+	return NULL;
+    }
     curl_easy_setopt(curl_handle, CURLOPT_URL, url);
     // curl_easy_setopt(curl_handle, CURLOPT_VERBOSE, 1L);
     curl_easy_setopt(curl_handle, CURLOPT_NOPROGRESS, 1L);
     curl_easy_setopt(curl_handle, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl_handle, CURLOPT_TIMEOUT, 20L);
 
     if (filename) {
 	FILE *pagefile;
@@ -68,12 +74,14 @@ char *get_url(char *url, char *a_url, char *filename) {
 	    ret = curl_easy_perform(curl_handle);
 	    if (ret == CURLE_OK) {
 		v_printf(config_data.verbose, "\t -> OK %d\n", ret);
-	    } else {
+	    } else if (a_url) {
 		v_printf(config_data.verbose, "\t -> NOK %d\n", ret);
 		curl_easy_setopt(curl_handle, CURLOPT_URL, a_url);
 		ret = curl_easy_perform(curl_handle);
 		if (ret == CURLE_HTTP_RETURNED_ERROR)
 		    fprintf(stderr, "%s: error getting alternate %s\n", __func__, a_url);
+	    } else {
+		fprintf(stderr, "%s: error getting %s: %s\n", __func__, url, curl_easy_strerror(ret));
 	    }
 	    fclose(pagefile);
 	} else {
@@ -85,13 +93,22 @@ char *get_url(char *url, char *a_url, char *filename) {
     }
 
     struct memory_struct chunk;
-    chunk.memory = malloc(1);	/* will be grown as needed by the realloc above */
+    chunk.memory = calloc(1, 1);	/* will be grown as needed by the realloc above */
+    if (!chunk.memory) {
+	fprintf(stderr, "%s: not enough memory\n", __func__);
+	curl_easy_cleanup(curl_handle);
+	return NULL;
+    }
     chunk.size = 0;		/* no data at this point */
     curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, cb_write_url_mem);
     curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, (void *)&chunk);
     ret = curl_easy_perform(curl_handle);
     /* cleanup curl stuff */
     curl_easy_cleanup(curl_handle);
-    curl_global_cleanup();
+    if (ret != CURLE_OK) {
+	fprintf(stderr, "%s: error getting %s: %s\n", __func__, url, curl_easy_strerror(ret));
+	free(chunk.memory);
+	return NULL;
+    }
     return chunk.memory;
 }

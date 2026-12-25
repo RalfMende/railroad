@@ -9,111 +9,56 @@
 
 /*
  * CS2 lokomotive.cs2 to Z21 App (SQLite) converter
- */
-
-/*
- * Server sends initial packet / UDP
- *
- * Epoch Time: 1664630770.036
- * Src: 192.168.0.171, Dst: 255.255.255.255
- * User Datagram Protocol, Src Port: 51312, Dst Port: 5728
- *    Destination Port: 5728
- * Data (13 bytes)
- *
- * 0000  31 36 36 34 36 33 30 37 36 39 39 38 32            1664630769982
- *
- *
- *  Epoch Time [ms]: 1664630770036 - 1664630769982 => 54 ms
- *
- *  Summary:
- *  UDP Broadcast (255.255.255.255) packet with destination port 5728 with Unix epoch timestamp [ms] string
- */
-
-/*
- * Z21 App answer / UDP
-    int known_count = HASH_COUNT(known_uids);
-    int new_count = 0;
-    if (only_new) {
-        struct loco_data_t *l;
-        for (l = loco_data; l != NULL; l = l->hh.next) {
-            if (l->uid && !known_uid_exists(l->uid)) new_count++;
-        }
-        if (new_count == 0)
-            return EXIT_SUCCESS;
-    }
- *
- * {"os":"android","appVersion":"1.4.6","deviceName":"Z21 Emulator","deviceType":"OpenWRT",
- * "request":"device_information_request","buildNumber":6076,"apiVersion":1}
- */
-
-/*
- * Switch to TCP Connection on Port 5728 / Server is Z21 App
- * Data Source sends file
- *
- * {"owningDevice":{"os":"ios","appVersion":"1.4.6","deviceName":"iPad von Gerhard","deviceType":"iPad7,3",
- *  "request":"device_information_request","buildNumber":6076,"apiVersion":1},"fileName":"Data.z21",
- *  "request":"file_transfer_info","fileSize":744444}
- *
- * Z21 App sends:
- * install
- *
- * Data Source sends the file Data.z21 and closes TCP connection
+ * Integrated as optional module into z21emu.
  */
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
-#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libgen.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/inotify.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "uthash.h"
 #include <sqlite3.h>
 #include <uuid/uuid.h>
 
-#include "cs2_net.h"
+#include "cs2toz21.h"
 #include "fmapping.h"
 #include "geturl.h"
 #include "net.h"
 #include "read-cs2-config.h"
+#include "subscriber.h"
 #include "utils.h"
 #include "z21.h"
 #include "Empty_Z21_sqlite.h"
 
-#define MAXLINE 256
 #define Z21PORT 5728
 
-/* polling intervals (ms) */
-#ifndef NET_POLL_INTERVAL_MS
-#define NET_POLL_INTERVAL_MS 2000
-#endif
-
-#ifndef FILE_POLL_INTERVAL_MS
-#define FILE_POLL_INTERVAL_MS 1000
-#endif
-
 #define UUIDTEXTSIZE (sizeof(uuid_t) * 2) + 5
-#define INTERFACE_LIST "wlan0,br-lan,br0"
 
-char z21_fstring_none[] = "none";
-char *timestamp;
-struct z21_data_t z21_data;
-struct z21_config_data_t config_data;
+static char z21_fstring_none[] = "none";
+
+/* module-local copy of the config */
+static struct z21_config_data_t cs2toz21_config;
+
 extern char rfc3986[256];
-
-static int file_poll_interval_ms = FILE_POLL_INTERVAL_MS;
+extern struct loco_data_t *loco_data, *loco_data_by_uid;
+extern struct magnet_data_t *magnet_data;
+extern struct z21_data_t z21_data;
+extern struct subscriber_t *subscriber;
+extern pthread_mutex_t lock;
 
 #define SQL_EXEC(SQL)                                    \
     do {                                                 \
@@ -121,13 +66,9 @@ static int file_poll_interval_ms = FILE_POLL_INTERVAL_MS;
         if (ret != SQLITE_OK) {                          \
             fprintf(stderr, "SQL error: %s\n", err_msg); \
             sqlite3_free(err_msg);                       \
-            sqlite3_close(db);                           \
             return EXIT_FAILURE;                         \
         }                                                \
     } while (0)
-
-unsigned char udpframe[MAXDG];
-extern struct loco_data_t *loco_data;
 
 struct known_uid_t {
     unsigned int uid;
@@ -135,112 +76,170 @@ struct known_uid_t {
 };
 static struct known_uid_t *known_uids = NULL;
 
-static int ipc_sock = -1;
-static struct sockaddr_in ipc_server_addr;
-static int ipc_available = 0;
+struct transfer {
+    struct sockaddr_in client;
+    FILE *file;
+    const char *name;
+    struct transfer *next;
+};
 
-/*
- * Print command line usage information and available options.
- */
-void print_usage(char *prg) {
-    fprintf(stderr, "\nUsage: %s -v -c <config_dir> -i <interface list> -s <config link> -p <icons link>\n", prg);
-    fprintf(stderr, "   Version 1.0.0\n\n");
-    fprintf(stderr, "         -a <time_out>       try to find CS2/CS2 for <time_out> seconds using -i <interface list>\n");
-    fprintf(stderr, "         -c <config_dir>     set the config directory - default %s\n", config_data.config_dir);
-    fprintf(stderr, "         -i <interface list> interface list - default %s\n", INTERFACE_LIST);
-    fprintf(stderr, "         -s <link to config> link to the lokomotive.cs2\n");
-    fprintf(stderr, "         -p <link to icons>  link to the icons server directory\n");
-    fprintf(stderr, "         -v                  verbose\n\n");
+static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t transfer_ready = PTHREAD_COND_INITIALIZER;
+static struct transfer *transfer_head, *transfer_tail;
+
+static int send_all(int fd, const void *data, size_t length) {
+    const char *p = data;
+    while (length) {
+        ssize_t sent = send(fd, p, length, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent <= 0) {
+            fprintf(stderr, "error sending Z21 data: %s\n", strerror(errno));
+            return EXIT_FAILURE;
+        }
+        p += sent;
+        length -= (size_t)sent;
+    }
+    return EXIT_SUCCESS;
 }
 
-/*
- * Open the given ZIP file and send it via TCP to the specified
- * Z21 App client. Waits for an "install" acknowledgement and
- * then streams the file contents.
- */
-int send_tcp_data(struct sockaddr_in *client_sa, const char *zip_name) {
-    int n, st;
+static int send_tcp_data(struct sockaddr_in *client_sa, FILE *fp, const char *zip_name) {
+    int n, st = -1, attempt, result = EXIT_FAILURE;
     size_t b;
-    FILE *fp;
     struct sockaddr_in server_sa;
-    char *offer;
-    char *buffer;
-    int32_t filesize;
-    char path[128];
+    char *offer = NULL;
+    char buffer[1024];
+    long filesize;
+    struct timeval timeout = { 5, 0 };
 
-    snprintf(path, sizeof path, "/tmp/%s", zip_name);
-    fp = fopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "can't open Z21 data %s: %s\n", path, strerror(errno));
+    if (fseek(fp, 0, SEEK_END) || (filesize = ftell(fp)) < 0 || fseek(fp, 0, SEEK_SET)) {
+        fprintf(stderr, "can't determine Z21 data size: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
-
-    fseek(fp, 0, SEEK_END);
-    filesize = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    v_printf(config_data.verbose, "Filesize %d \n", filesize);
-
-    /* prepare TCP client socket */
-    if ((st = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
-        fprintf(stderr, "can't create TCP socket: %s\n", strerror(errno));
-        fclose(fp);
-        exit(EXIT_FAILURE);
-    }
+    v_printf(cs2toz21_config.verbose, "Filesize %ld \n", filesize);
 
     memset(&server_sa, 0, sizeof server_sa);
     server_sa.sin_family = AF_INET;
-    /* copy IP adresse from UDP request */
+    /* copy IP address from UDP request */
     memcpy(&server_sa.sin_addr.s_addr, &client_sa->sin_addr.s_addr, 4);
     server_sa.sin_port = htons(Z21PORT);
 
-    if (connect(st, (struct sockaddr *)&server_sa, sizeof server_sa)) {
-        fprintf(stderr, "can't connect to TCP socket : %s\n", strerror(errno));
-        fclose(fp);
-        return (EXIT_FAILURE);
+    for (attempt = 0; attempt < 5; attempt++) {
+        int error;
+        st = socket(AF_INET, SOCK_STREAM, 0);
+        if (st < 0) {
+            fprintf(stderr, "can't create TCP socket: %s\n", strerror(errno));
+            goto done;
+        }
+        if (setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
+            setsockopt(st, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) {
+            fprintf(stderr, "can't set Z21 transfer timeout: %s\n", strerror(errno));
+            goto done;
+        }
+        if (connect(st, (struct sockaddr *)&server_sa, sizeof server_sa) == 0)
+            break;
+        error = errno;
+        close(st);
+        st = -1;
+        if (error != ECONNREFUSED || attempt == 4) {
+            fprintf(stderr, "can't connect to Z21 client: %s\n", strerror(error));
+            goto done;
+        }
+        usleep(250000);
     }
-        asprintf(&offer,
-                 "{\"owningDevice\":{\"os\":\"android\",\"appVersion\":\"1.4.7\",\"deviceName\":\"Z21 Emulator\",\"deviceType\":\"OpenWRT\","
-                 "\"request\":\"device_information_request\",\"buildNumber\":6076,\"apiVersion\":1},\"fileName\":\"%s\","
-                 "\"request\":\"file_transfer_info\",\"fileSize\":%d}\n",
-                 zip_name, filesize);
-    v_printf(config_data.verbose, "send TCP\n%s", offer);
-    send(st, offer, strlen(offer), 0);
+    if (asprintf(&offer,
+             "{\"owningDevice\":{\"os\":\"android\",\"appVersion\":\"1.4.7\",\"deviceName\":\"Z21 Emulator\",\"deviceType\":\"OpenWRT\","
+             "\"request\":\"device_information_request\",\"buildNumber\":6076,\"apiVersion\":1},\"fileName\":\"%s\","
+             "\"request\":\"file_transfer_info\",\"fileSize\":%ld}\n",
+             zip_name, filesize) < 0) {
+        fprintf(stderr, "can't allocate Z21 transfer offer\n");
+        goto done;
+    }
+    v_printf(cs2toz21_config.verbose, "send TCP\n%s", offer);
+    if (send_all(st, offer, strlen(offer)) != EXIT_SUCCESS)
+        goto done;
+
+    v_printf(cs2toz21_config.verbose, "Waiting for <install> from client\n");
+    b = 0;
+    while (b < 7) {
+        n = recv(st, buffer + b, sizeof buffer - b, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            fprintf(stderr, "error receiving install response: %s\n",
+                    n == 0 ? "connection closed" : strerror(errno));
+            goto done;
+        }
+        b += (size_t)n;
+    }
+    if (memcmp(buffer, "install", 7) != 0) {
+        fprintf(stderr, "Z21 client did not accept %s\n", zip_name);
+        goto done;
+    }
+    while ((b = fread(buffer, 1, sizeof buffer, fp)) > 0) {
+        if (send_all(st, buffer, b) != EXIT_SUCCESS)
+            goto done;
+    }
+    if (ferror(fp)) {
+        fprintf(stderr, "error reading Z21 data file: %s\n", strerror(errno));
+        goto done;
+    }
+    if (shutdown(st, SHUT_WR) != 0) {
+        fprintf(stderr, "error finishing Z21 data transfer: %s\n", strerror(errno));
+        goto done;
+    }
+    v_printf(cs2toz21_config.verbose, "data send complete\n");
+    result = EXIT_SUCCESS;
+done:
     free(offer);
+    if (st >= 0)
+        close(st);
+    return result;
+}
 
-    buffer = calloc(1024, 1);
-    v_printf(config_data.verbose, "Waiting for <install> from client\n");
-    n = recv(st, buffer, sizeof(buffer), 0);
+static void *transfer_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct transfer *item;
+        pthread_mutex_lock(&transfer_lock);
+        while (!transfer_head)
+            pthread_cond_wait(&transfer_ready, &transfer_lock);
+        item = transfer_head;
+        transfer_head = item->next;
+        if (!transfer_head)
+            transfer_tail = NULL;
+        pthread_mutex_unlock(&transfer_lock);
+        send_tcp_data(&item->client, item->file, item->name);
+        fclose(item->file);
+        free(item);
+    }
+    return NULL;
+}
 
-    if (n < 0) {
-        fprintf(stderr, "error receiveing answer install: %s\n", strerror(errno));
-        free(buffer);
-        fclose(fp);
+static int queue_transfer(const struct sockaddr_in *client, const char *name) {
+    char path[128];
+    struct transfer *item = calloc(1, sizeof *item);
+    if (!item) {
+        fprintf(stderr, "can't allocate Z21 transfer: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
-
-    v_printf(config_data.verbose, "received from Z21 App %d chars: >%s<\n", n, buffer);
-
-    if (strncmp(buffer, "install", n) == 0) {
-        while (!feof(fp)) {
-            b = fread(buffer, 1, sizeof buffer, fp);
-            if (send(st, buffer, b, 0) < 0) {
-                fprintf(stderr, "error sending Z21 data file: %s\n", strerror(errno));
-                fclose(fp);
-                free(buffer);
-                return EXIT_FAILURE;
-            }
-        }
-        if (shutdown(st, SHUT_RDWR)) {
-            fprintf(stderr, "error closing TCP stream: %s\n", strerror(errno));
-            fclose(fp);
-            free(buffer);
-            return EXIT_FAILURE;
-        }
+    snprintf(path, sizeof path, "/tmp/%s", name);
+    item->file = fopen(path, "rb");
+    if (!item->file) {
+        fprintf(stderr, "can't open Z21 data %s: %s\n", path, strerror(errno));
+        free(item);
+        return EXIT_FAILURE;
     }
-
-    printf("data send complete\n");
-    free(buffer);
-    fclose(fp);
+    item->client = *client;
+    item->name = name;
+    pthread_mutex_lock(&transfer_lock);
+    if (transfer_tail)
+        transfer_tail->next = item;
+    else
+        transfer_head = item;
+    transfer_tail = item;
+    pthread_cond_signal(&transfer_ready);
+    pthread_mutex_unlock(&transfer_lock);
     return EXIT_SUCCESS;
 }
 
@@ -258,14 +257,33 @@ static int known_uid_exists(unsigned int uid) {
  * Add the given locomotive UID to the known_uids hash table
  * if it is not already present.
  */
-static void known_uid_add(unsigned int uid) {
-    if (known_uid_exists(uid))
-        return;
-    struct known_uid_t *e = calloc(1, sizeof *e);
-    if (!e)
-        return;
-    e->uid = uid;
-    HASH_ADD(hh, known_uids, uid, sizeof(unsigned int), e);
+static int remember_current_uids(void) {
+    struct known_uid_t *new_uids = NULL, *e, *tmp;
+    struct loco_data_t *l;
+    for (l = loco_data; l != NULL; l = l->hh.next) {
+        if (!l->uid)
+            continue;
+        HASH_FIND(hh, new_uids, &l->uid, sizeof l->uid, e);
+        if (e)
+            continue;
+        e = calloc(1, sizeof *e);
+        if (!e) {
+            fprintf(stderr, "can't record locomotive UID: %s\n", strerror(errno));
+            HASH_ITER(hh, new_uids, e, tmp) {
+                HASH_DEL(new_uids, e);
+                free(e);
+            }
+            return EXIT_FAILURE;
+        }
+        e->uid = l->uid;
+        HASH_ADD(hh, new_uids, uid, sizeof e->uid, e);
+    }
+    HASH_ITER(hh, known_uids, e, tmp) {
+        HASH_DEL(known_uids, e);
+        free(e);
+    }
+    known_uids = new_uids;
+    return EXIT_SUCCESS;
 }
 
 /*
@@ -273,7 +291,7 @@ static void known_uid_add(unsigned int uid) {
  * given UUID string. Returns the full path of the leaf directory
  * or NULL on error.
  */
-char *create_directory(char *basedir, char *uuidtext) {
+static char *cs2_create_directory(char *basedir, char *uuidtext) {
     struct stat st;
     char *dir;
 
@@ -288,6 +306,7 @@ char *create_directory(char *basedir, char *uuidtext) {
     if (stat(dir, &st) == -1) {
         if (mkdir(dir, 0775)) {
             fprintf(stderr, "%s: can't create %s\n", __func__, dir);
+            free(dir);
             return NULL;
         }
     }
@@ -296,6 +315,7 @@ char *create_directory(char *basedir, char *uuidtext) {
     asprintf(&dir, "%s/export/%s", basedir, uuidtext);
     if (mkdir(dir, 0775)) {
         fprintf(stderr, "%s: can't create %s\n", __func__, dir);
+        free(dir);
         return NULL;
     }
     return dir;
@@ -305,11 +325,9 @@ char *create_directory(char *basedir, char *uuidtext) {
  * Copy the contents of the file src to dst using a simple
  * buffered read/write loop. Returns EXIT_SUCCESS on success.
  */
-int copy_file(char *src, char *dst) {
+static int copy_file(char *src, char *dst) {
     char c[4096];
     FILE *fd_in, *fd_out;
-
-    // printf("copy file %s -> %s\n", src, dst);
 
     fd_in = fopen(src, "r");
     if (!fd_in) {
@@ -340,7 +358,7 @@ int copy_file(char *src, char *dst) {
  * Update the update_history table in the Z21 SQLite database
  * with the current timestamp and fixed version information.
  */
-int sql_update_history(sqlite3 *db) {
+static int sql_update_history(sqlite3 *db) {
     int ret;
     char *err_msg;
     char *time_st;
@@ -359,7 +377,7 @@ int sql_update_history(sqlite3 *db) {
 }
 
 /* internal helper: insert one loco and its functions */
-static int insert_one_loco(sqlite3 *db, struct z21_config_data_t *config_data, char *z21_dir, char *icon_dir, char *ip_s,
+static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
                            struct loco_data_t *l, int vehicle_index, int *func_index_ptr) {
     char *err_msg;
     int button, n, ret;
@@ -378,29 +396,36 @@ static int insert_one_loco(sqlite3 *db, struct z21_config_data_t *config_data, c
     asprintf(&picture, "%s.png", uuidtext);
     asprintf(&loco_icon_d, "%s/%s", z21_dir, picture);
 
-    if (config_data->icon_server) {
-        char *icon_s = calloc(strlen(l->icon ? l->icon : "leeres Gleis") * 3, 1);
+    if (cs2toz21_config.icon_server) {
+        char *icon_s = calloc(strlen(l->icon ? l->icon : "leeres Gleis") * 3 + 1, 1);
         if (!icon_s)
             return EXIT_FAILURE;
         url_encode((unsigned char *)(l->icon ? l->icon : "leeres Gleis"), icon_s);
-        asprintf(&loco_icon_s, "%s/%s.png", config_data->icon_server, icon_s);
+        asprintf(&loco_icon_s, "%s/%s.png", cs2toz21_config.icon_server, icon_s);
         get_url(loco_icon_s, NULL, loco_icon_d);
         free(icon_s);
     } else {
-        asprintf(&loco_icon_s, "%s/%s.png", icon_dir, l->icon ? l->icon : "leeres Gleis");
+        asprintf(&loco_icon_s, "%s/icons/%s.png", cs2toz21_config.config_dir, l->icon ? l->icon : "leeres Gleis");
         if (copy_file(loco_icon_s, loco_icon_d) == EXIT_FAILURE) {
             free(loco_icon_s);
-            asprintf(&loco_icon_s, "%s/leeres Gleis.png", icon_dir);
+            asprintf(&loco_icon_s, "%s/icons/leeres Gleis.png", cs2toz21_config.config_dir);
             copy_file(loco_icon_s, loco_icon_d);
         }
     }
 
     loco_address = loco_address_mapping(l->uid);
-    asprintf(&sql, "INSERT INTO vehicles VALUES(%d, '%s', '%s', 0, %d, %d, 1, %d, '', '', 0, '', '', '', '', '', '', '', '', '', '', '', "
+    sql = sqlite3_mprintf("INSERT INTO vehicles VALUES(%d, '%q', '%q', 0, %d, %d, 1, %d, '', '', 0, '', '', '', '', '', '', '', '', '', '', '', "
                    "0, '', 0, '%s', 0, 0, 0, 786, 0, 0, 1024, '', 0, 0);",
              vehicle_index, l->name, picture, l->tmax, loco_address, vehicle_index - 1, ip_s);
+    if (!sql) {
+        fprintf(stderr, "can't allocate locomotive SQL statement\n");
+        free(loco_icon_s);
+        free(loco_icon_d);
+        free(picture);
+        return EXIT_FAILURE;
+    }
     SQL_EXEC(sql);
-    free(sql);
+    sqlite3_free(sql);
     free(loco_icon_s);
     free(loco_icon_d);
     free(picture);
@@ -418,9 +443,8 @@ static int insert_one_loco(sqlite3 *db, struct z21_config_data_t *config_data, c
     return EXIT_SUCCESS;
 }
 
-/* insert a single locomotive into the SQLite DB and copy its icon */
 /* unified inserter: insert all locos or only new ones based on known_uids */
-int sql_insert_locos(sqlite3 *db, struct z21_config_data_t *config_data, char *z21_dir, char *icon_dir, char *ip_s, int only_new) {
+static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s, int only_new) {
     int veh_idx = 1, func_idx = 1;
     struct loco_data_t *l;
     for (l = loco_data; l != NULL; l = l->hh.next) {
@@ -428,23 +452,22 @@ int sql_insert_locos(sqlite3 *db, struct z21_config_data_t *config_data, char *z
             continue;
         if (only_new && known_uid_exists(l->uid))
             continue;
-        insert_one_loco(db, config_data, z21_dir, icon_dir, ip_s, l, veh_idx, &func_idx);
-        known_uid_add(l->uid);
+        if (sql_insert_one_loco(db, z21_dir, ip_s, l, veh_idx, &func_idx) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
         veh_idx++;
     }
     return EXIT_SUCCESS;
 }
 
 /* build Data.z21 for either all locos or only newly added UIDs. */
-int build_z21_package(int only_new) {
+int cs2toz21_build_package(int only_new) {
     int ret;
     sqlite3 *db;
     FILE *fp;
-    char *z21_dir, *sql_file, *icon_dir, *systemcmd;
+    char *z21_dir, *sql_file, *systemcmd;
     uuid_t local_uuid;
     char local_uuidtext[UUIDTEXTSIZE];
 
-    int known_count = HASH_COUNT(known_uids);
     int new_count = 0;
     if (only_new) {
         struct loco_data_t *l;
@@ -458,7 +481,7 @@ int build_z21_package(int only_new) {
 
     uuid_generate(local_uuid);
     uuid_unparse_upper(local_uuid, local_uuidtext);
-    z21_dir = create_directory("/tmp", local_uuidtext);
+    z21_dir = cs2_create_directory("/tmp", local_uuidtext);
     if (!z21_dir) {
         fprintf(stderr, "problems creating export directory\n");
         return EXIT_FAILURE;
@@ -468,10 +491,13 @@ int build_z21_package(int only_new) {
     fp = fopen(sql_file, "w");
     if (!fp) {
         fprintf(stderr, "Cannot open empty Z21 database file for writing: %s\n", sql_file);
+        free(z21_dir);
         return EXIT_FAILURE;
     }
     if (fwrite(Empty_Z21_sqlite, 1, sizeof Empty_Z21_sqlite, fp) != sizeof Empty_Z21_sqlite) {
         fprintf(stderr, "Cannot write Z21 empty database file: %s\n", sql_file);
+        fclose(fp);
+        free(z21_dir);
         return EXIT_FAILURE;
     }
     fclose(fp);
@@ -480,540 +506,209 @@ int build_z21_package(int only_new) {
     if (ret != SQLITE_OK) {
         fprintf(stderr, "Cannot open database: %s\n", sqlite3_errmsg(db));
         sqlite3_close(db);
+        free(sql_file);
+        free(z21_dir);
         return EXIT_FAILURE;
     }
-    sql_update_history(db);
-    asprintf(&icon_dir, "%s/icons", config_data.config_dir);
-
-    int insert_all = (!only_new) || (known_count == 0);
-    sql_insert_locos(db, &config_data, z21_dir, icon_dir, config_data.ip_address, insert_all ? 0 : 1);
-
+    if (sql_update_history(db) != EXIT_SUCCESS ||
+        sql_insert_locos(db, z21_dir, cs2toz21_config.ip_address, only_new) != EXIT_SUCCESS) {
+        sqlite3_close(db);
+        free(sql_file);
+        free(z21_dir);
+        return EXIT_FAILURE;
+    }
     sqlite3_close(db);
     free(sql_file);
-    if (config_data.config_server || config_data.icon_server)
-        curl_global_cleanup();
-    free(icon_dir);
 
-    /* choose zip name: full on initial/all import, incremental otherwise */
-    const char *zip_name = insert_all ? "Data.z21" : "Data.z21loco";
-    asprintf(&systemcmd, "cd /tmp; minizip -i -o %s export/%s/* 2>&1 > /dev/null", zip_name, local_uuidtext);
-    v_printf(config_data.verbose, "Zipping %s\n", systemcmd);
-    system(systemcmd);
+    const char *zip_name = only_new ? "Data.z21loco" : "Data.z21";
+    if (asprintf(&systemcmd, "cd /tmp && minizip -i -o %s.tmp export/%s/*", zip_name, local_uuidtext) < 0) {
+        fprintf(stderr, "can't allocate Z21 packaging command\n");
+        free(z21_dir);
+        return EXIT_FAILURE;
+    }
+    v_printf(cs2toz21_config.verbose, "Zipping %s\n", systemcmd);
+    ret = system(systemcmd);
     free(systemcmd);
-    asprintf(&systemcmd, "rm -rf /tmp/export/%s", local_uuidtext);
-    system(systemcmd);
-    free(systemcmd);
-
+    if (asprintf(&systemcmd, "rm -rf /tmp/export/%s", local_uuidtext) >= 0) {
+        int cleanup = system(systemcmd);
+        if (cleanup == -1 || !WIFEXITED(cleanup) || WEXITSTATUS(cleanup) != 0)
+            fprintf(stderr, "can't clean Z21 export directory %s\n", z21_dir);
+        free(systemcmd);
+    } else {
+        fprintf(stderr, "can't allocate Z21 cleanup command\n");
+    }
+    free(z21_dir);
+    if (ret == -1 || !WIFEXITED(ret) || WEXITSTATUS(ret) != 0) {
+        fprintf(stderr, "failed to create %s\n", zip_name);
+        return EXIT_FAILURE;
+    }
+    char tmp_path[128], final_path[128];
+    snprintf(tmp_path, sizeof tmp_path, "/tmp/%s.tmp", zip_name);
+    snprintf(final_path, sizeof final_path, "/tmp/%s", zip_name);
+    if (rename(tmp_path, final_path) != 0) {
+        fprintf(stderr, "can't publish %s: %s\n", final_path, strerror(errno));
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }
 
 /*
- * Forward declarations for IPC helper functions used below.
+ * Send a Z21 file (full or incremental) to all currently known subscribers.
  */
-static void ipc_poll_new_clients(void);
-static void ipc_send_file_to_all_clients(int which);
+void cs2toz21_send_to_all_clients(int which) {
+    struct subscriber_t *sub, *tmp;
+    const char *zip_name = (which == 0) ? "Data.z21" : "Data.z21loco";
+
+    pthread_mutex_lock(&lock);
+    HASH_ITER(hh, subscriber, sub, tmp) {
+        queue_transfer(&sub->client_addr, zip_name);
+    }
+    pthread_mutex_unlock(&lock);
+}
 
 /*
- * Helper: re-read loco file (local) and send incremental package if new UIDs appeared.
- * Returns number of new locos (>=0), or -1 on error.
+ * Called by z21emu when a new Z21 App client connects.
  */
-static int reload_and_send_if_new_file(const char *loco_file) {
-    delete_all_loco_data();
-    if (read_loco_data((char *)loco_file, CONFIG_FILE) < 0) {
-        fprintf(stderr, "can't re-read loco file: %s\n", strerror(errno));
+void cs2toz21_notify_new_client(struct sockaddr_in *client_addr) {
+    queue_transfer(client_addr, "Data.z21");
+}
+
+static int reload_locos(char *source, int type) {
+    struct loco_data_t *old = loco_data, *old_by_uid = loco_data_by_uid;
+    struct loco_data_t *fresh, *fresh_by_uid, *l, *previous;
+    int new_count = 0;
+
+    loco_data = NULL;
+    loco_data_by_uid = NULL;
+    if (read_loco_data(source, type) != EXIT_SUCCESS) {
+        delete_all_loco_data();
+        loco_data = old;
+        loco_data_by_uid = old_by_uid;
+        fprintf(stderr, "can't reload locomotive configuration\n");
         return EXIT_FAILURE;
     }
-    int new_count = 0;
-    struct loco_data_t *l;
-    for (l = loco_data; l != NULL; l = l->hh.next) {
+    fresh = loco_data;
+    fresh_by_uid = loco_data_by_uid;
+    for (l = fresh; l; l = l->hh.next) {
         if (l->uid && !known_uid_exists(l->uid))
             new_count++;
+        HASH_FIND(hha, old_by_uid, &l->uid, sizeof l->uid, previous);
+        if (previous) {
+            int i;
+            l->velocity = previous->velocity;
+            l->direction = previous->direction;
+            l->loco_func_summary = previous->loco_func_summary;
+            for (i = 0; i < MAX_LOCO_FUNCTIONS; i++)
+                l->function[i].value = previous->function[i].value;
+        }
     }
-    if (new_count > 0) {
-        build_z21_package(1); //build incremental for existing Z21-App, so only new locos are added
-        ipc_send_file_to_all_clients(1); // send incremental update to all currently connected clients
-    }
-    build_z21_package(0); //build all in case, new Z21-App gets connected and needs full configuration
-    return EXIT_SUCCESS;
-}
-
-/*
- * Helper: re-fetch config via URL and send incremental package if new UIDs appeared.
- * Returns number of new locos (>=0), or -1 on error.
- */
-static int reload_and_send_if_new_url(const char *config_url) {
-    char *config_buf = get_url((char *)config_url, NULL, NULL);
-    if (!config_buf) {
-        fprintf(stderr, "can't fetch config from %s: %s\n", config_url, strerror(errno));
-        return EXIT_FAILURE;
-    }
+    loco_data = old;
+    loco_data_by_uid = old_by_uid;
     delete_all_loco_data();
-    if (read_loco_data(config_buf, 0) < 0) {
-        fprintf(stderr, "can't parse loco data from URL\n");
-        free(config_buf);
+    loco_data = fresh;
+    loco_data_by_uid = fresh_by_uid;
+    z21_data.loco_number = HASH_COUNT(loco_data);
+
+    if ((new_count && cs2toz21_build_package(1) != EXIT_SUCCESS) ||
+        cs2toz21_build_package(0) != EXIT_SUCCESS ||
+        remember_current_uids() != EXIT_SUCCESS) {
+        fprintf(stderr, "can't update Z21 locomotive packages\n");
         return EXIT_FAILURE;
     }
-    free(config_buf);
-    int new_count = 0;
-    struct loco_data_t *l;
-    for (l = loco_data; l != NULL; l = l->hh.next) {
-        if (l->uid && !known_uid_exists(l->uid))
-            new_count++;
-    }
-    if (new_count > 0) {
-        build_z21_package(1); //build incremental for existing Z21-App, so only new locos are added
-        ipc_send_file_to_all_clients(1); // send incremental update to all currently connected clients
-    }
-    build_z21_package(0); //build all in case, new Z21-App gets connected and needs full configuration
+    if (new_count)
+        cs2toz21_send_to_all_clients(1);
     return EXIT_SUCCESS;
 }
 
-/*
- * File-mode: inotify watcher for local file changes only.
- */
-static void watch_file_inotify(const char *loco_file) {
-    char *dup1 = strdup(loco_file);
-    char *dup2 = strdup(loco_file);
-    if (!dup1 || !dup2) {
-        fprintf(stderr, "oom deriving path for inotify\n");
-        free(dup1);
-        free(dup2);
-        exit(EXIT_FAILURE);
+int cs2toz21_reload_url(const char *url) {
+    char *data = get_url((char *)url, NULL, NULL);
+    int result;
+    if (!data) {
+        fprintf(stderr, "can't fetch locomotive configuration from %s\n", url);
+        return EXIT_FAILURE;
     }
-    char *watch_dir = dirname(dup1);
-    char *watch_name = basename(dup2);
+    result = reload_locos(data, CONFIG_STRING);
+    free(data);
+    return result;
+}
 
-    int fd = inotify_init1(IN_NONBLOCK);
+int cs2toz21_watch_directory(const char *directory) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "inotify_init failed: %s\n", strerror(errno));
-        free(dup1);
-        free(dup2);
-        exit(EXIT_FAILURE);
+        return -1;
     }
-
-    int wd = inotify_add_watch(fd, watch_dir,
-                                IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
-                                IN_MODIFY | IN_ATTRIB | IN_DELETE);
-    if (wd < 0) {
-        fprintf(stderr, "inotify_add_watch failed for %s: %s\n", watch_dir, strerror(errno));
+    if (inotify_add_watch(fd, directory, IN_CLOSE_WRITE | IN_MOVED_TO |
+                          IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        fprintf(stderr, "can't watch %s: %s\n", directory, strerror(errno));
         close(fd);
-        free(dup1);
-        free(dup2);
-        exit(EXIT_FAILURE);
+        return -1;
     }
+    return fd;
+}
 
+int cs2toz21_process_file_events(int fd, const char *loco_file,
+                                 const char *magnet_file, int watch_magnets) {
     char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    for (;;) {
-        fd_set rfds;
-        int maxfd = fd;
-        int ret;
-
-        FD_ZERO(&rfds);
-        FD_SET(fd, &rfds);
-        if (ipc_sock >= 0) {
-            FD_SET(ipc_sock, &rfds);
-            if (ipc_sock > maxfd)
-                maxfd = ipc_sock;
-        }
-
-        /* Block, bis entweder eine Dateiänderung oder eine IPC-Nachricht anliegt */
-        ret = select(maxfd + 1, &rfds, NULL, NULL, NULL);
-        if (ret < 0) {
-            if (errno == EINTR)
-                continue;
-            fprintf(stderr, "select failed: %s\n", strerror(errno));
-            close(fd);
-            free(dup1);
-            free(dup2);
-            exit(EXIT_FAILURE);
-        }
-
-        /* IPC: neue Clients von z21emu */
-        if (ipc_sock >= 0 && FD_ISSET(ipc_sock, &rfds)) {
-            ipc_poll_new_clients();
-        }
-
-        /* inotify: Dateiänderungen lokomotive.cs2 */
-        if (FD_ISSET(fd, &rfds)) {
-            int len = read(fd, buf, sizeof buf);
-            if (len > 0) {
-                int i = 0;
-                while (i < len) {
-                    struct inotify_event *event = (struct inotify_event *)&buf[i];
-                    if (event->len > 0 && strcmp(event->name, watch_name) == 0) {
-                        if (event->mask & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_MODIFY | IN_ATTRIB | IN_DELETE)) {
-                            /* debounce wie bisher */
-                            usleep(200000);
-                            reload_and_send_if_new_file(loco_file);
-                        }
-                    }
-                    i += sizeof(struct inotify_event) + event->len;
-                }
+    int len, i, reload_loco = 0, reload_magnet = 0;
+    while ((len = read(fd, buf, sizeof buf)) > 0) {
+        for (i = 0; i < len;) {
+            struct inotify_event *event = (struct inotify_event *)&buf[i];
+            if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                fprintf(stderr, "configuration directory watch was removed\n");
+                return EXIT_FAILURE;
             }
+            if (event->mask & IN_Q_OVERFLOW) {
+                fprintf(stderr, "configuration watch overflow; reloading files\n");
+                reload_loco = reload_magnet = 1;
+            } else if (event->len && (event->mask & (IN_CLOSE_WRITE | IN_MOVED_TO))) {
+                if (strcmp(event->name, loco_name) == 0)
+                    reload_loco = 1;
+                if (strcmp(event->name, magnet_name) == 0)
+                    reload_magnet = 1;
+            }
+            i += sizeof *event + event->len;
         }
     }
-}
-
-/*
- * Network-mode: timer-based watcher that periodically fetches config via URL.
- */
-static void watch_network_timer(const char *config_url) {
-    for (;;) {
-        /* handle asynchronous IPC notifications about new clients */
-        ipc_poll_new_clients();
-
-        usleep(NET_POLL_INTERVAL_MS * 1000);
-        reload_and_send_if_new_url(config_url);
+    if (len < 0 && errno != EAGAIN) {
+        fprintf(stderr, "can't read configuration watch: %s\n", strerror(errno));
+        return EXIT_FAILURE;
     }
-}
-
-
-/*
- * Initialize IPC socket to z21emu and perform an initial HELLO/list exchange.
- * For every known client IP, send a full Data.z21 package.
- * Blocks and retries until z21emu answers.
- */
-static void ipc_init_and_sync(void) {
-    if (ipc_sock >= 0 && ipc_available)
-        return;
-
-    if (ipc_sock < 0) {
-        ipc_sock = socket(AF_INET, SOCK_DGRAM, 0);
-        if (ipc_sock < 0) {
-            fprintf(stderr, "can't create IPC UDP socket: %s\n", strerror(errno));
-            return;
-        }
-    }
-
-    memset(&ipc_server_addr, 0, sizeof ipc_server_addr);
-    ipc_server_addr.sin_family = AF_INET;
-    ipc_server_addr.sin_port = htons(Z21_IPC_PORT);
-    inet_aton("127.0.0.1", &ipc_server_addr.sin_addr);
-
-    v_printf(config_data.verbose, "Waiting for z21emu IPC on 127.0.0.1:%d ...\n", Z21_IPC_PORT);
-
-    while (!ipc_available) {
-        const char hello[] = "HELLO\n";
-        ssize_t s = sendto(ipc_sock, hello, sizeof hello - 1, 0,
-                           (struct sockaddr *)&ipc_server_addr, sizeof ipc_server_addr);
-        if (s < 0) {
-            fprintf(stderr, "IPC send HELLO failed: %s\n", strerror(errno));
-        }
-
-        /* wait for CLIENT/END responses */
-        for (;;) {
-            fd_set rfds;
-            struct timeval tv;
-            int ret;
-
-            FD_ZERO(&rfds);
-            FD_SET(ipc_sock, &rfds);
-            tv.tv_sec = 5;
-            tv.tv_usec = 0;
-
-            ret = select(ipc_sock + 1, &rfds, NULL, NULL, &tv);
-            if (ret < 0) {
-                if (errno == EINTR)
-                    continue;
-                fprintf(stderr, "IPC select error: %s\n", strerror(errno));
-                break;
-            } else if (ret == 0) {
-                /* timeout, retry HELLO */
-                break;
-            }
-
-            if (FD_ISSET(ipc_sock, &rfds)) {
-                char buf[128];
-                ssize_t n;
-                struct sockaddr_in src;
-                socklen_t slen = sizeof src;
-
-                n = recvfrom(ipc_sock, buf, sizeof buf - 1, 0,
-                             (struct sockaddr *)&src, &slen);
-                if (n <= 0)
-                    continue;
-                buf[n] = '\0';
-
-                if (!strncmp(buf, "CLIENT ", 7)) {
-                    char *ip = buf + 7;
-                    char *nl = strchr(ip, '\n');
-                    struct sockaddr_in client;
-                    if (nl)
-                        *nl = '\0';
-                    memset(&client, 0, sizeof client);
-                    client.sin_family = AF_INET;
-                    inet_aton(ip, &client.sin_addr);
-                    send_tcp_data(&client, "Data.z21");
-                } else if (!strncmp(buf, "END", 3)) {
-                    ipc_available = 1;
-                    v_printf(config_data.verbose, "IPC initial sync complete.\n");
-                    return;
-                } else if (!strncmp(buf, "NEW ", 4)) {
-                    /* treat NEW like CLIENT during initial sync */
-                    char *ip = buf + 4;
-                    char *nl = strchr(ip, '\n');
-                    struct sockaddr_in client;
-                    if (nl)
-                        *nl = '\0';
-                    memset(&client, 0, sizeof client);
-                    client.sin_family = AF_INET;
-                    inet_aton(ip, &client.sin_addr);
-                    send_tcp_data(&client, "Data.z21");
-                }
-            }
-        }
-
-        /* wait a bit before re-trying HELLO */
-        sleep(1);
-    }
-}
-
-/*
- * Non-blocking poll for IPC NEW notifications from z21emu.
- * For each "NEW <ip>" message, send a full Data.z21 package to that client.
- */
-static void ipc_poll_new_clients(void) {
-    if (ipc_sock < 0)
-        return;
-
-    for (;;) {
-        char buf[128];
-        ssize_t n;
-        struct sockaddr_in src;
-        socklen_t slen = sizeof src;
-
-        n = recvfrom(ipc_sock, buf, sizeof buf - 1, MSG_DONTWAIT,
-                     (struct sockaddr *)&src, &slen);
-        if (n <= 0)
-            break;
-        buf[n] = '\0';
-
-        if (!strncmp(buf, "NEW ", 4)) {
-            char *ip = buf + 4;
-            char *nl = strchr(ip, '\n');
-            struct sockaddr_in client;
-            if (nl)
-                *nl = '\0';
-            memset(&client, 0, sizeof client);
-            client.sin_family = AF_INET;
-            inet_aton(ip, &client.sin_addr);
-            send_tcp_data(&client, "Data.z21");
-        }
-    }
-}
-
-/*
- * Request the current list of clients from z21emu and send a Z21 file
- * (full or incremental) to each of them.
- */
-static void ipc_send_file_to_all_clients(int which) {
-    if (ipc_sock < 0)
-        return;
-
-    const char list_cmd[] = "LIST\n";
-    ssize_t s = sendto(ipc_sock, list_cmd, sizeof list_cmd - 1, 0,
-                       (struct sockaddr *)&ipc_server_addr, sizeof ipc_server_addr);
-    if (s < 0) {
-        fprintf(stderr, "IPC send LIST failed: %s\n", strerror(errno));
-        return;
-    }
-
-    for (;;) {
-        fd_set rfds;
-        struct timeval tv;
-        int ret;
-
-        FD_ZERO(&rfds);
-        FD_SET(ipc_sock, &rfds);
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-
-        ret = select(ipc_sock + 1, &rfds, NULL, NULL, &tv);
-        if (ret < 0) {
-            if (errno == EINTR)
-                continue;
-            fprintf(stderr, "IPC select error during LIST: %s\n", strerror(errno));
-            break;
-        } else if (ret == 0) {
-            /* timeout */
-            break;
-        }
-
-        if (FD_ISSET(ipc_sock, &rfds)) {
-            char buf[128];
-            ssize_t n;
-            struct sockaddr_in src;
-            socklen_t slen = sizeof src;
-
-            n = recvfrom(ipc_sock, buf, sizeof buf - 1, 0,
-                         (struct sockaddr *)&src, &slen);
-            if (n <= 0)
-                continue;
-            buf[n] = '\0';
-
-            if (!strncmp(buf, "CLIENT ", 7)) {
-                char *ip = buf + 7;
-                char *nl = strchr(ip, '\n');
-                struct sockaddr_in client;
-                const char *zip_name = (which == 0) ? "Data.z21" : "Data.z21loco";
-                if (nl)
-                    *nl = '\0';
-                memset(&client, 0, sizeof client);
-                client.sin_family = AF_INET;
-                inet_aton(ip, &client.sin_addr);
-                send_tcp_data(&client, zip_name);
-            } else if (!strncmp(buf, "END", 3)) {
-                break;
-            } else if (!strncmp(buf, "NEW ", 4)) {
-                /* handle asynchronous NEW while we are waiting */
-                char *ip = buf + 4;
-                char *nl = strchr(ip, '\n');
-                struct sockaddr_in client;
-                if (nl)
-                    *nl = '\0';
-                memset(&client, 0, sizeof client);
-                client.sin_family = AF_INET;
-                inet_aton(ip, &client.sin_addr);
-                send_tcp_data(&client, "Data.z21");
-            }
-        }
-    }
-}
-
-/*
- * Program entry point: parse command line options, load the CS2
- * loco configuration, build the initial Z21 package and then
- * watch for configuration changes (file or HTTP) while serving
- * updates to all connected Z21 App clients via z21emu IPC.
- */
-int main(int argc, char **argv) {
-    char *config_file, *loco_file, *interface_list;
-    int opt;
-
-    memset(&config_data, 0, sizeof config_data);
-    config_data.config_dir = strdup("/www");
-    interface_list = strdup(INTERFACE_LIST);
-
-    while ((opt = getopt(argc, argv, "a:c:i:p:s:f:vh?")) != -1) {
-        switch (opt) {
-        case 'a':
-            config_data.auto_timeout = atoi(optarg);
-            break;
-        case 'c':
-            if (strnlen(optarg, MAXLINE) < MAXLINE) {
-                free(config_data.config_dir);
-                config_data.config_dir = strndup(optarg, MAXLINE - 1);
-            } else {
-                fprintf(stderr, "config file dir to long\n");
-                exit(EXIT_FAILURE);
-            }
-            break;
-        case 'i':
-            if (strnlen(optarg, MAXLINE) < MAXLINE) {
-                free(interface_list);
-                interface_list = strndup(optarg, MAXLINE - 1);
-            } else {
-                fprintf(stderr, "interface list to long\n");
-                exit(EXIT_FAILURE);
-            }
-            break;
-        case 'p':
-            if (strnlen(optarg, MAXLINE) < MAXLINE) {
-                config_data.icon_server = strndup(optarg, MAXLINE - 1);
-            } else {
-                fprintf(stderr, "server address to long\n");
-                exit(EXIT_FAILURE);
-            }
-            break;
-        case 's':
-            if (strnlen(optarg, MAXLINE) < MAXLINE) {
-                config_data.config_server = strndup(optarg, MAXLINE - 1);
-            } else {
-                fprintf(stderr, "server address to long\n");
-                exit(EXIT_FAILURE);
-            }
-            break;
-        case 'f':
-            file_poll_interval_ms = atoi(optarg);
-            if (file_poll_interval_ms < 100)
-                file_poll_interval_ms = 100;
-            break;
-        case 'v':
-            config_data.verbose = 1;
-            break;
-        case 'h':
-        case '?':
-            print_usage(basename(argv[0]));
-            exit(EXIT_SUCCESS);
-            break;
-        }
-    }
-
-    /* we try to find the CS2 IP */
-    if (config_data.auto_timeout) {
-        /* find the broadcast address */
-        char *broadcast_ip;
-        if (!(broadcast_ip = find_first_ip(interface_list, BROADCAST_IP))) {
-            fprintf(stderr, "can't find a valid broadcast IP on list: %s\n", interface_list);
-            exit(EXIT_FAILURE);
-        }
-        /* we have found the CS2 IP so let's use network config */
-        config_data.cs2_ip = find_cs2(broadcast_ip, config_data.auto_timeout);
-        if (config_data.cs2_ip.s_addr) {
-            config_data.ip_address = inet_ntoa(config_data.cs2_ip);
-            asprintf(&config_data.config_server, "http://%s/config/lokomotive.cs2", config_data.ip_address);
-            asprintf(&config_data.icon_server, "http://%s/icons", config_data.ip_address);
-            v_printf(config_data.verbose, "guessed CS2 IP address %s\n", config_data.ip_address);
+    if (reload_loco && loco_file && reload_locos((char *)loco_file, CONFIG_FILE) != EXIT_SUCCESS)
+        fprintf(stderr, "locomotive configuration update failed\n");
+    if (watch_magnets && reload_magnet) {
+        struct magnet_data_t *old = magnet_data, *fresh;
+        magnet_data = NULL;
+        if (read_magnet_data((char *)magnet_file, CONFIG_FILE) != EXIT_SUCCESS) {
+            delete_all_magnet_data();
+            magnet_data = old;
+            fprintf(stderr, "magnet configuration update failed\n");
         } else {
-            fprintf(stderr, "can't find CS2 on interfaces: %s\n", interface_list);
-            exit(EXIT_FAILURE);
+            fresh = magnet_data;
+            magnet_data = old;
+            delete_all_magnet_data();
+            magnet_data = fresh;
+            z21_data.magnet_number = HASH_COUNT(magnet_data);
         }
-    }
-
-    /* find the IP address for the database */
-    if (!(config_data.ip_address = find_first_ip(interface_list, 0)))
-        config_data.ip_address = strdup("127.0.0.1");
-
-    if (config_data.config_server || config_data.icon_server)
-        curl_global_init(0);
-
-    /* try to read the lokomotive.cs via http ... */
-    if (config_data.config_server) {
-        v_printf(config_data.verbose, "using network for config file\n");
-        config_file = get_url(config_data.config_server, NULL, NULL);
-        if (config_file) {
-            read_loco_data(config_file, 0);
-        } else {
-            fprintf(stderr, "can't read loco file: %s\n", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        free(config_file);
-        /* ... otherwise use file & watch for changes */
-    } else {
-        if (asprintf(&loco_file, "%s/config/%s", config_data.config_dir, loco_name) < 0) {
-            fprintf(stderr, "can't alloc buffer for loco_name: %s\n", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        v_printf(config_data.verbose, "loco_file: >%s<\n", loco_file);
-        read_loco_data(loco_file, CONFIG_FILE);
-    }
-
-    if (!HASH_COUNT(loco_data)) {
-        fprintf(stderr, "no locos found !\n");
-        exit(EXIT_FAILURE);
-    }
-    v_printf(config_data.verbose, "\nlocos in CS2 File: %u\n", HASH_COUNT(loco_data));
-
-    /* initial build & send: create full package and push it to all
-     * currently connected Z21 App clients via z21emu IPC */
-    build_z21_package(0);
-    ipc_init_and_sync();
-    
-    /* Start watcher modes: file (-c) uses inotify; network (-s or autodetected) uses timer. */
-    if (!config_data.config_server) {
-        watch_file_inotify(loco_file);
-    } else {
-        watch_network_timer(config_data.config_server);
     }
     return EXIT_SUCCESS;
+}
+
+int cs2toz21_initialize(void) {
+    pthread_t thread;
+    int err;
+    if (cs2toz21_build_package(0) != EXIT_SUCCESS ||
+        remember_current_uids() != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    err = pthread_create(&thread, NULL, transfer_worker, NULL);
+    if (err) {
+        fprintf(stderr, "can't start Z21 transfer worker: %s\n", strerror(err));
+        return EXIT_FAILURE;
+    }
+    pthread_detach(thread);
+    return EXIT_SUCCESS;
+}
+
+void cs2toz21_set_config(const struct z21_config_data_t *cfg) {
+    cs2toz21_config = *cfg;
 }
