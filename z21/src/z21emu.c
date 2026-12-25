@@ -110,6 +110,7 @@ void print_usage(char *prg) {
     fprintf(stderr, "   Version 2.3\n\n");
     fprintf(stderr, "         -a <time_out>       try to find gateway for <time_out> seconds\n");
     fprintf(stderr, "         -c <config_dir>     set the config directory - default %s\n", config_dir);
+    fprintf(stderr, "         -b <icons_dir>      directory containing locomotive images\n");
     fprintf(stderr, "         -p <port>           primary UDP port for the server - default %d\n", PRIMARY_UDP_PORT);
     fprintf(stderr, "         -s <port>           secondary UDP port for the server - default %d\n", SECONDARY_UDP_PORT);
     fprintf(stderr, "         -g <gateway addr>   gateway IP\n");
@@ -1066,6 +1067,13 @@ int main(int argc, char **argv) {
 	switch (opt) {
 	case 'a':
 	    config_data.auto_timeout = atoi(optarg);
+	    break;
+	case 'b':
+	    if (!*optarg) {
+		fprintf(stderr, "locomotive image directory must not be empty\n");
+		exit(EXIT_FAILURE);
+	    }
+	    config_data.icons_dir = optarg;
 	    break;
 	case 'c':
 	    if (strnlen(optarg, MAXLINE) < MAXLINE) {

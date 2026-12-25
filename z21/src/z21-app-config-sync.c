@@ -386,6 +386,9 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
     char uuidtext[UUIDTEXTSIZE];
     char *picture;
     char *loco_icon_s, *loco_icon_d;
+    const char *icons_dir = z21_app_config.icons_dir ?
+                            z21_app_config.icons_dir : z21_app_config.config_dir;
+    const char *icons_suffix = z21_app_config.icons_dir ? "" : "/icons";
     uint16_t loco_address;
 
     uuid_generate(uuid);
@@ -393,10 +396,21 @@ static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
     asprintf(&picture, "%s.png", uuidtext);
     asprintf(&loco_icon_d, "%s/%s", z21_dir, picture);
 
-    asprintf(&loco_icon_s, "%s/icons/%s.png", z21_app_config.config_dir, l->icon ? l->icon : "leeres Gleis");
+    if (asprintf(&loco_icon_s, "%s%s/%s.png", icons_dir, icons_suffix,
+                 l->icon ? l->icon : "leeres Gleis") < 0) {
+        fprintf(stderr, "can't allocate locomotive image path: %s\n", strerror(errno));
+        free(loco_icon_d);
+        free(picture);
+        return EXIT_FAILURE;
+    }
     if (copy_file(loco_icon_s, loco_icon_d) == EXIT_FAILURE) {
         free(loco_icon_s);
-        asprintf(&loco_icon_s, "%s/icons/leeres Gleis.png", z21_app_config.config_dir);
+        if (asprintf(&loco_icon_s, "%s%s/leeres Gleis.png", icons_dir, icons_suffix) < 0) {
+            fprintf(stderr, "can't allocate default locomotive image path: %s\n", strerror(errno));
+            free(loco_icon_d);
+            free(picture);
+            return EXIT_FAILURE;
+        }
         copy_file(loco_icon_s, loco_icon_d);
     }
 
