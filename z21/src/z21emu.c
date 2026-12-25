@@ -82,29 +82,6 @@ static char *TCP_FORMATS_STRG	= "->TCP*   CANID 0x%06X   [%d]";
 char cs2addr[32] = "127.0.0.1";
 char config_dir[MAXLINE] = "/www/config/";
 
-static unsigned char MS_POWER_ON[]		= { 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
-static unsigned char MS_POWER_OFF[]		= { 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-static unsigned char MS_LOCO_DRIVE[]		= { 0x00, 0x08, 0x03, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char MS_LOCO_DIRECTION[]	= { 0x00, 0x0A, 0x03, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char MS_LOCO_FUNCTION[]		= { 0x00, 0x0C, 0x03, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char MS_TURNOUT[]		= { 0x00, 0x16, 0x03, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-static unsigned char XPN_GET_CODE_RESPONSE[]      = { 0x05, 0x00, 0x18, 0x00, 0x00 };
-static unsigned char XPN_SERIAL_NUMBER_RESPONSE[] = { 0x08, 0x00, 0x10, 0x00, 0x4D, 0xC1, 0x02, 0x00 };
-static unsigned char XPN_HWINFO_RESPONSE[]        = { 0x0C, 0x00, 0x1A, 0x00, 0x01, 0x02, 0x00, 0x00, 0x48, 0x01, 0x00, 0x00 };
-static unsigned char XPN_X_STATUS_CHANGED[]       = { 0x08, 0x00, 0x40, 0x00, 0x62, 0x22, 0x00, 0x40 };
-static unsigned char XPN_X_BC_TRACK_POWER_OFF[]   = { 0x07, 0x00, 0x40, 0x00, 0x61, 0x00, 0x61 };
-static unsigned char XPN_X_BC_TRACK_POWER_ON[]    = { 0x07, 0x00, 0x40, 0x00, 0x61, 0x01, 0x60 };
-static unsigned char XPN_X_BC_STOPPED[]           = { 0x06, 0x00, 0x40, 0x00, 0x81, 0x81 };
-static unsigned char XPN_X_LOCO_INFO[]            = { 0x0E, 0x00, 0x40, 0x00, 0xEF, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char XPN_X_TURNOUT_INFO[]         = { 0x09, 0x00, 0x40, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char XPN_X_Z21_FIRMWARE_VERSION[] = { 0x09, 0x00, 0x40, 0x00, 0xF3, 0x0A, 0x01, 0x48, 0xCA };
-static unsigned char XPN_X_STORE1[]               = { 0x0E, 0x00, 0x12, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
-static unsigned char XPN_X_STORE2[]               = { 0x14, 0x00, 0x16, 0x00, 0x19, 0x06, 0x07, 0x01, 0x05, 0x14,
-						      0x88, 0x13, 0x10, 0x27, 0x32, 0x00, 0x50, 0x46, 0x20, 0x4e };
-static unsigned char XPN_X_VERSION[]              = { 0x09, 0x00, 0x40, 0x00, 0x63, 0x21, 0x03, 0x00, 0x41 };
-
 void print_usage(char *prg) {
     fprintf(stderr, "\nUsage: %s -c config_dir -p <port> -s <port>\n", prg);
     fprintf(stderr, "   Version 2.3\n\n");
@@ -174,17 +151,18 @@ static int send_z21_clients(unsigned char *udpframe, char *format, char *vchar) 
     return (EXIT_SUCCESS);
 }
 
-int send_xpn(unsigned char *data, char *vchar) {
-    unsigned char udpxpn[64];
+int send_xpn(uint16_t header, const uint8_t *data, size_t size, char *vchar) {
+    unsigned char udpxpn[Z21_MAX_FRAME_SIZE];
     char *format;
-    int length;
+    size_t length = Z21_HEADER_SIZE + size;
 
-    length = le16(data);
-    if (length > 64) {
-	fprintf(stderr, "Xpn length to long: %d\n", length);
-	return (EXIT_FAILURE);
-    }
-    memcpy(udpxpn, data, length);
+    assert(length < sizeof udpxpn);
+    memcpy(&udpxpn[Z21_HEADER_SIZE], data, size);
+    if (header == LAN_X_HEADER)
+	udpxpn[length++] = xor(&udpxpn[Z21_HEADER_SIZE], size);
+    to_le16(&udpxpn[0], length);
+    to_le16(&udpxpn[2], header);
+
     format = UDP_DST_STRG;
     pthread_mutex_lock(&lock);
     if (z21_data.source == XPN_LAN_SOURCE) {
@@ -219,7 +197,7 @@ int send_tcp_frame(unsigned char *frame, char *format, int verbose) {
     return (EXIT_SUCCESS);
 }
 
-int send_can(unsigned char *data, int verbose) {
+int send_can(const unsigned char *data, int verbose) {
     unsigned char frame[16];
 
     memcpy(frame, data, 13);
@@ -228,66 +206,43 @@ int send_can(unsigned char *data, int verbose) {
 }
 
 int send_xpn_loco_info(uint16_t uid, int verbose) {
-    uint8_t direction;
-    unsigned char xpnframe[32];
-    unsigned int comp_func;
-    uint16_t loco_id, speed;
-    char *vchar;
+    uint16_t loco_id = loco_address_mapping(uid);
+    unsigned int functions = loco_get_func_summary(uid);
+    unsigned int speed = loco_get_speed(uid);
+    uint8_t forward = loco_get_direction(uid) == 1;
+    /* TODO: convert according to the speed steps of the loco */
+    uint8_t step = (speed > 0 && speed < 16) ? 2 : (speed >> 3) & 0xFF;
+    const uint8_t data[] = {
+	LAN_X_LOCO_INFO,
+	Z21_BE16(loco_id),
+	Z21_LOCO_STEPS_128,	/* TODO */
+	forward << 7 | step,
+	(functions & 1) << 4 | ((functions >> 1) & 0x0F),	/* F0, F4-F1 */
+	(functions >> 5) & 0xFF,				/* F12-F5 */
+	(functions >> 13) & 0xFF,				/* F20-F13 */
+	(functions >> 21) & 0xFF				/* F28-F21 */
+    };
+    char *vchar = NULL;
 
-    vchar = NULL;
-    memcpy(xpnframe, XPN_X_LOCO_INFO, sizeof XPN_X_LOCO_INFO);
-    loco_id = loco_address_mapping(uid);
-    comp_func = loco_get_func_summary(uid);
-    speed = loco_get_speed(uid);
-
-    xpnframe[5] = loco_id >> 8;
-    xpnframe[6] = loco_id & 0xff;
-    xpnframe[7] = 4;		/* TODO */
-    if ((speed > 0) && (speed < 16))
-	xpnframe[8] = 2;
-    else
-	xpnframe[8] = (loco_get_speed(uid) >> 3) & 0xff;	/*TODO */
-    direction = loco_get_direction(uid);
-    if (direction != 1)
-	direction = 0;
-    xpnframe[8] |= direction << 7;
-    xpnframe[9]  = ((comp_func & 1) << 4) | ((comp_func >> 1) & 0x0F);
-    xpnframe[10] = (comp_func >>  5) & 0xFF;
-    xpnframe[11] = (comp_func >> 13) & 0xFF;
-    xpnframe[12] = (comp_func >> 21) & 0xFF;
-    xpnframe[13] = xor(&xpnframe[4], 8);
     z21_data.bcf = 0x00000001;
     vas_printf(verbose, &vchar, "LAN_X_LOCO_INFO LOC ID 0x%04X\n", loco_id);
-    send_xpn(xpnframe, vchar);
+    send_xpn(LAN_X_HEADER, data, sizeof data, vchar);
     check_free(vchar);
-
     return (EXIT_SUCCESS);
 }
 
 int send_xpn_loco_name(uint16_t loco_id, char *loco_name, uint8_t index, uint8_t n, int verbose) {
-    unsigned char xpnframe[32];
-    size_t length;
-    char *vchar;
-    uint16_t xpn_loco_id;
+    size_t length = strnlen(loco_name, Z21_LOCO_NAME_LENGTH);
+    uint16_t xpn_loco_id = loco_address_mapping(loco_id);
+    uint8_t data[6 + Z21_LOCO_NAME_LENGTH] = {
+	LAN_X_LOCO_NAME + length, LAN_X_LOCO_NAME_DB0, Z21_BE16(xpn_loco_id), index, n
+    };
+    char *vchar = NULL;
 
-    vchar = NULL;
-    memset(xpnframe, 0, sizeof xpnframe);
-    length = strnlen(loco_name, 10);
-
-    xpnframe[0] = (length + 11) & 0xff;
-    xpnframe[2] = 0x40;
-    xpnframe[4] = (length + 0xe5) & 0xff;
-    xpnframe[5] = 0xf1;
-    xpn_loco_id = loco_address_mapping(loco_id);
-    xpnframe[6] = xpn_loco_id >> 8;
-    xpnframe[7] = xpn_loco_id & 0xff;
-    xpnframe[8] = index;
-    xpnframe[9] = n;
-    memcpy(&xpnframe[10], loco_name, length);
-    xpnframe[length + 10] = xor(&xpnframe[4], length + 6);
+    memcpy(&data[6], loco_name, length);
     z21_data.bcf = 0x00000000;
     vas_printf(verbose, &vchar, " LAN_LOCO 0x%04X %s\n", loco_id, loco_name);
-    send_xpn(xpnframe, vchar);
+    send_xpn(LAN_X_HEADER, data, 6 + length, vchar);
     check_free(vchar);
     return (EXIT_SUCCESS);
 }
@@ -313,59 +268,38 @@ int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
 }
 
 int send_xpn_turnout_info(uint16_t FAdr, uint8_t zz, char *vchar) {
-    unsigned char xpnframe[32];
+    const uint8_t data[] = { LAN_X_TURNOUT_INFO, Z21_BE16(FAdr), zz };
 
-    memcpy(xpnframe, XPN_X_TURNOUT_INFO, sizeof XPN_X_TURNOUT_INFO);
-    xpnframe[5] = FAdr >> 8;
-    xpnframe[6] = FAdr & 0xff;
-    xpnframe[7] = zz;
-
-    xpnframe[8] = xor(&xpnframe[4], 4);
     z21_data.bcf = 0x00000001;
-    send_xpn(xpnframe, vchar);
-
+    send_xpn(LAN_X_HEADER, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
 
 int send_xpn_lcn_detector(uint16_t id, uint8_t state, char *vchar) {
-    unsigned char xpnframe[16];
-
-    memset(xpnframe, 0, sizeof xpnframe);
-    xpnframe[0] = 0x08;
-    xpnframe[2] = 0xA4;
-    xpnframe[4] = 0x01;		/* Type */
-    xpnframe[5] = id & 0xFF;
-    xpnframe[6] = (id >> 8);
-    xpnframe[7] = state;
+    const uint8_t data[] = { Z21_DETECTOR_TYPE_OCCUPANCY, Z21_LE16(id), state };
 
     z21_data.bcf = 0x00000008;
-    send_xpn(xpnframe, vchar);
+    send_xpn(LAN_LOCONET_DETECTOR, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
 
 int send_xpn_system_info(char *vchar) {
-    /* TODO */
-    unsigned char xpnframe[32];
-
-    memset(xpnframe, 0, sizeof xpnframe);
-    xpnframe[0] = 0x14;
-    xpnframe[2] = 0x84;
-    
-	xpnframe[4] = 200; /* MainCurrent */
-    xpnframe[6] = 10; /* ProgCurrent */
-    xpnframe[8] = 150; /* FilteredMainCurrent */
-    xpnframe[10] = 20; /* Temperature */
-    xpnframe[12] = 0x50; /* SupplyVoltage */
-	xpnframe[13] = 0x46; /* SupplyVoltage */
-    xpnframe[14] = 0x50; /* VCCVoltage */
-	xpnframe[15] = 0x46; /* VCCVoltage */
-    xpnframe[16] = 0x00; /* CentralState */
-    xpnframe[17] = 0x00; /* CentralStateEx */
-	xpnframe[18] = 0x00; /* reserved */
-	xpnframe[19] = 0x77; /* Capabilities */
+    /* TODO: report measured values instead of these placeholders */
+    static const uint8_t data[] = {
+	Z21_LE16(200),		/* MainCurrent mA */
+	Z21_LE16(10),		/* ProgCurrent mA */
+	Z21_LE16(150),		/* FilteredMainCurrent mA */
+	Z21_LE16(20),		/* Temperature C */
+	Z21_LE16(18000),	/* SupplyVoltage mV */
+	Z21_LE16(18000),	/* VCCVoltage mV */
+	0x00,			/* CentralState */
+	0x00,			/* CentralStateEx */
+	0x00,			/* reserved */
+	0x77			/* Capabilities */
+    };
 
     z21_data.bcf = 0x00000000;
-    send_xpn(xpnframe, vchar);
+    send_xpn(LAN_SYSTEMSTATE_DATACHANGED, data, sizeof data, vchar);
     return (EXIT_SUCCESS);
 }
 
@@ -445,7 +379,6 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
 				   size_t length, int verbose) {
     uint8_t activate, db0, tport, turnout, value, xheader, zz;
     uint16_t loco_id, FAdr;
-    unsigned char xpnframe[32];
     char *vchar;
 
     vchar = NULL;
@@ -454,22 +387,27 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
     case 0x21:
 	db0 = udpframe[5];
 	switch (db0) {
-	case LAN_X_GET_VERSION:
+	case LAN_X_GET_VERSION: {
+	    static const uint8_t version[] = {
+		LAN_X_VERSION, LAN_X_VERSION_DB0, Z21_XBUS_VERSION, Z21_COMMAND_STATION_ID
+	    };
 	    v_printf(verbose, "LAN_X_GET_VERSION\n");
 	    z21_data->bcf = 0x00000000;
-	    memcpy(xpnframe, XPN_X_VERSION, sizeof XPN_X_VERSION);
 	    vas_printf(verbose, &vchar, "LAN_X_VERSION\n");
-	    send_xpn(xpnframe, vchar);
+	    send_xpn(LAN_X_HEADER, version, sizeof version, vchar);
 	    break;
-	case LAN_X_GET_STATUS:
+	}
+	case LAN_X_GET_STATUS: {
+	    const uint8_t status[] = {
+		LAN_X_STATUS_CHANGED, LAN_X_STATUS_CHANGED_DB0,
+		z21_data->power ? 0x00 : Z21_CS_TRACK_VOLTAGE_OFF
+	    };
 	    v_printf(verbose, "LAN_X_GET_STATUS\n");
-	    memcpy(xpnframe, XPN_X_STATUS_CHANGED, sizeof XPN_X_STATUS_CHANGED);
-	    xpnframe[6] = z21_data->power ? 0x00 : 0x02;
-	    xpnframe[7] = xor(&xpnframe[4], 3);
 	    z21_data->bcf = 0x00000000;
 	    vas_printf(verbose, &vchar, "LAN_X_STATUS_CHANGED\n");
-	    send_xpn(xpnframe, vchar);
+	    send_xpn(LAN_X_HEADER, status, sizeof status, vchar);
 	    break;
+	}
 	case LAN_X_SET_TRACK_POWER_ON:
 	    v_printf(verbose, "LAN_X_SET_TRACK_POWER_ON\n");
 	    z21_data->power = 1;
@@ -550,22 +488,27 @@ static int check_data_lan_x_header(struct z21_data_t *z21_data, unsigned char *u
     case LAN_X_CV_READ:
 	v_printf(verbose, "LAN_X_CV_READ CV %u *TODO*\n", be16(&udpframe[6]));
 	break;
-    case LAN_X_GET_FIRMWARE_VERSION:
+    case LAN_X_GET_FIRMWARE_VERSION: {
+	static const uint8_t firmware[] = {
+	    LAN_X_FIRMWARE_VERSION, LAN_X_FIRMWARE_VERSION_DB0, Z21_BE16(Z21_FIRMWARE_VERSION)
+	};
 	v_printf(verbose, "LAN_X_GET_FIRMWARE_VERSION\n");
 	z21_data->bcf = 0x00000000;
-	vas_printf(verbose, &vchar, "LAN_X_FIRMWARE_VERSION %u.%u%u\n", XPN_X_Z21_FIRMWARE_VERSION[6],
-		   XPN_X_Z21_FIRMWARE_VERSION[7] >> 4, XPN_X_Z21_FIRMWARE_VERSION[7] & 0xF);
-	send_xpn(XPN_X_Z21_FIRMWARE_VERSION, vchar);
+	vas_printf(verbose, &vchar, "LAN_X_FIRMWARE_VERSION %x.%02x\n",
+		   Z21_FIRMWARE_VERSION >> 8, Z21_FIRMWARE_VERSION & 0xFF);
+	send_xpn(LAN_X_HEADER, firmware, sizeof firmware, vchar);
 	break;
-    case LAN_X_SET_STOP:
+    }
+    case LAN_X_SET_STOP: {
+	static const uint8_t stopped[] = { LAN_X_BC_STOPPED };
 	v_printf(verbose, "LAN_X_SET_STOP\n");
 	z21_data->power = 0;
 	send_can(MS_POWER_OFF, verbose);
 	v_printf(verbose, "\n");
-	memcpy(xpnframe, XPN_X_BC_STOPPED, sizeof XPN_X_BC_STOPPED);
 	vas_printf(verbose, &vchar, "LAN_X_BC_STOPPED\n");
-	send_xpn(xpnframe, vchar);
+	send_xpn(LAN_X_HEADER, stopped, sizeof stopped, vchar);
 	break;
+    }
     default:
 	v_printf(verbose, "\n");
 	break;
@@ -602,8 +545,8 @@ static int validate_xpn(const unsigned char *data, size_t actual_len) {
 	case LAN_GET_HWINFO:
 	case LAN_LOGOFF:
 	case LAN_SYSTEMSTATE_GETDATA:
-	case 0x12:
-	case 0x16:
+	case LAN_GET_STORE1:
+	case LAN_GET_STORE2:
 	    maximum = 4;
 	    break;
 	case LAN_GET_LOCOMODE:
@@ -684,25 +627,31 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
 	switch (header) {
 	case LAN_GET_SERIAL_NUMBER:
 	    if (length == 4) {
+		static const uint8_t serial[] = { Z21_LE32(Z21_SERIAL_NUMBER) };
 		v_printf(verbose, "LAN_GET_SERIAL_NUMBER\n");
 		z21_data->bcf = 0x00000000;
-		vas_printf(verbose, &vchar, "LAN_SERIAL_NUMBER 0x%08X\n", le32(&XPN_SERIAL_NUMBER_RESPONSE[4]));
-		send_xpn(XPN_SERIAL_NUMBER_RESPONSE, vchar);
+		vas_printf(verbose, &vchar, "LAN_SERIAL_NUMBER 0x%08X\n", Z21_SERIAL_NUMBER);
+		send_xpn(LAN_GET_SERIAL_NUMBER, serial, sizeof serial, vchar);
 	    }
 	    break;
-	case LAN_GET_CODE:
+	case LAN_GET_CODE: {
+	    static const uint8_t code[] = { Z21_CODE_NO_LOCK };
 	    z21_data->bcf = 0x00000000;
 	    v_printf(verbose, "LAN_GET_CODE\n");
 	    vas_printf(verbose, &vchar, "LAN_GET_CODE_RESPONSE\n");
-	    send_xpn(XPN_GET_CODE_RESPONSE, vchar);
+	    send_xpn(LAN_GET_CODE, code, sizeof code, vchar);
 	    break;
+	}
 	case LAN_GET_HWINFO:
 	    if (length == 4) {
+		static const uint8_t hwinfo[] = {
+		    Z21_LE32(Z21_HW_TYPE), Z21_LE32(Z21_FIRMWARE_VERSION)
+		};
 		v_printf(verbose, "LAN_GET_HWINFO\n");
 		z21_data->bcf = 0x00000000;
-		vas_printf(verbose, &vchar, "LAN HWINFO 0x%04X %u.%u%u\n", le32(&XPN_HWINFO_RESPONSE[4]),
-			   XPN_HWINFO_RESPONSE[9], XPN_HWINFO_RESPONSE[8] >> 4, XPN_HWINFO_RESPONSE[8] & 0xF);
-		send_xpn(XPN_HWINFO_RESPONSE, vchar);
+		vas_printf(verbose, &vchar, "LAN HWINFO 0x%04X %x.%02x\n", Z21_HW_TYPE,
+			   Z21_FIRMWARE_VERSION >> 8, Z21_FIRMWARE_VERSION & 0xFF);
+		send_xpn(LAN_GET_HWINFO, hwinfo, sizeof hwinfo, vchar);
 	    }
 	    break;
 	case LAN_LOGOFF:
@@ -725,21 +674,23 @@ static int check_data_xpn(struct z21_data_t *z21_data, size_t udplength, int ver
 	    vas_printf(verbose, &vchar, " LAN_SYSTEMSTATE_DATACHANGED\n");
 	    send_xpn_system_info(vchar);
 	    break;
-	case 0x12:
+	case LAN_GET_STORE1:
 	    if (length == 0x04) {
+		static const uint8_t store1[] = Z21_STORE1_DATA;
 		vas_printf(verbose, &vchar, "LAN_GET_STORE1?\n");
 		z21_data->bcf = 0x00000000;
-		send_xpn(XPN_X_STORE1, vchar);
+		send_xpn(LAN_GET_STORE1, store1, sizeof store1, vchar);
 	    }
 	    break;
-	case 0x16:
+	case LAN_GET_STORE2:
 	    if (length == 0x04) {
+		static const uint8_t store2[] = Z21_STORE2_DATA;
 		vas_printf(verbose, &vchar, "LAN_GET_STORE2?\n");
 		z21_data->bcf = 0x00000000;
-		send_xpn(XPN_X_STORE2, vchar);
+		send_xpn(LAN_GET_STORE2, store2, sizeof store2, vchar);
 	    }
 	    break;
-	case 0x84:
+	case LAN_SYSTEMSTATE_DATACHANGED:
 	    /* ignore self sent data */
 	    break;
 	case LAN_LOCONET_DETECTOR:
@@ -789,26 +740,30 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
     switch ((be32(data) & 0x00FF0000UL) >> 16) {
     case 0x01:
 	switch (data[9]) {
-	case 0x00:
+	case 0x00: {
+	    static const uint8_t power_off[] = { LAN_X_BC_TRACK_POWER, LAN_X_BC_TRACK_POWER_OFF_DB0 };
 	    if (uid)
 		v_printf(verbose, "System: UID 0x%08X Stop\n", uid);
 	    else
 		v_printf(verbose, "System: alle Stop\n");
 	    z21_data->bcf = 0x00000001;
-	    vas_printf(verbose, &vchar, "XPN_X_BC_TRACK_POWER_OFF\n");
-	    send_xpn(XPN_X_BC_TRACK_POWER_OFF, vchar);
+	    vas_printf(verbose, &vchar, "LAN_X_BC_TRACK_POWER_OFF\n");
+	    send_xpn(LAN_X_HEADER, power_off, sizeof power_off, vchar);
 	    z21_data->power = 0;
 	    break;
-	case 0x01:
+	}
+	case 0x01: {
+	    static const uint8_t power_on[] = { LAN_X_BC_TRACK_POWER, LAN_X_BC_TRACK_POWER_ON_DB0 };
 	    if (uid)
 		v_printf(verbose, "System: UID 0x%08X Go\n", uid);
 	    else
 		v_printf(verbose, "System: alle Go\n");
 	    z21_data->bcf = 0x00000001;
-	    vas_printf(verbose, &vchar, "XPN_X_BC_TRACK_POWER_ON\n");
-	    send_xpn(XPN_X_BC_TRACK_POWER_ON, vchar);
+	    vas_printf(verbose, &vchar, "LAN_X_BC_TRACK_POWER_ON\n");
+	    send_xpn(LAN_X_HEADER, power_on, sizeof power_on, vchar);
 	    z21_data->power = 1;
 	    break;
+	}
 	/* emergency stop */
 	case 0x03:
 	    if (uid) {

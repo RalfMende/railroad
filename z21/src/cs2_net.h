@@ -10,7 +10,16 @@
 #ifndef _CS2_NET_H_
 #define _CS2_NET_H_
 
+#include <netinet/in.h>
+
 #define MAXLINE       		256
+
+extern const unsigned char MS_POWER_ON[13];
+extern const unsigned char MS_POWER_OFF[13];
+extern const unsigned char MS_LOCO_DRIVE[13];
+extern const unsigned char MS_LOCO_DIRECTION[13];
+extern const unsigned char MS_LOCO_FUNCTION[13];
+extern const unsigned char MS_TURNOUT[13];
 
 struct in_addr find_cs2(char *broadcast_ip, int retries);
 

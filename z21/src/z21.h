@@ -141,6 +141,49 @@ struct z21_config_data_t {
 #define LAN_X_DCC_WRITE_REGISTER	0x23
 
 /**************************************************************/
+/* Z21 frame: DataLen (LE16), Header (LE16), Data.
+ * X-BUS frames (LAN_X_HEADER) end with an XOR byte over Data.
+ */
+#define Z21_HEADER_SIZE			4
+#define Z21_MAX_FRAME_SIZE		64
+
+/* initializers for multi byte fields */
+#define Z21_LE16(v)			((v) & 0xFF), (((v) >> 8) & 0xFF)
+#define Z21_BE16(v)			(((v) >> 8) & 0xFF), ((v) & 0xFF)
+#define Z21_LE32(v)			Z21_LE16(v), Z21_LE16((v) >> 16)
+
+/* identity reported to the clients */
+#define Z21_SERIAL_NUMBER		0x0002C14D
+#define Z21_HW_TYPE			0x00000201	/* black Z21 (2013) */
+#define Z21_FIRMWARE_VERSION		0x0148		/* BCD: 1.48 */
+#define Z21_XBUS_VERSION		0x03
+#define Z21_COMMAND_STATION_ID		0x00
+#define Z21_CODE_NO_LOCK		0x00
+
+/* replies: X-Header and DB0 */
+#define LAN_X_VERSION			0x63
+#define LAN_X_VERSION_DB0		0x21
+#define LAN_X_STATUS_CHANGED_DB0	0x22
+#define LAN_X_FIRMWARE_VERSION		0xF3
+#define LAN_X_FIRMWARE_VERSION_DB0	0x0A
+#define LAN_X_LOCO_NAME			0xE5		/* plus name length */
+#define LAN_X_LOCO_NAME_DB0		0xF1
+#define LAN_X_BC_TRACK_POWER_OFF_DB0	0x00
+#define LAN_X_BC_TRACK_POWER_ON_DB0	0x01
+
+#define Z21_LOCO_NAME_LENGTH		10
+#define Z21_LOCO_STEPS_128		0x04
+#define Z21_CS_TRACK_VOLTAGE_OFF	0x02
+#define Z21_DETECTOR_TYPE_OCCUPANCY	0x01
+
+/* undocumented requests of the Z21 app and their fixed replies */
+#define LAN_GET_STORE1			0x12
+#define LAN_GET_STORE2			0x16
+#define Z21_STORE1_DATA { 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 }
+#define Z21_STORE2_DATA { 0x19, 0x06, 0x07, 0x01, 0x05, 0x14, 0x88, 0x13, \
+			  0x10, 0x27, 0x32, 0x00, 0x50, 0x46, 0x20, 0x4E }
+
+/**************************************************************/
 /* Z21 BC Flags */
 #define BIT(x)			(1<<x)
 #define Z21bcNone		0
