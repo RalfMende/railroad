@@ -77,7 +77,6 @@ static char *CAN_SRC_STRG	= "->CAN    CANID 0x%06X   [%d]";
 
 #define MAXLINE		256
 #define INTERFACE_LIST "wlan0,br-lan,br0"
-#define WLM_DELAY	180000
 #define SUBCRIBER_TIMEOUT	60E6	/* clients communicate at least once a minute */
 #define DEFAULT_CS2_SEARCH_TIMEOUT 10
 #define CAN_TCP_FRAME_SIZE	CAN_TX_FRAME_SIZE
@@ -214,42 +213,6 @@ int send_xpn_loco_info(uint16_t uid, int verbose) {
     send_xpn(LAN_X_HEADER, data, sizeof data, vchar);
     check_free(vchar);
     return (EXIT_SUCCESS);
-}
-
-int send_xpn_loco_name(uint16_t loco_id, const char *loco_name, uint8_t index, uint8_t n, int verbose) {
-    size_t length = strnlen(loco_name, Z21_LOCO_NAME_LENGTH);
-    uint16_t xpn_loco_id = loco_address_mapping(loco_id);
-    uint8_t data[6 + Z21_LOCO_NAME_LENGTH] = {
-	LAN_X_LOCO_NAME + length, LAN_X_LOCO_NAME_DB0, Z21_BE16(xpn_loco_id), index, n
-    };
-    char *vchar = NULL;
-
-    memcpy(&data[6], loco_name, length);
-    z21_data.bcf = 0x00000000;
-    vas_printf(verbose, &vchar, " LAN_LOCO 0x%04X %s\n", loco_id, loco_name);
-    send_xpn(LAN_X_HEADER, data, 6 + length, vchar);
-    check_free(vchar);
-    return (EXIT_SUCCESS);
-}
-
-int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
-    struct config_loco_iter iter;
-    const struct config_loco_entry *l;
-    int result, i = 0;
-
-    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
-	return EXIT_FAILURE;
-    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
-	send_xpn_loco_name(l->uid, l->name, i, z21_data->loco_number, verbose);
-	v_printf(verbose, "\n");
-	usec_sleep(WLM_DELAY);
-	send_xpn_loco_name(l->uid, l->name, i, z21_data->loco_number, verbose);
-	v_printf(verbose, "\n");
-	usec_sleep(WLM_DELAY);
-	i++;
-    }
-    config_loco_iter_close(&iter);
-    return result < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 int send_xpn_turnout_info(uint16_t FAdr, uint8_t zz, char *vchar) {
@@ -880,15 +843,6 @@ int check_data_can(struct z21_data_t *z21_data, uint8_t * data, int verbose) {
 	v_printf(verbose, "\n");
 	send_xpn_loco_info(uid, verbose);
 	break;
-    /* Lokinfo (Loco ID 0x0001 & F2 Trigger */
-    case 0x0C:
-	if ((uid == 0x01) && (data[9] == 2)) {
-	    v_printf(verbose, "Send Loco names\n");
-	    send_xpn_locos(z21_data, verbose);
-	} else {
-	    v_printf(verbose, "\n");
-	}
-	break;
     /* loc functions */
     case 0x0D:
 	function = data[9];
@@ -1334,8 +1288,6 @@ int main(int argc, char **argv) {
 
     load_magnets(magnet_file);
     v_printf(z21_data.foreground, "magnet data: %u\n", z21_data.magnet_number);
-
-    /* send_xpn_locos(&z21_data, z21_data.foreground); */
 
     if (can_tx_start(using_can_interface ? z21_data.sc : z21_data.st, using_can_interface) != EXIT_SUCCESS)
 	exit(EXIT_FAILURE);
