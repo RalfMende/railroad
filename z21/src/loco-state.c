@@ -26,6 +26,66 @@ struct loco_state *loco_state_get_or_create(unsigned int uid) {
     return state;
 }
 
+uint8_t loco_get_direction(unsigned int uid) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    return state ? state->direction : 0;
+}
+
+int loco_save_direction(unsigned int uid, uint8_t direction) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    if (!state)
+        return EXIT_FAILURE;
+    state->direction = direction;
+    return EXIT_SUCCESS;
+}
+
+uint8_t loco_get_function(unsigned int uid, uint8_t function) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    function &= MAX_LOCO_FUNCTIONS - 1;
+    return state ? state->values[function] : 0;
+}
+
+unsigned int loco_get_func_summary(unsigned int uid) {
+    struct loco_state *state = loco_state_find(uid);
+    return state ? state->functions : 0;
+}
+
+int loco_save_function(unsigned int uid, uint8_t function, uint8_t value) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    function &= MAX_LOCO_FUNCTIONS - 1;
+    if (!state)
+        return EXIT_FAILURE;
+    if (value)
+        state->functions |= 1u << function;
+    else
+        state->functions &= ~(1u << function);
+    state->values[function] = value;
+    return EXIT_SUCCESS;
+}
+
+int loco_toggle_function(unsigned int uid, uint8_t function) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    function &= MAX_LOCO_FUNCTIONS - 1;
+    if (!state)
+        return EXIT_FAILURE;
+    state->functions ^= 1u << function;
+    state->values[function] ^= 1;
+    return EXIT_SUCCESS;
+}
+
+unsigned int loco_get_speed(unsigned int uid) {
+    struct loco_state *state = loco_state_find(uid);
+    return state ? state->velocity : 0;
+}
+
+int loco_save_speed(unsigned int uid, unsigned int speed) {
+    struct loco_state *state = loco_state_get_or_create(uid);
+    if (!state)
+        return EXIT_FAILURE;
+    state->velocity = speed;
+    return EXIT_SUCCESS;
+}
+
 int loco_state_stage(struct loco_state **staged, const struct loco_state *initial) {
     struct loco_state *state;
     HASH_FIND(hh, *staged, &initial->uid, sizeof initial->uid, state);

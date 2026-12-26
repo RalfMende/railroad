@@ -37,7 +37,6 @@
 #include "cs2_net.h"
 #include "can-tx.h"
 #include "net.h"
-#include "cs2-data-functions.h"
 #include "read-cs2-config.h"
 #include "z21-clients.h"
 #include "uthash.h"
@@ -344,10 +343,25 @@ int send_can_loco_drive(uint16_t loco_id, uint8_t direction, uint8_t step, uint8
     return (EXIT_SUCCESS);
 }
 
+static int get_magnet_can_offset(unsigned int id, unsigned int *offset) {
+    enum config_protocol protocol;
+    int found;
+    id = id << 1;
+    found = config_magnet_protocol(id, &protocol);
+    if (found < 0)
+	return EXIT_FAILURE;
+    if (found && protocol == CONFIG_PROTOCOL_MFX) {
+	fprintf(stderr, "mfx magnet protocol is not supported for ID %u\n", id);
+	return EXIT_FAILURE;
+    }
+    *offset = found && protocol == CONFIG_PROTOCOL_MM ? 0x3000 : 0x3800;
+    return EXIT_SUCCESS;
+}
+
 int send_can_turnout(uint16_t id, uint8_t port, uint8_t activate, int verbose) {
     unsigned char udpframe[13];
     uint16_t new_id;
-    unsigned int magnet_type;
+    unsigned int magnet_offset;
 
     memcpy(udpframe, MS_TURNOUT, 13);
     if (z21_data.turnout_type == 1)
@@ -355,9 +369,9 @@ int send_can_turnout(uint16_t id, uint8_t port, uint8_t activate, int verbose) {
     else if (z21_data.turnout_type == 2)
 	new_id = id + 0x3800;
     else {
-	if (get_magnet_type(id + 1, &magnet_type) != EXIT_SUCCESS)
+	if (get_magnet_can_offset(id + 1, &magnet_offset) != EXIT_SUCCESS)
 	    return EXIT_FAILURE;
-	new_id = id + magnet_type;
+	new_id = id + magnet_offset;
     }
     udpframe[7] = new_id >> 8;
     udpframe[8] = new_id & 0xFF;
@@ -950,6 +964,18 @@ void *z21_periodic_tasks(void *ptr) {
 	pthread_mutex_unlock(&lock);
 	usec_sleep(1E6);
     }
+}
+
+static void print_locos_by_uid(void) {
+    struct config_loco_iter iter;
+    const struct loco_data_t *l;
+    int result;
+    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
+	return;
+    while ((result = config_loco_iter_next(&iter, &l)) > 0) {
+	printf("0x%08X %s\n", l->uid, l->name);
+    }
+    config_loco_iter_close(&iter);
 }
 
 static char *z21_app_default_config_dir(void) {
