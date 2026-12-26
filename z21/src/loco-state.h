@@ -3,7 +3,10 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include "cs2-config.h"
+#include "uthash.h"
+
+/* must be power of 2 */
+#define MAX_LOCO_FUNCTIONS	32
 
 struct loco_state {
     unsigned int uid;

@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -28,17 +29,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "uthash.h"
-#include <sqlite3.h>
 #include <uuid/uuid.h>
 
 #include "z21-app-config-sync.h"
 #include "net.h"
-#include "read-cs2-config.h"
+#include "config-db.h"
 #include "z21-clients.h"
 #include "utils.h"
 #include "z21.h"
-#include "Empty_Z21_sqlite.h"
 
 #define Z21PORT 5728
 
@@ -47,23 +45,8 @@
 /* module-local copy of the config */
 static struct z21_config_data_t z21_app_config;
 
-#define SQL_EXEC(SQL)                                    \
-    do {                                                 \
-        ret = sqlite3_exec(db, (SQL), 0, 0, &err_msg);   \
-        if (ret != SQLITE_OK) {                          \
-            fprintf(stderr, "SQL error: %s\n", err_msg); \
-            sqlite3_free(err_msg);                       \
-            return EXIT_FAILURE;                         \
-        }                                                \
-    } while (0)
-
-struct known_uid_t {
-    unsigned int uid;
-    uint64_t generation;
-    UT_hash_handle hh;
-};
-static struct known_uid_t *known_uids = NULL;
-static uint64_t uid_revision;
+/* locomotive list revision contained in the last full package */
+static uint64_t package_revision;
 
 struct transfer {
     struct sockaddr_in client;
@@ -71,14 +54,6 @@ struct transfer {
     const char *name;
     uint64_t revision;
 };
-
-static void free_uids(struct known_uid_t **uids) {
-    struct known_uid_t *entry, *next;
-    HASH_ITER(hh, *uids, entry, next) {
-        HASH_DEL(*uids, entry);
-        free(entry);
-    }
-}
 
 static int send_all(int fd, const void *data, size_t length) {
     const char *p = data;
@@ -238,46 +213,6 @@ static int queue_transfer(const struct sockaddr_in *client, const char *name,
     return EXIT_SUCCESS;
 }
 
-static int remember_current_uids(void) {
-    struct known_uid_t *new_uids = NULL, *e, *old;
-    struct config_loco_iter iter;
-    const struct loco_data_t *l;
-    int next;
-    if (uid_revision == UINT64_MAX) {
-        fprintf(stderr, "Z21 configuration revision overflow\n");
-        return EXIT_FAILURE;
-    }
-    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
-        return EXIT_FAILURE;
-    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
-        if (!l->uid)
-            continue;
-        HASH_FIND(hh, new_uids, &l->uid, sizeof l->uid, e);
-        if (e)
-            continue;
-        e = calloc(1, sizeof *e);
-        if (!e) {
-            fprintf(stderr, "can't record locomotive UID: %s\n", strerror(errno));
-            next = -1;
-            break;
-        }
-        e->uid = l->uid;
-        HASH_FIND(hh, known_uids, &l->uid, sizeof l->uid, old);
-        /* Re-added UIDs need a new generation even if a client saw them before. */
-        e->generation = old ? old->generation : uid_revision + 1;
-        HASH_ADD(hh, new_uids, uid, sizeof e->uid, e);
-    }
-    config_loco_iter_close(&iter);
-    if (next < 0) {
-        free_uids(&new_uids);
-        return EXIT_FAILURE;
-    }
-    free_uids(&known_uids);
-    known_uids = new_uids;
-    uid_revision++;
-    return EXIT_SUCCESS;
-}
-
 /*
  * Create the export directory hierarchy below basedir using the
  * given UUID string. Returns the full path of the leaf directory
@@ -346,127 +281,53 @@ static int copy_file(char *src, char *dst) {
     return EXIT_SUCCESS;
 }
 
-/*
- * Update the update_history table in the Z21 SQLite database
- * with the current timestamp and fixed version information.
- */
-static int sql_update_history(sqlite3 *db) {
-    int ret;
-    char *err_msg;
-    char *time_st;
-    time_t t = time(NULL);
-    struct tm tm = *localtime(&t);
-
-    char *sql = "DELETE FROM update_history;";
-    SQL_EXEC(sql);
-    asprintf(&time_st, "INSERT INTO update_history VALUES(1, \'ios\', \'%02d.%02d.%02d, %02d:%02d:%02d Mitteleuropäische Normalzeit\', \'1.4.7\', 1000, 100);",
-             tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    SQL_EXEC(time_st);
-    free(time_st);
-    sql = "PRAGMA user_version = 15";
-    SQL_EXEC(sql);
-    return EXIT_SUCCESS;
-}
-
-/* internal helper: insert one loco and its functions */
-static int sql_insert_one_loco(sqlite3 *db, char *z21_dir, char *ip_s,
-                           const struct loco_data_t *l, int vehicle_index, int *func_index_ptr) {
-    char *err_msg;
-    int button, n, ret;
-    char *sql;
-    const char *z21_fstring;
+/* Copies the image of a locomotive into the export directory under a new name. */
+static char *copy_loco_image(const char *image, void *context) {
+    const char *z21_dir = context;
     uuid_t uuid;
     char uuidtext[UUIDTEXTSIZE];
-    char *picture;
-    char *loco_icon_s, *loco_icon_d;
+    char *picture = NULL;
+    char *loco_icon_s = NULL, *loco_icon_d = NULL;
     const char *icons_dir = z21_app_config.icons_dir ?
                             z21_app_config.icons_dir : z21_app_config.config_dir;
     const char *icons_suffix = z21_app_config.icons_dir ? "" : "/icons";
-    uint16_t loco_address;
 
     uuid_generate(uuid);
     uuid_unparse_upper(uuid, uuidtext);
-    asprintf(&picture, "%s.png", uuidtext);
-    asprintf(&loco_icon_d, "%s/%s", z21_dir, picture);
-
+    if (asprintf(&picture, "%s.png", uuidtext) < 0) {
+        picture = NULL;
+        goto error;
+    }
+    if (asprintf(&loco_icon_d, "%s/%s", z21_dir, picture) < 0) {
+        loco_icon_d = NULL;
+        goto error;
+    }
     if (asprintf(&loco_icon_s, "%s%s/%s.png", icons_dir, icons_suffix,
-                 l->icon ? l->icon : "leeres Gleis") < 0) {
-        fprintf(stderr, "can't allocate locomotive image path: %s\n", strerror(errno));
-        free(loco_icon_d);
-        free(picture);
-        return EXIT_FAILURE;
+                 image ? image : "leeres Gleis") < 0) {
+        loco_icon_s = NULL;
+        goto error;
     }
     if (copy_file(loco_icon_s, loco_icon_d) == EXIT_FAILURE) {
         free(loco_icon_s);
         if (asprintf(&loco_icon_s, "%s%s/leeres Gleis.png", icons_dir, icons_suffix) < 0) {
-            fprintf(stderr, "can't allocate default locomotive image path: %s\n", strerror(errno));
-            free(loco_icon_d);
-            free(picture);
-            return EXIT_FAILURE;
+            loco_icon_s = NULL;
+            goto error;
         }
         copy_file(loco_icon_s, loco_icon_d);
     }
-
-    loco_address = loco_address_mapping(l->uid);
-    sql = sqlite3_mprintf("INSERT INTO vehicles VALUES(%d, '%q', '%q', 0, %d, %d, 1, %d, '', '', 0, '', '', '', '', '', '', '', '', '', '', '', "
-                   "0, '', 0, '%s', 0, 0, 0, 786, 0, 0, 1024, '', 0, 0);",
-             vehicle_index, l->name, picture, l->tmax, loco_address, vehicle_index - 1, ip_s);
-    if (!sql) {
-        fprintf(stderr, "can't allocate locomotive SQL statement\n");
-        free(loco_icon_s);
-        free(loco_icon_d);
-        free(picture);
-        return EXIT_FAILURE;
-    }
-    SQL_EXEC(sql);
-    sqlite3_free(sql);
+    free(loco_icon_s);
+    free(loco_icon_d);
+    return picture;
+error:
+    fprintf(stderr, "can't allocate locomotive image path: %s\n", strerror(errno));
     free(loco_icon_s);
     free(loco_icon_d);
     free(picture);
-    for (n = 0; n < 32; n++) {
-        if (l->function[n].type) {
-            z21_fstring = config_function_image(l->function[n].type);
-            button = l->function[n].duration ? 2 : 0;
-            asprintf(&sql, "INSERT INTO functions VALUES( %d, %d, %d, '', %d.0, %d, \"%s\", %d, %d, %d);",
-                     *func_index_ptr, vehicle_index, button, l->function[n].duration, n, z21_fstring, n, 1, 0);
-            SQL_EXEC(sql);
-            free(sql);
-            (*func_index_ptr)++;
-        }
-    }
-    return EXIT_SUCCESS;
-}
-
-static int sql_insert_locos(sqlite3 *db, char *z21_dir, char *ip_s,
-                            uint64_t since_revision) {
-    int next, veh_idx = 1, func_idx = 1;
-    struct config_loco_iter iter;
-    const struct loco_data_t *l;
-    if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
-        return EXIT_FAILURE;
-    while ((next = config_loco_iter_next(&iter, &l)) > 0) {
-        if (l->uid == 0)
-            continue;
-        if (since_revision) {
-            struct known_uid_t *entry;
-            HASH_FIND(hh, known_uids, &l->uid, sizeof l->uid, entry);
-            if (!entry || entry->generation <= since_revision)
-                continue;
-        }
-        if (sql_insert_one_loco(db, z21_dir, ip_s, l, veh_idx, &func_idx) != EXIT_SUCCESS) {
-            next = -1;
-            break;
-        }
-        veh_idx++;
-    }
-    config_loco_iter_close(&iter);
-    return next < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+    return NULL;
 }
 
 static int z21_app_build_package(uint64_t since_revision) {
     int ret;
-    sqlite3 *db;
-    FILE *fp;
     char *z21_dir, *sql_file, *systemcmd;
     uuid_t local_uuid;
     char local_uuidtext[UUIDTEXTSIZE];
@@ -479,39 +340,18 @@ static int z21_app_build_package(uint64_t since_revision) {
         return EXIT_FAILURE;
     }
 
-    asprintf(&sql_file, "%s/Loco.sqlite", z21_dir);
-    fp = fopen(sql_file, "w");
-    if (!fp) {
-        fprintf(stderr, "Cannot open empty Z21 database file for writing: %s\n", sql_file);
+    if (asprintf(&sql_file, "%s/Loco.sqlite", z21_dir) < 0) {
+        fprintf(stderr, "can't allocate Z21 database path\n");
         free(z21_dir);
         return EXIT_FAILURE;
     }
-    if (fwrite(Empty_Z21_sqlite, 1, sizeof Empty_Z21_sqlite, fp) != sizeof Empty_Z21_sqlite) {
-        fprintf(stderr, "Cannot write Z21 empty database file: %s\n", sql_file);
-        fclose(fp);
-        free(z21_dir);
-        return EXIT_FAILURE;
-    }
-    fclose(fp);
-
-    ret = sqlite3_open(sql_file, &db);
-    if (ret != SQLITE_OK) {
-        fprintf(stderr, "Cannot open database: %s\n", sqlite3_errmsg(db));
-        sqlite3_close(db);
-        free(sql_file);
-        free(z21_dir);
-        return EXIT_FAILURE;
-    }
-    if (sql_update_history(db) != EXIT_SUCCESS ||
-        sql_insert_locos(db, z21_dir, z21_app_config.ip_address, since_revision) != EXIT_SUCCESS) {
-        sqlite3_close(db);
-        free(sql_file);
-        free(z21_dir);
-        return EXIT_FAILURE;
-    }
-    sqlite3_close(db);
+    ret = config_db_export(sql_file, since_revision, z21_app_config.ip_address,
+                           copy_loco_image, z21_dir);
     free(sql_file);
-
+    if (ret != EXIT_SUCCESS) {
+        free(z21_dir);
+        return EXIT_FAILURE;
+    }
     const char *zip_name = since_revision ? "Data.z21loco" : "Data.z21";
     if (asprintf(&systemcmd, "cd /tmp && minizip -i -o %s.tmp export/%s/*", zip_name, local_uuidtext) < 0) {
         fprintf(stderr, "can't allocate Z21 packaging command\n");
@@ -546,21 +386,14 @@ static int z21_app_build_package(uint64_t since_revision) {
 
 void z21_app_config_sync_client(uint32_t ip) {
     struct sockaddr_in client = {0};
-    struct known_uid_t *entry, *next;
-    uint64_t previous, revision = uid_revision;
-    int has_new = 0;
+    uint64_t previous, revision = package_revision;
 
     if (!subscriber_begin_sync(ip, revision, &previous))
         return;
     if (previous) {
-        HASH_ITER(hh, known_uids, entry, next) {
-            if (entry->generation > previous) {
-                has_new = 1;
-                break;
-            }
-        }
-        if (!has_new) {
-            subscriber_finish_sync(ip, revision, SYNC_DONE);
+        int added = config_db_has_added(previous);
+        if (added <= 0) {
+            subscriber_finish_sync(ip, revision, added < 0 ? SYNC_FAILED : SYNC_DONE);
             return;
         }
     }
@@ -575,11 +408,11 @@ void z21_app_config_sync_client(uint32_t ip) {
 }
 
 int z21_app_config_sync_update(void) {
-    if (z21_app_build_package(0) != EXIT_SUCCESS ||
-        remember_current_uids() != EXIT_SUCCESS) {
+    if (z21_app_build_package(0) != EXIT_SUCCESS) {
         fprintf(stderr, "can't update Z21 locomotive packages\n");
         return EXIT_FAILURE;
     }
+    package_revision = config_db_revision();
     return EXIT_SUCCESS;
 }
 

@@ -1,7 +1,15 @@
+/*
+ * The locomotive list, kept in RAM in the database schema of the Z21 app.
+ * The app export is a copy of this database.
+ */
+
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "config-db.h"
@@ -9,21 +17,24 @@
 #include "fmapping-cs2-icons.h"
 #include "loco-address.h"
 
-struct magnet_config {
-    unsigned int id;
-    enum config_protocol protocol;
-    UT_hash_handle hh;
-};
+/* data missing in the app schema; a backup does not copy temporary tables */
+#define CREATE_CS2_TABLE \
+    "CREATE TEMP TABLE cs2_vehicle(vehicle_id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, " \
+    "protocol INTEGER NOT NULL, added_revision INTEGER NOT NULL)"
 
-struct loco_config {
-    sqlite3_int64 id;
-    enum config_protocol protocol;
-    UT_hash_handle hh;
+/* locomotives of an export; the app can't use UID 0 */
+#define EXPORTED_IDS \
+    "SELECT vehicle_id FROM temp.cs2_vehicle WHERE uid<>0 AND added_revision>?"
+
+struct previous_loco {
+    unsigned int uid;
+    char *name;
+    sqlite3_int64 added_revision;
+    int matched;
 };
 
 static sqlite3 *database;
-static struct magnet_config *magnet_configs;
-static struct loco_config *loco_configs;
+static uint64_t revision;
 
 static int report_error(const char *operation) {
     fprintf(stderr, "configuration database %s: %s\n", operation,
@@ -42,10 +53,29 @@ static int exec_sql(const char *sql) {
     return EXIT_SUCCESS;
 }
 
+static int prepare(sqlite3_stmt **stmt, const char *sql) {
+    if (sqlite3_prepare_v2(database, sql, -1, stmt, NULL) != SQLITE_OK)
+        return report_error("prepare");
+    return EXIT_SUCCESS;
+}
+
+/* Runs a prepared modification and makes the statement reusable. */
+static int step_done(sqlite3_stmt *stmt) {
+    int result = EXIT_SUCCESS;
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        result = report_error("write");
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    return result;
+}
+
+static int bind_text(sqlite3_stmt *stmt, int index, const char *value) {
+    return sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT);
+}
+
 static void close_database(void) {
     if (database) {
-        int rc = sqlite3_close(database);
-        if (rc != SQLITE_OK)
+        if (sqlite3_close(database) != SQLITE_OK)
             report_error("close");
         else
             database = NULL;
@@ -104,7 +134,7 @@ int config_db_init(void) {
         report_error("finish schema backup");
         goto cleanup;
     }
-    result = EXIT_SUCCESS;
+    result = exec_sql(CREATE_CS2_TABLE);
 cleanup:
     if (backup)
         sqlite3_backup_finish(backup);
@@ -123,424 +153,394 @@ cleanup:
     return result;
 }
 
-static void free_magnets(struct magnet_config **head) {
-    struct magnet_config *m, *next;
-    HASH_ITER(hh, *head, m, next) {
-        HASH_DEL(*head, m);
-        free(m);
-    }
-}
-
-static void free_locos(struct loco_config **head) {
-    struct loco_config *l, *next;
-    HASH_ITER(hh, *head, l, next) {
-        HASH_DEL(*head, l);
-        free(l);
-    }
-}
-
 void config_db_close(void) {
-    free_magnets(&magnet_configs);
-    free_locos(&loco_configs);
     close_database();
 }
 
-static int prepare(sqlite3_stmt **stmt, const char *sql) {
-    if (sqlite3_prepare_v2(database, sql, -1, stmt, NULL) != SQLITE_OK)
-        return report_error("prepare");
-    return EXIT_SUCCESS;
-}
-
-static int bind_text(sqlite3_stmt *stmt, int index, const char *value) {
-    return sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT);
-}
-
-const char *config_function_image(unsigned int type) {
+static const char *function_image(unsigned int type) {
     return type < sizeof cs2_icon_mapping / sizeof cs2_icon_mapping[0] &&
            cs2_icon_mapping[type] ? cs2_icon_mapping[type] : "none";
 }
 
-enum config_protocol config_protocol_from_cs2(const char *type) {
-    if (type) {
-        if (strcmp(type, "dcc") == 0)
-            return CONFIG_PROTOCOL_DCC;
-        if (strcmp(type, "mfx") == 0)
-            return CONFIG_PROTOCOL_MFX;
-        if (strcmp(type, "mm") == 0 || strcmp(type, "mm2") == 0 ||
-            strcmp(type, "mm2_prg") == 0 || strcmp(type, "mm2_dil") == 0 ||
-            strcmp(type, "mm2_dil8") == 0 || strcmp(type, "mmm2_lok") == 0)
-            return CONFIG_PROTOCOL_MM;
-    }
-    return CONFIG_PROTOCOL_UNKNOWN;
+static void free_previous(struct previous_loco *previous, size_t count) {
+    while (count)
+        free(previous[--count].name);
+    free(previous);
 }
 
-static struct loco_config *find_loco_uid(struct loco_config *head, unsigned int uid) {
-    struct loco_config *entry, *next;
-    HASH_ITER(hh, head, entry, next) {
-        if ((uint32_t)entry->id == uid)
-            return entry;
+static int read_previous(struct previous_loco **previous, size_t *count) {
+    sqlite3_stmt *stmt = NULL;
+    struct previous_loco *list = NULL, *grown;
+    size_t used = 0;
+    int rc, result = EXIT_FAILURE;
+
+    if (prepare(&stmt, "SELECT c.uid,v.name,c.added_revision FROM vehicles v "
+                       "JOIN cs2_vehicle c ON c.vehicle_id=v.id ORDER BY v.id") != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(stmt, 1);
+        grown = realloc(list, (used + 1) * sizeof *list);
+        if (!grown) {
+            fprintf(stderr, "can't record previous locomotives: %s\n", strerror(errno));
+            goto cleanup;
+        }
+        list = grown;
+        list[used].uid = (unsigned int)sqlite3_column_int64(stmt, 0);
+        list[used].added_revision = sqlite3_column_int64(stmt, 2);
+        list[used].matched = 0;
+        list[used].name = strdup(name ? name : "");
+        if (!list[used].name) {
+            fprintf(stderr, "can't record previous locomotive: %s\n", strerror(errno));
+            goto cleanup;
+        }
+        used++;
     }
-    return NULL;
+    if (rc != SQLITE_DONE) {
+        report_error("read previous locomotives");
+        goto cleanup;
+    }
+    result = EXIT_SUCCESS;
+cleanup:
+    sqlite3_finalize(stmt);
+    if (result != EXIT_SUCCESS) {
+        free_previous(list, used);
+        list = NULL;
+        used = 0;
+    }
+    *previous = list;
+    *count = used;
+    return result;
 }
 
-int config_db_replace_locos(const struct loco_data_t *locos) {
-    sqlite3_stmt *row = NULL, *function = NULL, *exists = NULL;
-    const struct loco_data_t *l;
-    struct loco_config *staged = NULL, *entry, *previous;
-    sqlite3_int64 ordinal = 0, function_id = 0;
-    int i, rc, result = EXIT_FAILURE;
+/*
+ * A locomotive is new if there are more entries with its UID than before.
+ * The name decides which of them are the old ones, so a rename is not new.
+ */
+static void assign_revisions(const struct config_loco *locos, size_t count,
+                             struct previous_loco *previous, size_t previous_count,
+                             sqlite3_int64 *added) {
+    size_t i, j;
+    int by_name;
+
+    for (i = 0; i < count; i++)
+        added[i] = 0;
+    for (by_name = 1; by_name >= 0; by_name--) {
+        for (i = 0; i < count; i++) {
+            if (added[i])
+                continue;
+            for (j = 0; j < previous_count; j++) {
+                if (previous[j].matched || previous[j].uid != locos[i].uid ||
+                    (by_name && strcmp(previous[j].name, locos[i].name) != 0))
+                    continue;
+                previous[j].matched = 1;
+                added[i] = previous[j].added_revision;
+                break;
+            }
+        }
+    }
+    for (i = 0; i < count; i++) {
+        if (!added[i])
+            added[i] = (sqlite3_int64)revision + 1;
+    }
+}
+
+int config_db_replace_locos(const struct config_loco *locos, size_t count) {
+    sqlite3_stmt *vehicle = NULL, *cs2 = NULL, *function = NULL;
+    struct previous_loco *previous = NULL;
+    sqlite3_int64 *added = NULL, function_id = 0;
+    size_t i, previous_count = 0;
+    int n, rc, result = EXIT_FAILURE;
 
     if (config_db_init() != EXIT_SUCCESS || exec_sql("BEGIN") != EXIT_SUCCESS)
         return EXIT_FAILURE;
-    if (exec_sql("DELETE FROM functions; DELETE FROM vehicles;") != EXIT_SUCCESS ||
-        prepare(&exists, "SELECT 1 FROM vehicles WHERE name=?") != EXIT_SUCCESS ||
-        prepare(&row, "INSERT INTO vehicles(id,name,image_name,type,max_speed,address,active,position) "
-                      "VALUES(?,?,?,0,?,?,1,?)") != EXIT_SUCCESS ||
+    added = malloc((count ? count : 1) * sizeof *added);
+    if (!added) {
+        fprintf(stderr, "can't allocate locomotive revisions: %s\n", strerror(errno));
+        goto cleanup;
+    }
+    if (read_previous(&previous, &previous_count) != EXIT_SUCCESS)
+        goto cleanup;
+    assign_revisions(locos, count, previous, previous_count, added);
+    if (exec_sql("DELETE FROM functions; DELETE FROM vehicles; DELETE FROM cs2_vehicle;") != EXIT_SUCCESS ||
+        prepare(&vehicle, "INSERT INTO vehicles VALUES(?1,?2,?3,0,?4,?5,1,?1-1,'','',0,'','','','','',"
+                          "'','','','','','',0,'',0,'',0,0,0,786,0,0,1024,'',0,0)") != EXIT_SUCCESS ||
+        prepare(&cs2, "INSERT INTO cs2_vehicle VALUES(?,?,?,?)") != EXIT_SUCCESS ||
         prepare(&function, "INSERT INTO functions(id,vehicle_id,button_type,time,position,"
-                           "image_name,function) VALUES(?,?,?,?,?,?,?)") != EXIT_SUCCESS)
+                           "image_name,function) VALUES(?1,?2,?3,?4,?5,?6,?5)") != EXIT_SUCCESS)
         goto cleanup;
 
-    for (l = locos; l; l = l->hh.next) {
-        sqlite3_int64 loco_id;
-        if (!l->name) {
-            fprintf(stderr, "locomotive configuration has no name\n");
+    for (i = 0; i < count; i++) {
+        const struct config_loco *l = &locos[i];
+        sqlite3_int64 id = (sqlite3_int64)i + 1;
+
+        rc = sqlite3_bind_int64(vehicle, 1, id);
+        rc |= bind_text(vehicle, 2, l->name);
+        rc |= bind_text(vehicle, 3, l->image);
+        rc |= sqlite3_bind_int64(vehicle, 4, l->max_speed);
+        rc |= sqlite3_bind_int(vehicle, 5, loco_address_mapping(l->uid));
+        rc |= sqlite3_bind_int64(cs2, 1, id);
+        rc |= sqlite3_bind_int64(cs2, 2, l->uid);
+        rc |= sqlite3_bind_int(cs2, 3, l->protocol);
+        rc |= sqlite3_bind_int64(cs2, 4, added[i]);
+        if (rc != SQLITE_OK || step_done(vehicle) != EXIT_SUCCESS || step_done(cs2) != EXIT_SUCCESS) {
+            fprintf(stderr, "can't store locomotive %s\n", l->name);
             goto cleanup;
         }
-        rc = bind_text(exists, 1, l->name);
-        if (rc != SQLITE_OK || (rc = sqlite3_step(exists)) != SQLITE_DONE) {
-            if (rc == SQLITE_ROW)
-                fprintf(stderr, "duplicate locomotive name: %s\n", l->name);
-            else
-                report_error("check locomotive name");
-            goto cleanup;
-        }
-        if (sqlite3_reset(exists) != SQLITE_OK || sqlite3_clear_bindings(exists) != SQLITE_OK) {
-            report_error("reset locomotive name check");
-            goto cleanup;
-        }
-        if (++ordinal > 0x7fffffff) {
-            fprintf(stderr, "too many locomotives in configuration\n");
-            goto cleanup;
-        }
-        /* IDs are opaque to the app export; retain the full CS2 UID in their low 32 bits. */
-        loco_id = (ordinal << 32) | (sqlite3_int64)l->uid;
-        entry = malloc(sizeof *entry);
-        if (!entry) {
-            fprintf(stderr, "can't allocate locomotive protocol: %s\n", strerror(errno));
-            goto cleanup;
-        }
-        entry->id = loco_id;
-        entry->protocol = config_protocol_from_cs2(l->type);
-        if (entry->protocol == CONFIG_PROTOCOL_UNKNOWN)
-            fprintf(stderr, "unknown locomotive protocol '%s' for %s; using DCC on lookup\n",
-                    l->type ? l->type : "(missing)", l->name);
-        previous = find_loco_uid(staged, l->uid);
-        if (previous && previous->protocol != entry->protocol)
-            fprintf(stderr, "conflicting protocols for locomotive UID 0x%x; using the first\n", l->uid);
-        HASH_ADD(hh, staged, id, sizeof entry->id, entry);
-        rc = sqlite3_bind_int64(row, 1, loco_id);
-        rc |= bind_text(row, 2, l->name);
-        rc |= bind_text(row, 3, l->icon);
-        rc |= sqlite3_bind_int64(row, 4, l->tmax);
-        rc |= sqlite3_bind_int(row, 5, loco_address_mapping(l->uid));
-        rc |= sqlite3_bind_int64(row, 6, ordinal - 1);
-        if (rc != SQLITE_OK || sqlite3_step(row) != SQLITE_DONE ||
-            sqlite3_reset(row) != SQLITE_OK || sqlite3_clear_bindings(row) != SQLITE_OK) {
-            report_error("insert locomotive");
-            goto cleanup;
-        }
-        for (i = 0; i < MAX_LOCO_FUNCTIONS; i++) {
-            const struct loco_func *f = &l->function[i];
+        for (n = 0; n < MAX_LOCO_FUNCTIONS; n++) {
+            const struct loco_function *f = &l->function[n];
             char duration[32];
             if (!f->type)
                 continue;
             snprintf(duration, sizeof duration, "%u.0", (unsigned int)f->duration);
-            /* Keep the source function type in the opaque primary key for conversion. */
-            if (function_id >= INT32_MAX) {
-                fprintf(stderr, "too many locomotive functions in configuration\n");
-                goto cleanup;
-            }
-            function_id++;
-            rc = sqlite3_bind_int64(function, 1, (function_id << 32) | f->type);
-            rc |= sqlite3_bind_int64(function, 2, loco_id);
+            rc = sqlite3_bind_int64(function, 1, ++function_id);
+            rc |= sqlite3_bind_int64(function, 2, id);
             rc |= sqlite3_bind_int(function, 3, f->duration ? 2 : 0);
             rc |= bind_text(function, 4, duration);
-            rc |= sqlite3_bind_int(function, 5, i);
-            rc |= bind_text(function, 6, config_function_image(f->type));
-            rc |= sqlite3_bind_int(function, 7, i);
-            if (rc != SQLITE_OK || sqlite3_step(function) != SQLITE_DONE ||
-                sqlite3_reset(function) != SQLITE_OK ||
-                sqlite3_clear_bindings(function) != SQLITE_OK) {
-                report_error("insert locomotive function");
+            rc |= sqlite3_bind_int(function, 5, n);
+            rc |= bind_text(function, 6, function_image(f->type));
+            if (rc != SQLITE_OK || step_done(function) != EXIT_SUCCESS) {
+                fprintf(stderr, "can't store functions of locomotive %s\n", l->name);
                 goto cleanup;
             }
         }
     }
     if (exec_sql("COMMIT") == EXIT_SUCCESS) {
-        free_locos(&loco_configs);
-        loco_configs = staged;
-        staged = NULL;
+        revision++;
         result = EXIT_SUCCESS;
     }
 cleanup:
-    sqlite3_finalize(exists);
-    sqlite3_finalize(row);
+    sqlite3_finalize(vehicle);
+    sqlite3_finalize(cs2);
     sqlite3_finalize(function);
     if (result != EXIT_SUCCESS)
         exec_sql("ROLLBACK");
-    free_locos(&staged);
+    free_previous(previous, previous_count);
+    free(added);
     return result;
 }
 
-int config_db_replace_magnets(const struct magnet_data_t *magnets) {
-    const struct magnet_data_t *m;
-    struct magnet_config *staged = NULL, *entry;
-    for (m = magnets; m; m = m->hh.next) {
-        HASH_FIND_INT(staged, &m->id, entry);
-        if (entry) {
-            fprintf(stderr, "duplicate magnet id: %u\n", m->id);
-            free_magnets(&staged);
-            return EXIT_FAILURE;
-        }
-        entry = malloc(sizeof *entry);
-        if (!entry) {
-            fprintf(stderr, "can't allocate magnet configuration: %s\n", strerror(errno));
-            free_magnets(&staged);
-            return EXIT_FAILURE;
-        }
-        entry->id = m->id;
-        entry->protocol = m->protocol;
-        if (entry->protocol == CONFIG_PROTOCOL_UNKNOWN)
-            fprintf(stderr, "unknown magnet protocol for ID %u; using DCC on lookup\n", m->id);
-        HASH_ADD_INT(staged, id, entry);
-    }
-    free_magnets(&magnet_configs);
-    magnet_configs = staged;
-    return EXIT_SUCCESS;
+/* Returns the first column of a query with at most one parameter, -1 on error. */
+static int query_int(const char *sql, sqlite3_int64 parameter) {
+    sqlite3_stmt *stmt = NULL;
+    int value = -1;
+    if (config_db_init() != EXIT_SUCCESS || prepare(&stmt, sql) != EXIT_SUCCESS)
+        return -1;
+    if (sqlite3_bind_parameter_count(stmt))
+        sqlite3_bind_int64(stmt, 1, parameter);
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        value = sqlite3_column_int(stmt, 0);
+    else
+        report_error("query");
+    sqlite3_finalize(stmt);
+    return value;
 }
 
-static void clear_iter_loco(struct config_loco_iter *iter) {
-    free(iter->loco.name);
-    free(iter->loco.type);
-    free(iter->loco.icon);
-    memset(&iter->loco, 0, sizeof iter->loco);
-    memset(&iter->mfx, 0, sizeof iter->mfx);
+int config_loco_count(void) {
+    return query_int("SELECT count(*) FROM vehicles", 0);
+}
+
+uint64_t config_db_revision(void) {
+    return revision;
+}
+
+int config_db_has_added(uint64_t since_revision) {
+    return query_int("SELECT EXISTS(" EXPORTED_IDS ")", (sqlite3_int64)since_revision);
 }
 
 int config_loco_iter_open(struct config_loco_iter *iter) {
     memset(iter, 0, sizeof *iter);
-    if (config_db_init() != EXIT_SUCCESS ||
-        prepare(&iter->rows, "SELECT id,name,image_name,max_speed FROM vehicles ORDER BY position") != EXIT_SUCCESS ||
-        prepare(&iter->functions, "SELECT position,id,time FROM functions "
-                "WHERE vehicle_id=? ORDER BY position") != EXIT_SUCCESS) {
-        config_loco_iter_close(iter);
+    if (config_db_init() != EXIT_SUCCESS)
         return EXIT_FAILURE;
-    }
-    return EXIT_SUCCESS;
+    return prepare(&iter->rows, "SELECT v.id,c.uid,c.protocol,v.name FROM vehicles v "
+                                "JOIN cs2_vehicle c ON c.vehicle_id=v.id ORDER BY v.id");
 }
 
-static int copy_column(sqlite3_stmt *stmt, int index, char **dest) {
-    const unsigned char *text = sqlite3_column_text(stmt, index);
-    *dest = NULL;
-    if (sqlite3_column_type(stmt, index) == SQLITE_NULL)
-        return EXIT_SUCCESS;
-    if (!text || !(*dest = strdup((const char *)text))) {
-        fprintf(stderr, "can't allocate configuration text\n");
-        return EXIT_FAILURE;
-    }
-    return EXIT_SUCCESS;
-}
-
-int config_loco_iter_next(struct config_loco_iter *iter, const struct loco_data_t **loco) {
-    int rc;
-    sqlite3_int64 rowid;
-    clear_iter_loco(iter);
+int config_loco_iter_next(struct config_loco_iter *iter, const struct config_loco_entry **loco) {
+    int rc = sqlite3_step(iter->rows);
     *loco = NULL;
-    rc = sqlite3_step(iter->rows);
     if (rc == SQLITE_DONE)
         return 0;
     if (rc != SQLITE_ROW) {
         report_error("read locomotive");
         return -1;
     }
-    rowid = sqlite3_column_int64(iter->rows, 0);
-    iter->loco.uid = (uint32_t)rowid;
-    if (copy_column(iter->rows, 1, &iter->loco.name) != EXIT_SUCCESS ||
-        copy_column(iter->rows, 2, &iter->loco.icon) != EXIT_SUCCESS)
-        return -1;
-    iter->loco.tmax = sqlite3_column_int64(iter->rows, 3);
-    iter->loco.mfxAdr = &iter->mfx;
-    if (sqlite3_bind_int64(iter->functions, 1, rowid) != SQLITE_OK) {
-        report_error("bind locomotive functions");
-        return -1;
-    }
-    while ((rc = sqlite3_step(iter->functions)) == SQLITE_ROW) {
-        int n = sqlite3_column_int(iter->functions, 0);
-        struct loco_func *f;
-        if (n < 0 || n >= MAX_LOCO_FUNCTIONS) {
-            fprintf(stderr, "invalid function index in configuration database\n");
-            return -1;
-        }
-        f = &iter->loco.function[n];
-        f->number = n;
-        f->type = (uint32_t)sqlite3_column_int64(iter->functions, 1);
-        f->duration = sqlite3_column_int(iter->functions, 2);
-    }
-    if (rc != SQLITE_DONE || sqlite3_reset(iter->functions) != SQLITE_OK ||
-        sqlite3_clear_bindings(iter->functions) != SQLITE_OK) {
-        report_error("read locomotive functions");
-        return -1;
-    }
+    iter->loco.id = sqlite3_column_int(iter->rows, 0);
+    iter->loco.uid = (unsigned int)sqlite3_column_int64(iter->rows, 1);
+    iter->loco.protocol = sqlite3_column_int(iter->rows, 2);
+    iter->loco.name = (const char *)sqlite3_column_text(iter->rows, 3);
     *loco = &iter->loco;
     return 1;
 }
 
 void config_loco_iter_close(struct config_loco_iter *iter) {
     sqlite3_finalize(iter->rows);
-    sqlite3_finalize(iter->functions);
-    clear_iter_loco(iter);
-    iter->rows = iter->functions = NULL;
+    iter->rows = NULL;
 }
 
-int config_loco_count(void) {
-    sqlite3_stmt *stmt = NULL;
-    int count = -1;
-    if (config_db_init() != EXIT_SUCCESS ||
-        prepare(&stmt, "SELECT count(*) FROM vehicles") != EXIT_SUCCESS)
-        return -1;
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        count = sqlite3_column_int(stmt, 0);
-    else
-        report_error("count");
-    sqlite3_finalize(stmt);
-    return count;
-}
+static int copy_database(const char *path) {
+    sqlite3 *copy = NULL;
+    sqlite3_backup *backup;
+    int result = EXIT_FAILURE;
 
-int config_magnet_count(void) {
-    return HASH_COUNT(magnet_configs);
-}
-
-static int get_protocol(enum config_protocol stored, enum config_protocol *protocol) {
-    if (stored == CONFIG_PROTOCOL_UNKNOWN) {
-        *protocol = CONFIG_PROTOCOL_DCC;
-        return CONFIG_PROTOCOL_DEFAULTED;
-    }
-    *protocol = stored;
-    return CONFIG_PROTOCOL_FOUND;
-}
-
-int config_loco_protocol(unsigned int uid, enum config_protocol *protocol) {
-    struct loco_config *entry = find_loco_uid(loco_configs, uid);
-    if (!entry)
-        return CONFIG_PROTOCOL_NOT_FOUND;
-    return get_protocol(entry->protocol, protocol);
-}
-
-int config_magnet_protocol(unsigned int id, enum config_protocol *protocol) {
-    struct magnet_config *entry;
-    HASH_FIND_INT(magnet_configs, &id, entry);
-    if (!entry)
-        return CONFIG_PROTOCOL_NOT_FOUND;
-    return get_protocol(entry->protocol, protocol);
-}
-
-static int delete_by_name(const char *condition, const char *name) {
-    struct removed_loco_config {
-        sqlite3_int64 id;
-        struct removed_loco_config *next;
-    };
-    struct removed_loco_config *removed = NULL, *item;
-    struct loco_config *entry;
-    sqlite3_stmt *stmt = NULL;
-    char *sql = NULL;
-    int rc, result = EXIT_FAILURE;
-    if (config_db_init() != EXIT_SUCCESS || exec_sql("BEGIN") != EXIT_SUCCESS)
+    if (unlink(path) != 0 && errno != ENOENT) {
+        fprintf(stderr, "can't remove %s: %s\n", path, strerror(errno));
         return EXIT_FAILURE;
-    sql = sqlite3_mprintf("SELECT id FROM vehicles WHERE %s", condition);
-    if (!sql) {
-        fprintf(stderr, "can't allocate locomotive selection statement\n");
-        goto cleanup;
     }
-    if (prepare(&stmt, sql) != EXIT_SUCCESS)
-        goto cleanup;
-    sqlite3_free(sql);
-    sql = NULL;
-    if (bind_text(stmt, 1, name) != SQLITE_OK) {
-        report_error("bind locomotive selection");
-        goto cleanup;
+    if (sqlite3_open(path, &copy) == SQLITE_OK &&
+        (backup = sqlite3_backup_init(copy, "main", database, "main"))) {
+        int rc = sqlite3_backup_step(backup, -1);
+        if (sqlite3_backup_finish(backup) == SQLITE_OK && rc == SQLITE_DONE)
+            result = EXIT_SUCCESS;
     }
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        item = malloc(sizeof *item);
-        if (!item) {
-            fprintf(stderr, "can't allocate locomotive removal: %s\n", strerror(errno));
-            goto cleanup;
-        }
-        item->id = sqlite3_column_int64(stmt, 0);
-        item->next = removed;
-        removed = item;
-    }
-    if (rc != SQLITE_DONE) {
-        report_error("select locomotives to delete");
-        goto cleanup;
-    }
-    sqlite3_finalize(stmt);
-    stmt = NULL;
-    sql = sqlite3_mprintf("DELETE FROM functions WHERE vehicle_id IN "
-                          "(SELECT id FROM vehicles WHERE %s)", condition);
-    if (!sql) {
-        fprintf(stderr, "can't allocate locomotive deletion statement\n");
-        goto cleanup;
-    }
-    if (prepare(&stmt, sql) != EXIT_SUCCESS)
-        goto cleanup;
-    sqlite3_free(sql);
-    sql = NULL;
-    if (bind_text(stmt, 1, name) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) {
-        report_error("delete locomotive functions");
-        goto cleanup;
-    }
-    sqlite3_finalize(stmt);
-    stmt = NULL;
-    sql = sqlite3_mprintf("DELETE FROM vehicles WHERE %s", condition);
-    if (!sql) {
-        fprintf(stderr, "can't allocate locomotive deletion statement\n");
-        goto cleanup;
-    }
-    if (prepare(&stmt, sql) != EXIT_SUCCESS)
-        goto cleanup;
-    if (bind_text(stmt, 1, name) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) {
-        report_error("delete locomotive");
-        goto cleanup;
-    }
-    sqlite3_finalize(stmt);
-    stmt = NULL;
-    if (exec_sql("COMMIT") == EXIT_SUCCESS) {
-        for (item = removed; item; item = item->next) {
-            HASH_FIND(hh, loco_configs, &item->id, sizeof item->id, entry);
-            if (entry) {
-                HASH_DEL(loco_configs, entry);
-                free(entry);
-            }
-        }
-        result = EXIT_SUCCESS;
-    }
-cleanup:
-    sqlite3_free(sql);
-    sqlite3_finalize(stmt);
     if (result != EXIT_SUCCESS)
-        exec_sql("ROLLBACK");
-    while (removed) {
-        item = removed->next;
-        free(removed);
-        removed = item;
-    }
+        fprintf(stderr, "can't copy configuration database to %s: %s\n", path, sqlite3_errmsg(copy));
+    sqlite3_close(copy);
     return result;
 }
 
-int config_delete_loco(const char *name) {
-    return delete_by_name("name=?", name);
+static int delete_not_exported(sqlite3_int64 since_revision) {
+    static const char *const statements[] = {
+        "DELETE FROM export.functions WHERE vehicle_id NOT IN (" EXPORTED_IDS ")",
+        "DELETE FROM export.vehicles WHERE id NOT IN (" EXPORTED_IDS ")"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof statements / sizeof statements[0]; i++) {
+        sqlite3_stmt *stmt = NULL;
+        int result;
+        if (prepare(&stmt, statements[i]) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
+        sqlite3_bind_int64(stmt, 1, since_revision);
+        result = step_done(stmt);
+        sqlite3_finalize(stmt);
+        if (result != EXIT_SUCCESS)
+            return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }
 
-int config_shrink_locos(const char *name) {
-    return delete_by_name("length(name)=0 OR substr(?,1,length(name))!=name", name);
+/*
+ * The app gets consecutive IDs starting with 1. The unchanged source is read in
+ * ascending order, so a new ID never collides with an ID still to be moved.
+ */
+static int adjust_vehicles(sqlite3_int64 since_revision, const char *ip,
+                           config_image_fn copy_image, void *context) {
+    sqlite3_stmt *source = NULL, *vehicle = NULL, *functions = NULL;
+    int id = 0, rc, result = EXIT_FAILURE;
+
+    if (prepare(&source, "SELECT id,image_name FROM main.vehicles WHERE id IN (" EXPORTED_IDS ") "
+                         "ORDER BY id") != EXIT_SUCCESS ||
+        prepare(&vehicle, "UPDATE export.vehicles SET id=?1,position=?1-1,image_name=?2,ip=?3 "
+                          "WHERE id=?4") != EXIT_SUCCESS ||
+        prepare(&functions, "UPDATE export.functions SET vehicle_id=? WHERE vehicle_id=?") != EXIT_SUCCESS)
+        goto cleanup;
+    sqlite3_bind_int64(source, 1, since_revision);
+    while ((rc = sqlite3_step(source)) == SQLITE_ROW) {
+        sqlite3_int64 old_id = sqlite3_column_int64(source, 0);
+        char *image = copy_image((const char *)sqlite3_column_text(source, 1), context);
+        if (!image)
+            goto cleanup;
+        id++;
+        rc = sqlite3_bind_int(vehicle, 1, id);
+        rc |= bind_text(vehicle, 2, image);
+        rc |= bind_text(vehicle, 3, ip);
+        rc |= sqlite3_bind_int64(vehicle, 4, old_id);
+        rc |= sqlite3_bind_int(functions, 1, id);
+        rc |= sqlite3_bind_int64(functions, 2, old_id);
+        free(image);
+        if (rc != SQLITE_OK || step_done(vehicle) != EXIT_SUCCESS || step_done(functions) != EXIT_SUCCESS)
+            goto cleanup;
+    }
+    if (rc != SQLITE_DONE) {
+        report_error("read exported locomotives");
+        goto cleanup;
+    }
+    result = EXIT_SUCCESS;
+cleanup:
+    sqlite3_finalize(source);
+    sqlite3_finalize(vehicle);
+    sqlite3_finalize(functions);
+    return result;
+}
+
+static int adjust_function_ids(sqlite3_int64 since_revision) {
+    sqlite3_stmt *source = NULL, *update = NULL;
+    int id = 0, rc, result = EXIT_FAILURE;
+
+    if (prepare(&source, "SELECT id FROM main.functions WHERE vehicle_id IN (" EXPORTED_IDS ") "
+                         "ORDER BY id") != EXIT_SUCCESS ||
+        prepare(&update, "UPDATE export.functions SET id=? WHERE id=?") != EXIT_SUCCESS)
+        goto cleanup;
+    sqlite3_bind_int64(source, 1, since_revision);
+    while ((rc = sqlite3_step(source)) == SQLITE_ROW) {
+        sqlite3_bind_int(update, 1, ++id);
+        sqlite3_bind_int64(update, 2, sqlite3_column_int64(source, 0));
+        if (step_done(update) != EXIT_SUCCESS)
+            goto cleanup;
+    }
+    if (rc != SQLITE_DONE) {
+        report_error("read exported functions");
+        goto cleanup;
+    }
+    result = EXIT_SUCCESS;
+cleanup:
+    sqlite3_finalize(source);
+    sqlite3_finalize(update);
+    return result;
+}
+
+static int set_update_history(void) {
+    char date[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    char *sql;
+    int result;
+
+    localtime_r(&now, &tm);
+    strftime(date, sizeof date, "%d.%m.%Y, %H:%M:%S", &tm);
+    sql = sqlite3_mprintf("DELETE FROM export.update_history;"
+                          "INSERT INTO export.update_history VALUES(1,'ios','%q Mitteleuropäische Normalzeit',"
+                          "'1.4.7',1000,100);"
+                          "PRAGMA export.user_version=15;", date);
+    if (!sql) {
+        fprintf(stderr, "can't allocate Z21 history statement\n");
+        return EXIT_FAILURE;
+    }
+    result = exec_sql(sql);
+    sqlite3_free(sql);
+    return result;
+}
+
+int config_db_export(const char *path, uint64_t since_revision, const char *ip,
+                     config_image_fn copy_image, void *context) {
+    sqlite3_stmt *attach = NULL;
+    sqlite3_int64 since = (sqlite3_int64)since_revision;
+    int result = EXIT_FAILURE;
+
+    if (config_db_init() != EXIT_SUCCESS || copy_database(path) != EXIT_SUCCESS ||
+        prepare(&attach, "ATTACH DATABASE ? AS export") != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    bind_text(attach, 1, path);
+    result = step_done(attach);
+    sqlite3_finalize(attach);
+    if (result != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+
+    result = EXIT_FAILURE;
+    if (exec_sql("BEGIN") == EXIT_SUCCESS) {
+        if (delete_not_exported(since) == EXIT_SUCCESS &&
+            adjust_vehicles(since, ip, copy_image, context) == EXIT_SUCCESS &&
+            adjust_function_ids(since) == EXIT_SUCCESS &&
+            set_update_history() == EXIT_SUCCESS &&
+            exec_sql("COMMIT") == EXIT_SUCCESS)
+            result = EXIT_SUCCESS;
+        else
+            exec_sql("ROLLBACK");
+    }
+    /* drop the pages of deleted locomotives from the file */
+    if (result == EXIT_SUCCESS)
+        result = exec_sql("VACUUM export");
+    if (exec_sql("DETACH DATABASE export") != EXIT_SUCCESS)
+        result = EXIT_FAILURE;
+    return result;
 }

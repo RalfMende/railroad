@@ -1,40 +1,64 @@
 #ifndef CONFIG_DB_H
 #define CONFIG_DB_H
 
-#include <stdio.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <sqlite3.h>
-#include "cs2-config.h"
 
-enum config_protocol_result {
-    CONFIG_PROTOCOL_NOT_FOUND = 0,
-    CONFIG_PROTOCOL_FOUND = 1,
-    CONFIG_PROTOCOL_DEFAULTED = 2
+#include "loco-state.h"
+
+enum decoder_protocol {
+    PROTOCOL_UNKNOWN,
+    PROTOCOL_DCC,
+    PROTOCOL_MM,
+    PROTOCOL_MFX
+};
+
+struct loco_function {
+    uint32_t type;		/* CS2 function icon, 0 = not present */
+    uint16_t duration;		/* 0 = latching */
+};
+
+/* one entry of the locomotive list; names and UIDs need not be unique */
+struct config_loco {
+    unsigned int uid;
+    enum decoder_protocol protocol;
+    char *name;
+    char *image;
+    unsigned int max_speed;
+    struct loco_function function[MAX_LOCO_FUNCTIONS];
+};
+
+struct config_loco_entry {
+    int id;
+    unsigned int uid;
+    enum decoder_protocol protocol;
+    const char *name;
 };
 
 struct config_loco_iter {
-    sqlite3_stmt *rows;
-    sqlite3_stmt *functions;
-    struct loco_data_t loco;
-    struct mfxAdr_t mfx;
+    struct sqlite3_stmt *rows;
+    struct config_loco_entry loco;
 };
+
+/* Copies the image of a locomotive and returns the allocated new file name. */
+typedef char *(*config_image_fn)(const char *image, void *context);
 
 int config_db_init(void);
 void config_db_close(void);
-int config_db_replace_locos(const struct loco_data_t *locos);
-int config_db_replace_magnets(const struct magnet_data_t *magnets);
-enum config_protocol config_protocol_from_cs2(const char *type);
-const char *config_function_image(unsigned int type);
+int config_db_replace_locos(const struct config_loco *locos, size_t count);
+int config_loco_count(void);
+
 int config_loco_iter_open(struct config_loco_iter *iter);
 /* Returns 1 for a row, 0 at end, -1 on error; the row lasts until next/close. */
-int config_loco_iter_next(struct config_loco_iter *iter, const struct loco_data_t **loco);
+int config_loco_iter_next(struct config_loco_iter *iter, const struct config_loco_entry **loco);
 void config_loco_iter_close(struct config_loco_iter *iter);
-int config_loco_count(void);
-int config_magnet_count(void);
-/* An unknown imported protocol returns DEFAULTED and supplies DCC. */
-int config_loco_protocol(unsigned int uid, enum config_protocol *protocol);
-int config_magnet_protocol(unsigned int id, enum config_protocol *protocol);
-int config_delete_loco(const char *name);
-int config_shrink_locos(const char *name);
+
+/* incremented by every successful replacement of the locomotive list */
+uint64_t config_db_revision(void);
+/* 1 if locomotives were added after since_revision, 0 if not, -1 on error */
+int config_db_has_added(uint64_t since_revision);
+/* Writes the Z21 app database with all locomotives added after since_revision. */
+int config_db_export(const char *path, uint64_t since_revision, const char *ip,
+		     config_image_fn copy_image, void *context);
 
 #endif

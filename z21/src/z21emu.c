@@ -216,7 +216,7 @@ int send_xpn_loco_info(uint16_t uid, int verbose) {
     return (EXIT_SUCCESS);
 }
 
-int send_xpn_loco_name(uint16_t loco_id, char *loco_name, uint8_t index, uint8_t n, int verbose) {
+int send_xpn_loco_name(uint16_t loco_id, const char *loco_name, uint8_t index, uint8_t n, int verbose) {
     size_t length = strnlen(loco_name, Z21_LOCO_NAME_LENGTH);
     uint16_t xpn_loco_id = loco_address_mapping(loco_id);
     uint8_t data[6 + Z21_LOCO_NAME_LENGTH] = {
@@ -234,7 +234,7 @@ int send_xpn_loco_name(uint16_t loco_id, char *loco_name, uint8_t index, uint8_t
 
 int send_xpn_locos(struct z21_data_t *z21_data, int verbose) {
     struct config_loco_iter iter;
-    const struct loco_data_t *l;
+    const struct config_loco_entry *l;
     int result, i = 0;
 
     if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
@@ -344,17 +344,15 @@ int send_can_loco_drive(uint16_t loco_id, uint8_t direction, uint8_t step, uint8
 }
 
 static int get_magnet_can_offset(unsigned int id, unsigned int *offset) {
-    enum config_protocol protocol;
+    enum decoder_protocol protocol;
     int found;
     id = id << 1;
     found = config_magnet_protocol(id, &protocol);
-    if (found < 0)
-	return EXIT_FAILURE;
-    if (found && protocol == CONFIG_PROTOCOL_MFX) {
+    if (found && protocol == PROTOCOL_MFX) {
 	fprintf(stderr, "mfx magnet protocol is not supported for ID %u\n", id);
 	return EXIT_FAILURE;
     }
-    *offset = found && protocol == CONFIG_PROTOCOL_MM ? 0x3000 : 0x3800;
+    *offset = found && protocol == PROTOCOL_MM ? 0x3000 : 0x3800;
     return EXIT_SUCCESS;
 }
 
@@ -968,7 +966,7 @@ void *z21_periodic_tasks(void *ptr) {
 
 static void print_locos_by_uid(void) {
     struct config_loco_iter iter;
-    const struct loco_data_t *l;
+    const struct config_loco_entry *l;
     int result;
     if (config_loco_iter_open(&iter) != EXIT_SUCCESS)
 	return;

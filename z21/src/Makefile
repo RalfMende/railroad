@@ -23,6 +23,12 @@ test-loco-state: ../tests/test-loco-state.c read-cs2-config.o loco-state.o confi
 check-loco-state: test-loco-state
 	./test-loco-state
 
+test-config-db: ../tests/test-config-db.c read-cs2-config.o loco-state.o config-db.o loco-address.o
+	$(CC) $(CFLAGS) -I. -o $@ $^ -lsqlite3
+
+check-config-db: test-config-db
+	./test-config-db
+
 test-can-tx: ../tests/test-can-tx.c can-tx.c
 	$(CC) $(CFLAGS) -I. -o $@ $^ -lpthread -Wl,--wrap=send
 
@@ -32,7 +38,10 @@ check-can-tx: test-can-tx
 check-turnout-protocol: z21emu
 	python3 ../tests/test-turnout-protocol.py
 
-.PHONY: all clean check-loco-state check-can-tx check-turnout-protocol
+check-config-sync: z21emu
+	python3 ../tests/test-config-sync.py
+
+.PHONY: all clean check-loco-state check-config-db check-can-tx check-turnout-protocol check-config-sync
 
 clean:
-	$(RM) *.o $(BINS) test-loco-state test-can-tx
+	$(RM) *.o $(BINS) test-loco-state test-config-db test-can-tx
